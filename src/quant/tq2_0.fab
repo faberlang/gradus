@@ -1,0 +1,197 @@
++++ toml
+locale = "en"
+
++++ faber
+# GGML TQ2_0 as a named block genus, decode helpers, and Metal kernels.
+#
+# Public import: import from "gradus:quant/tq2_0" tq2_0
+#
+# A TQ2_0 block quantizes 256 ternary weights {-1, 0, +1} at 2 bits per weight:
+#   - qs[64]: 4 weights per byte (two 128-element halves x 4 32-element slices)
+#   - d:      ggml_half scale (2 bytes)
+# On disk a block is 66 bytes, little-endian, with no padding.
+
+@ public
+const int TQ2_0_ELEMENTS = 256
+
+@ public
+const int TQ2_0_BYTES = 66
+
+@ public
+class TQ2_0 {
+    let list<u8, size 64> qs
+    let f16 d
+}
+
+@ public
+union TQ2_0Error {
+    @ shared
+    string message
+
+    BadBlock,
+    BadScale
+}
+
+fn is_nan_half_bits(int bits) → bool {
+    if bits ⇒ 10 ∧ 31 ≡ 31 {
+        if bits ∧ 1023 ≢ 0 then return true
+    }
+    return false
+}
+
+@ public
+fn decode(TQ2_0 b, i32 k) → f32 {
+    let int ki ← k ↦ int
+    let int qs_idx ← (ki / 128) * 32 + (ki % 32)
+    let int sh ← ((ki / 32) % 4) * 2
+    let int q ← ((b.qs[qs_idx] ↦ int) ⇒ sh) ∧ 3
+    return ((q - 1) ↦ f32) * (b.d ↦ f32)
+}
+
+@ public
+fn from_bytes(list<u8> raw) → TQ2_0 ⇥ TQ2_0Error {
+    if raw.length() ≢ TQ2_0_BYTES {
+        throw variant BadBlock { message = "TQ2_0 block byte length mismatch" }
+    }
+    let u16 d_bits ← raw[64 ‥ 66] ↦ u16 via le ⊥ 0 ∷ u16
+    if is_nan_half_bits(d_bits ↦ int) {
+        throw variant BadScale { message = "NaN half scale d in TQ2_0 block" }
+    }
+    let f16 d ← (d_bits ↦ b16) ↦ f16
+    do {
+        return TQ2_0 { qs = raw[0 ‥ 64] ↦ list<u8, size 64>, d = d }
+    }
+    catch err {
+        throw variant BadBlock { message = "TQ2_0 block byte length mismatch" }
+    }
+}
+
+@ public
+fn decode_block(list<u8> raw) → list<f32> ⇥ TQ2_0Error {
+    let TQ2_0 b ← from_bytes(raw)
+    mut list<f32> y ← empty
+    for exclusive TQ2_0_ELEMENTS let k {
+        y.append(decode(b, k ↦ i32 ⊥ 0))
+    }
+    return y
+}
+
+@ public
+kernel decode_tensor<size N>(tensor<TQ2_0, [N]> blocks, mut tensor<f32, [N, 256]> output) → void {
+    for from output at [b, k] thread lane {
+        let TQ2_0 blk ← blocks[[b]]
+        let i32 qs_idx ← (k / 128) * 32 + (k % 32)
+        let u32 sh ← (((k / 32) % 4) * 2) ↦ wrapping<u32>
+        let i32 q ← ((((blk.qs[qs_idx] ↦ u32) ↦ b32) ⇒ sh) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        output[[b, k]] ← ((q - (1 ∷ i32)) ↦ f32) * (blk.d ↦ f32)
+    }
+}
+
+# Resident TQ2_0 matrix-vector product: y = dequant(blocks) * x.
+@ public
+kernel linear_matvec<size Out, size Blocks, size In>(tensor<TQ2_0, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out]> y) → void {
+    assert (Blocks ↦ int) * 256 ≡ (In ↦ int)
+
+    for from y at [row] thread lane {
+        y[[row]] ← reduce via sum exclusive In let j {
+            let i32 b ← j / 256
+            let i32 k ← j % 256
+            let TQ2_0 blk ← blocks[[row, b]]
+            let i32 qs_idx ← (k / 128) * 32 + (k % 32)
+            let u32 sh ← (((k / 32) % 4) * 2) ↦ wrapping<u32>
+            let i32 q ← ((((blk.qs[qs_idx] ↦ u32) ↦ b32) ⇒ sh) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+            let f32 w ← ((q - (1 ∷ i32)) ↦ f32) * (blk.d ↦ f32)
+            return w * x[[j]]
+        }
+    }
+}
+
+# Resident TQ2_0 embedding gather: out[j] = dequant(blocks[ids[0]])[j].
+@ public
+kernel gather<size V, size Blocks, size D>(tensor<TQ2_0, [V, Blocks]> blocks, tensor<i32, [1]> ids, mut tensor<f32, [D]> out) → void {
+    assert (Blocks ↦ int) * 256 ≡ (D ↦ int)
+
+    for from out at [j] thread lane {
+        let i32 row ← ids[[0]]
+        let i32 b ← j / 256
+        let i32 k ← j % 256
+        let TQ2_0 blk ← blocks[[row, b]]
+        let i32 qs_idx ← (k / 128) * 32 + (k % 32)
+        let u32 sh ← (((k / 32) % 4) * 2) ↦ wrapping<u32>
+        let i32 q ← ((((blk.qs[qs_idx] ↦ u32) ↦ b32) ⇒ sh) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        out[[j]] ← ((q - (1 ∷ i32)) ↦ f32) * (blk.d ↦ f32)
+    }
+}
+
++++ faber test
+import from "gradus:quant/tq2_0" let tq2_0
+
+fn make_raw(int d_lo, int d_hi, int fill) → list<u8> {
+    mut list<u8> raw ← empty
+    for exclusive 64 let ? {
+        raw.append(fill ↦ u8 ⊥ 0)
+    }
+    raw.append(d_lo ↦ u8 ⊥ 0)
+    raw.append(d_hi ↦ u8 ⊥ 0)
+    return raw
+}
+
+test "TQ2_0 layout: 66 bytes per 256 weights" {
+    assert tq2_0.TQ2_0_ELEMENTS ≡ 256
+    assert tq2_0.TQ2_0_BYTES ≡ 66
+}
+
+test "TQ2_0 from_bytes rejects bad length and NaN scale" {
+    mut bool bad_len ← false
+    do {
+        tq2_0.from_bytes(empty)
+    }
+    catch err {
+        bad_len ← true
+    }
+    assert bad_len
+
+    mut bool bad_nan ← false
+    do {
+        tq2_0.from_bytes(make_raw(1, 124, 0))
+    }
+    catch err {
+        bad_nan ← true
+    }
+    assert bad_nan
+}
+
+test "TQ2_0 decode, decode_tensor, and linear_matvec match" {
+    # d = 0.5 (0x3800 -> [0, 56]); byte 0b10_01_00_10 = 0x92 -> q=[2,0,1,2] -> [+1,-1,0,+1] * 0.5
+    let list<u8> raw ← make_raw(0, 56, 0x92)
+    do {
+        let tq2_0.TQ2_0 blk ← tq2_0.from_bytes(raw)
+        assert tq2_0.decode(blk, 0 ∷ i32) ≡ 0.5 ∷ f32
+        assert tq2_0.decode(blk, 32 ∷ i32) ≡ -0.5 ∷ f32
+        assert tq2_0.decode(blk, 64 ∷ i32) ≡ 0.0 ∷ f32
+        assert tq2_0.decode(blk, 96 ∷ i32) ≡ 0.5 ∷ f32
+
+        let list<b8> buf ↤ raw
+        let tensor<tq2_0.TQ2_0, [1]> blocks ← buf ↦ tensor<tq2_0.TQ2_0, [1]> via le
+        mut tensor<f32, [1, 256]> out ← tf32[1, 256] {}
+        tq2_0.decode_tensor(blocks, mut out)
+        assert out[[0, 0]] ≡ 0.5 ∷ f32
+        assert out[[0, 32]] ≡ -0.5 ∷ f32
+        assert out[[0, 64]] ≡ 0.0 ∷ f32
+        assert out[[0, 96]] ≡ 0.5 ∷ f32
+
+        let tensor<tq2_0.TQ2_0, [1, 1]> w ← buf ↦ tensor<tq2_0.TQ2_0, [1, 1]> via le
+        mut list<f32> xv ← empty
+        for exclusive 256 let ? {
+            xv.append(1.0 ∷ f32)
+        }
+        let tensor<f32, [256]> xt ↤ xv
+        mut tensor<f32, [1]> y ← tf32[1] {}
+        tq2_0.linear_matvec(w, xt, mut y)
+        # Per 4-slice group: +0.5 - 0.5 + 0 + 0.5 = +0.5; 64 groups -> 32.0
+        assert y[[0]] ≡ 32.0 ∷ f32
+    }
+    catch err {
+        assert false
+    }
+}
