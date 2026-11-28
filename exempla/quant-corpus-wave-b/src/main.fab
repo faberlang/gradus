@@ -1,0 +1,1297 @@
++++ toml
+locale = "en"
+
++++ faber
+# Wave B Safetensors quant-corpus runner for SmolLM2-1.7B-Instruct.
+#
+# Supports 5 resident device formats with zero F32 weight matrix expansion:
+#   affine-5bit, affine-3bit, affine-2bit, mixed-2-6, mxfp4.
+
+import from "gradus:decode_step" let ds
+import from "gradus:model/artifact" let artifact
+import from "gradus:model/bundle" let bundle
+import from "gradus:model/capsule" let capsule
+import from "gradus:model/config" let cfg
+import from "gradus:model/safetensors" let st
+import from "gradus:model/tensor_directory" let td
+import from "gradus:quant/block_fp4" let bf4
+import from "gradus:quant/group_affine" let ga
+import from "gradus:tokenizer/bpe" let bpe
+import from "norma:fs" let fs
+import from "norma:process" let process
+import from "norma:text" let text
+import from "norma:time" let time
+
+const size C = 128
+const size D = 2048
+const size QD = 2048
+const size KVD = 2048
+const size F = 8192
+const size H = 32
+const size V = 49152
+const size P = 32
+const size SPAN = 32
+const size HALF_D = 1024
+
+const size PD_6 = 384
+const size PF_6 = 1536
+const size PD_5 = 320
+const size PF_5 = 1280
+const size PD_4 = 256
+const size PF_4 = 1024
+const size PD_3 = 192
+const size PF_3 = 768
+const size PD_2 = 128
+const size PF_2 = 512
+
+const size GD_64 = 32
+const size GDH_64 = 16
+const size GF_64 = 128
+const size GFH_64 = 64
+const size GD_32 = 64
+const size GF_32 = 256
+
+const int MAX_GEN = 32
+const size MAX_GEN_SZ = 32
+const size PROMPT_LEN = 5
+const string PROMPT = "The capital of France is"
+
+@ public
+kernel u32_to_bf16<size R, size HalfC, size Cols>(tensor<u32, [R, HalfC]> src, mut tensor<bf16, [R, Cols]> dst) → void {
+    for from dst at [r, c] thread lane {
+        let b32 wb ← src[[r, c / 2]] ↦ b32
+        let u32 sh ← ((c % 2) * 16) ↦ u32 ⊥ (0 ∷ u32)
+        let u16 bits ← (((wb ⇒ sh) ∧ ((65535 ∷ u32) ↦ b32)) ↦ u32) ↦ wrapping<u16>
+        dst[[r, c]] ← (bits ↦ b16) ↦ bf16
+    }
+}
+
+@ public
+kernel u32_to_bf16_f32_1d<size HalfN, size N>(tensor<u32, [HalfN]> src, mut tensor<f32, [N]> dst) → void {
+    for from dst at [i] thread lane {
+        let b32 wb ← src[[i / 2]] ↦ b32
+        let u32 sh ← ((i % 2) * 16) ↦ u32 ⊥ (0 ∷ u32)
+        let u16 bits ← (((wb ⇒ sh) ∧ ((65535 ∷ u32) ↦ b32)) ↦ u32) ↦ wrapping<u16>
+        dst[[i]] ← ((bits ↦ b16) ↦ bf16) ↦ f32
+    }
+}
+
+@ public
+kernel load_prompt_token(tensor<i32, [PROMPT_LEN]> prompt_t, mut tensor<i32, [1]> cur_id, i32 step) → void {
+    for from cur_id at [i] thread lane {
+        cur_id[[i]] ← prompt_t[[step]]
+    }
+}
+
+@ public
+kernel record_gen_token(tensor<i32, [1]> cur_id, mut tensor<i32, [MAX_GEN_SZ]> gen_buf, i32 gen_idx) → void {
+    for from gen_buf at [g] thread lane {
+        if g ≡ gen_idx {
+            gen_buf[[g]] ← cur_id[[0]]
+        }
+    }
+}
+
+@ public
+kernel capture_first_logit(tensor<i32, [1]> cur_id, tensor<f32, [V]> logits, mut tensor<f32, [1]> first_logit) → void {
+    for from first_logit at [i] thread lane {
+        first_logit[[i]] ← logits[[cur_id[[0]]]]
+    }
+}
+
+fn make_prompt_tensor(list<int> prompt_ids) → tensor<i32, [PROMPT_LEN]> ⇥ string {
+    require prompt_ids.length() ≡ PROMPT_LEN throw "quant_corpus: unexpected prompt length §"(prompt_ids.length() ↦ string)
+    mut tensor<i32, [PROMPT_LEN]> t ← ti32[PROMPT_LEN] {}
+    for exclusive PROMPT_LEN let i {
+        t[[i]] ← prompt_ids[i] ↦ i32 ⊥ 0
+    }
+    return t
+}
+
+fn read_gen_ids(tensor<i32, [MAX_GEN_SZ]> gen_buf) → list<int> {
+    return gen_buf.flatten().map(i32 id ∴ id ↦ int)
+}
+
+class WorkDom {
+    let tensor<f32, [H, C]> hcdom
+    let tensor<f32, [H]> hdom
+    let tensor<f32, [QD]> qdom
+    let tensor<f32, [P, QD]> cpdom
+}
+
+class AffineLayer<size PD, size GD, size PF, size GF> {
+    let tensor<f32, [D]> anorm
+    let tensor<u32, [QD, PD]> wq_w
+    let tensor<bf16, [QD, GD]> wq_s
+    let tensor<bf16, [QD, GD]> wq_b
+    let tensor<u32, [KVD, PD]> wk_w
+    let tensor<bf16, [KVD, GD]> wk_s
+    let tensor<bf16, [KVD, GD]> wk_b
+    let tensor<u32, [KVD, PD]> wv_w
+    let tensor<bf16, [KVD, GD]> wv_s
+    let tensor<bf16, [KVD, GD]> wv_b
+    let tensor<u32, [D, PD]> wo_w
+    let tensor<bf16, [D, GD]> wo_s
+    let tensor<bf16, [D, GD]> wo_b
+    let tensor<f32, [D]> fnorm
+    let tensor<u32, [F, PD]> wg_w
+    let tensor<bf16, [F, GD]> wg_s
+    let tensor<bf16, [F, GD]> wg_b
+    let tensor<u32, [F, PD]> wu_w
+    let tensor<bf16, [F, GD]> wu_s
+    let tensor<bf16, [F, GD]> wu_b
+    let tensor<u32, [D, PF]> wd_w
+    let tensor<bf16, [D, GF]> wd_s
+    let tensor<bf16, [D, GF]> wd_b
+}
+
+class FpQuantLayer<size PD, size GD, size PF, size GF> {
+    let tensor<f32, [D]> anorm
+    let tensor<u32, [QD, PD]> wq_w
+    let tensor<u8, [QD, GD]> wq_s
+    let tensor<u32, [KVD, PD]> wk_w
+    let tensor<u8, [KVD, GD]> wk_s
+    let tensor<u32, [KVD, PD]> wv_w
+    let tensor<u8, [KVD, GD]> wv_s
+    let tensor<u32, [D, PD]> wo_w
+    let tensor<u8, [D, GD]> wo_s
+    let tensor<f32, [D]> fnorm
+    let tensor<u32, [F, PD]> wg_w
+    let tensor<u8, [F, GD]> wg_s
+    let tensor<u32, [F, PD]> wu_w
+    let tensor<u8, [F, GD]> wu_s
+    let tensor<u32, [D, PF]> wd_w
+    let tensor<u8, [D, GF]> wd_s
+}
+
+union MixedProjD {
+    Bits2 {
+        tensor<u32, [D, PD_2]> w
+        tensor<bf16, [D, GD_64]> s
+        tensor<bf16, [D, GD_64]> b
+    },
+    Bits6 {
+        tensor<u32, [D, PD_6]> w
+        tensor<bf16, [D, GD_64]> s
+        tensor<bf16, [D, GD_64]> b
+    }
+}
+
+union MixedProjDF {
+    Bits2 {
+        tensor<u32, [D, PF_2]> w
+        tensor<bf16, [D, GF_64]> s
+        tensor<bf16, [D, GF_64]> b
+    },
+    Bits6 {
+        tensor<u32, [D, PF_6]> w
+        tensor<bf16, [D, GF_64]> s
+        tensor<bf16, [D, GF_64]> b
+    }
+}
+
+class Mixed26Layer {
+    let tensor<f32, [D]> anorm
+    let tensor<u32, [QD, PD_2]> wq_w
+    let tensor<bf16, [QD, GD_64]> wq_s
+    let tensor<bf16, [QD, GD_64]> wq_b
+    let tensor<u32, [KVD, PD_2]> wk_w
+    let tensor<bf16, [KVD, GD_64]> wk_s
+    let tensor<bf16, [KVD, GD_64]> wk_b
+    let MixedProjD wv
+    let tensor<u32, [D, PD_2]> wo_w
+    let tensor<bf16, [D, GD_64]> wo_s
+    let tensor<bf16, [D, GD_64]> wo_b
+    let tensor<f32, [D]> fnorm
+    let tensor<u32, [F, PD_2]> wg_w
+    let tensor<bf16, [F, GD_64]> wg_s
+    let tensor<bf16, [F, GD_64]> wg_b
+    let tensor<u32, [F, PD_2]> wu_w
+    let tensor<bf16, [F, GD_64]> wu_s
+    let tensor<bf16, [F, GD_64]> wu_b
+    let MixedProjDF wd
+}
+
+# -------------------------------------------------------------------------
+# Binary / tensor loaders
+# -------------------------------------------------------------------------
+
+fn read_entry_bytes(list<string> shard_paths, td.TensorDirectory dir, string name) → list<b8> ⇥ string {
+    mut td.DirectoryEntry ∪ none maybe_e ← null
+    do {
+        maybe_e ← td.lookup_backbone(dir, name)
+    }
+    catch err {
+        throw "quant_corpus: lookup failed for §"(name)
+    }
+    if maybe_e is none then throw "quant_corpus: missing tensor §"(name)
+    let td.DirectoryEntry e ← maybe_e
+    let string st_path ← shard_paths[e.shard_index]
+    mut list<b8> bytes ← empty
+    do {
+        bytes ← fs.read_range(st_path, e.byte_offset, e.byte_length)
+    }
+    catch err {
+        throw "quant_corpus: read failed for §"(name)
+    }
+    reject bytes.length() ≢ e.byte_length throw "quant_corpus: short read for §"(name)
+    return bytes
+}
+
+fn load_norm_1d(list<string> shard_paths, td.TensorDirectory dir, string name) → tensor<f32, [D]> ⇥ string {
+    let list<b8> raw ← read_entry_bytes(shard_paths, dir, name)
+    mut tensor<u32, [HALF_D]> packed ← tu32[HALF_D] {}
+    do {
+        packed ↤ raw via le
+    }
+    catch err {
+        throw "quant_corpus: bf16 1d decode failed for §"(name)
+    }
+    mut tensor<f32, [D]> out ← tf32[D] {}
+    do device {
+        u32_to_bf16_f32_1d(packed, mut out)
+    }
+    return out
+}
+
+fn load_bf16_2d_dev<size R, size HalfC, size Cols>(list<string> shard_paths, td.TensorDirectory dir, string name) → tensor<bf16, [R, Cols]> ⇥ string {
+    let list<b8> raw ← read_entry_bytes(shard_paths, dir, name)
+    mut tensor<u32, [R, HalfC]> packed ← tu32[R, HalfC] {}
+    do {
+        packed ↤ raw via le
+    }
+    catch err {
+        throw "quant_corpus: bf16 packed u32 decode failed for §"(name)
+    }
+    mut tensor<bf16, [R, Cols]> out ← tbf16[R, Cols] {}
+    do device {
+        u32_to_bf16(packed, mut out)
+    }
+    return out
+}
+
+fn load_u32_2d<size R, size Cols>(list<string> shard_paths, td.TensorDirectory dir, string name) → tensor<u32, [R, Cols]> ⇥ string {
+    let list<b8> raw ← read_entry_bytes(shard_paths, dir, name)
+    do {
+        let tensor<u32, [R, Cols]> out ↤ raw via le
+        return out
+    }
+    catch err {
+        throw "quant_corpus: u32 2d decode failed for §"(name)
+    }
+}
+
+fn load_u8_2d<size R, size Cols>(list<string> shard_paths, td.TensorDirectory dir, string name) → tensor<u8, [R, Cols]> ⇥ string {
+    let list<b8> raw ← read_entry_bytes(shard_paths, dir, name)
+    do {
+        let tensor<u8, [R, Cols]> out ↤ raw
+        return out
+    }
+    catch err {
+        throw "quant_corpus: u8 2d decode failed for §"(name)
+    }
+}
+
+# -------------------------------------------------------------------------
+# Tokenizer
+# -------------------------------------------------------------------------
+
+fn hex_nibble(int b) → int {
+    if b ∈ 48 … 57 then return b - 48
+    if b ∈ 97 … 102 then return b - 87
+    if b ∈ 65 … 70 then return b - 55
+    return -1
+}
+
+fn b8_of(int v) → b8 {
+    return (v ↦ u8 ⊥ (0 ∷ u8)) ↦ b8
+}
+
+fn append_utf8_cp(mut list<b8> out, int cp) → void {
+    if cp ≺ 128 {
+        out.append(b8_of(cp))
+    }
+    elif cp ≺ 2048 {
+        out.append(b8_of(192 + (cp ⇒ 6)))
+        out.append(b8_of(128 + (cp ∧ 63)))
+    }
+    elif cp ≺ 65536 {
+        out.append(b8_of(224 + (cp ⇒ 12)))
+        out.append(b8_of(128 + ((cp ⇒ 6) ∧ 63)))
+        out.append(b8_of(128 + (cp ∧ 63)))
+    }
+    else {
+        out.append(b8_of(240 + (cp ⇒ 18)))
+        out.append(b8_of(128 + ((cp ⇒ 12) ∧ 63)))
+        out.append(b8_of(128 + ((cp ⇒ 6) ∧ 63)))
+        out.append(b8_of(128 + (cp ∧ 63)))
+    }
+}
+
+fn load_bpe_tokenizer(string tok_dir) → bpe.Tokenizer ⇥ string {
+    let string vocab_path ← "§/vocab.json"(tok_dir)
+    let string merges_path ← "§/merges.txt"(tok_dir)
+
+    mut list<b8> vbytes ← empty
+    mut list<string> lines ← empty
+    do {
+        vbytes ← fs.read_bytes(vocab_path)
+        lines ← fs.read_lines(merges_path)
+    }
+    catch err {
+        throw "quant_corpus: cannot read tokenizer files in §"(tok_dir)
+    }
+
+    mut list<int> ids ← empty
+    mut list<string> tokens ← empty
+    let int n ← vbytes.length()
+    mut int pos ← 0
+    while pos ≺ n {
+        let int ch ← (vbytes[pos] ↦ u8) ↦ int
+        if ch ≡ 34 {
+            pos ↑
+            mut list<b8> tok_b ← empty
+            while pos ≺ n {
+                let int c ← (vbytes[pos] ↦ u8) ↦ int
+                if c ≡ 34 {
+                    pos ↑
+                    break
+                }
+                if c ≡ 92 and pos + 1 ≺ n {
+                    pos ↑
+                    let int e ← (vbytes[pos] ↦ u8) ↦ int
+                    pos ↑
+                    if e ∈ [34, 92, 47] {
+                        tok_b.append(b8_of(e))
+                    }
+                    else {
+                        switch e {
+                            case 110 {
+                                tok_b.append((10 ∷ u8) ↦ b8)
+                            }
+                            case 114 {
+                                tok_b.append((13 ∷ u8) ↦ b8)
+                            }
+                            case 116 {
+                                tok_b.append((9 ∷ u8) ↦ b8)
+                            }
+                            case 98 {
+                                tok_b.append((8 ∷ u8) ↦ b8)
+                            }
+                            case 102 {
+                                tok_b.append((12 ∷ u8) ↦ b8)
+                            }
+                            case 117 {
+                                if pos + 4 ≤ n {
+                                    let int h0 ← hex_nibble((vbytes[pos] ↦ u8) ↦ int)
+                                    let int h1 ← hex_nibble((vbytes[pos + 1] ↦ u8) ↦ int)
+                                    let int h2 ← hex_nibble((vbytes[pos + 2] ↦ u8) ↦ int)
+                                    let int h3 ← hex_nibble((vbytes[pos + 3] ↦ u8) ↦ int)
+                                    pos ← pos + 4
+                                    let int cp ← (h0 ⇐ 12) + (h1 ⇐ 8) + (h2 ⇐ 4) + h3
+                                    append_utf8_cp(mut tok_b, cp)
+                                }
+                            }
+                        }
+                    }
+                }
+                else {
+                    tok_b.append(vbytes[pos])
+                    pos ↑
+                }
+            }
+            while pos ≺ n {
+                let int ws ← (vbytes[pos] ↦ u8) ↦ int
+                if ws ∈ 48 … 57 then break
+                pos ↑
+            }
+            mut int id_val ← 0
+            while pos ≺ n {
+                let int d ← (vbytes[pos] ↦ u8) ↦ int
+                if d ∉ 48 … 57 then break
+                id_val ← id_val * 10 + (d - 48)
+                pos ↑
+            }
+            let string tok_str ← tok_b ↦ string ⊥ ""
+            tokens.append(tok_str)
+            ids.append(id_val)
+        }
+        else {
+            pos ↑
+        }
+    }
+
+    mut list<string> merges ← empty
+    for from lines let line {
+        let string trimmed ← line.trim()
+        if trimmed.length() ≻ 0 and not trimmed.starts_with("#") {
+            merges.append(trimmed)
+        }
+    }
+
+    let list<int> special_ids ← [0, 1, 2]
+    do {
+        return bpe.build_tables(ids, tokens, merges, special_ids)
+    }
+    catch err {
+        throw "quant_corpus: tokenizer build failed"
+    }
+}
+
+# -------------------------------------------------------------------------
+# Workspace, KV slots, and reporting
+# -------------------------------------------------------------------------
+
+fn make_dom(mut tensor<f32, [1]> sink) → WorkDom {
+    let tensor<f32, [H, C]> hcdom ← tf32[H, C] {}
+    let tensor<f32, [H]> hdom ← tf32[H] {}
+    let tensor<f32, [QD]> qdom ← tf32[QD] {}
+    let tensor<f32, [P, QD]> cpdom ← tf32[P, QD] {}
+    ds.prime2(hcdom, mut sink)
+    ds.prime1(hdom, mut sink)
+    ds.prime1(qdom, mut sink)
+    ds.prime2(cpdom, mut sink)
+    return WorkDom { hcdom = hcdom, hdom = hdom, qdom = qdom, cpdom = cpdom }
+}
+
+fn make_kv_caches(int n_layers, mut tensor<f32, [1]> sink) → list<tensor<f32, [C, KVD]>> {
+    mut list<tensor<f32, [C, KVD]>> caches ← empty
+    for exclusive n_layers let ? {
+        let tensor<f32, [C, KVD]> kc ← tf32[C, KVD] {}
+        ds.prime2(kc, mut sink)
+        caches.append(kc)
+    }
+    return caches
+}
+
+fn prime1<size N>(mut tensor<f32, [1]> sink) → tensor<f32, [N]> {
+    let tensor<f32, [N]> t ← tf32[N] {}
+    ds.prime1(t, mut sink)
+    return t
+}
+
+fn prime2<size R, size Cols>(mut tensor<f32, [1]> sink) → tensor<f32, [R, Cols]> {
+    let tensor<f32, [R, Cols]> t ← tf32[R, Cols] {}
+    ds.prime2(t, mut sink)
+    return t
+}
+
+fn report_result(string fmt_name, int load_ms, int t0, int total_steps, int first_top1, f32 first_logit, list<int> gen_ids, bpe.Tokenizer tok) → void ⇥ string {
+    let int elapsed_ns ← time.monotonic() - t0
+    let int decode_ms ← elapsed_ns / 1000000
+    let f64 ms_per_tok ← (elapsed_ns ↦ f64) ÷ ((total_steps ↦ f64) * 1000000.0)
+    let f64 tok_per_s ← 1000.0 ÷ ms_per_tok
+    mut string decoded ← ""
+    do {
+        decoded ← bpe.decode(tok, gen_ids)
+    }
+    catch err {
+        throw "quant_corpus: tokenizer decode failed"
+    }
+    mut list<string> id_strs ← empty
+    for from gen_ids let gid {
+        id_strs.append(gid ↦ string)
+    }
+    let string gen_str ← "[§]"(text.join(id_strs, ", "))
+    print "quant_corpus: format=§ load_ms=§ decode_ms=§ steps=§ ms_per_tok=§ tok_per_s=§ first_top1=§ first_logit=§ gen_ids=§"(fmt_name, load_ms ↦ string, decode_ms ↦ string, total_steps ↦ string, ms_per_tok ↦ string, tok_per_s ↦ string, first_top1 ↦ string, first_logit ↦ string, gen_str)
+    print "decoded=§"(decoded)
+}
+
+# -------------------------------------------------------------------------
+# Per-format layer step + decode loops
+# -------------------------------------------------------------------------
+
+fn run_affine<size PD, size GD, size GDH, size PF, size GF, size GFH>(string fmt_name, i32 bits, list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig mc, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0) → void ⇥ string {
+    let tensor<u32, [V, PD]> emb_w ← load_u32_2d<size V, size PD>(shard_paths, dir, "model.embed_tokens.weight")
+    let tensor<bf16, [V, GD]> emb_s ← load_bf16_2d_dev<size V, size GDH, size GD>(shard_paths, dir, "model.embed_tokens.scales")
+    let tensor<bf16, [V, GD]> emb_b ← load_bf16_2d_dev<size V, size GDH, size GD>(shard_paths, dir, "model.embed_tokens.biases")
+    let tensor<f32, [D]> onorm ← load_norm_1d(shard_paths, dir, "model.norm.weight")
+
+    mut list<AffineLayer<size PD, size GD, size PF, size GF>> layers ← empty
+    for exclusive mc.num_hidden_layers let l {
+        let string base ← "model.layers.§"(l ↦ string)
+        layers.append(AffineLayer<size PD, size GD, size PF, size GF> {
+            anorm = load_norm_1d(shard_paths, dir, "§.input_layernorm.weight"(base)),
+            wq_w = load_u32_2d<size QD, size PD>(shard_paths, dir, "§.self_attn.q_proj.weight"(base)),
+            wq_s = load_bf16_2d_dev<size QD, size GDH, size GD>(shard_paths, dir, "§.self_attn.q_proj.scales"(base)),
+            wq_b = load_bf16_2d_dev<size QD, size GDH, size GD>(shard_paths, dir, "§.self_attn.q_proj.biases"(base)),
+            wk_w = load_u32_2d<size KVD, size PD>(shard_paths, dir, "§.self_attn.k_proj.weight"(base)),
+            wk_s = load_bf16_2d_dev<size KVD, size GDH, size GD>(shard_paths, dir, "§.self_attn.k_proj.scales"(base)),
+            wk_b = load_bf16_2d_dev<size KVD, size GDH, size GD>(shard_paths, dir, "§.self_attn.k_proj.biases"(base)),
+            wv_w = load_u32_2d<size KVD, size PD>(shard_paths, dir, "§.self_attn.v_proj.weight"(base)),
+            wv_s = load_bf16_2d_dev<size KVD, size GDH, size GD>(shard_paths, dir, "§.self_attn.v_proj.scales"(base)),
+            wv_b = load_bf16_2d_dev<size KVD, size GDH, size GD>(shard_paths, dir, "§.self_attn.v_proj.biases"(base)),
+            wo_w = load_u32_2d<size D, size PD>(shard_paths, dir, "§.self_attn.o_proj.weight"(base)),
+            wo_s = load_bf16_2d_dev<size D, size GDH, size GD>(shard_paths, dir, "§.self_attn.o_proj.scales"(base)),
+            wo_b = load_bf16_2d_dev<size D, size GDH, size GD>(shard_paths, dir, "§.self_attn.o_proj.biases"(base)),
+            fnorm = load_norm_1d(shard_paths, dir, "§.post_attention_layernorm.weight"(base)),
+            wg_w = load_u32_2d<size F, size PD>(shard_paths, dir, "§.mlp.gate_proj.weight"(base)),
+            wg_s = load_bf16_2d_dev<size F, size GDH, size GD>(shard_paths, dir, "§.mlp.gate_proj.scales"(base)),
+            wg_b = load_bf16_2d_dev<size F, size GDH, size GD>(shard_paths, dir, "§.mlp.gate_proj.biases"(base)),
+            wu_w = load_u32_2d<size F, size PD>(shard_paths, dir, "§.mlp.up_proj.weight"(base)),
+            wu_s = load_bf16_2d_dev<size F, size GDH, size GD>(shard_paths, dir, "§.mlp.up_proj.scales"(base)),
+            wu_b = load_bf16_2d_dev<size F, size GDH, size GD>(shard_paths, dir, "§.mlp.up_proj.biases"(base)),
+            wd_w = load_u32_2d<size D, size PF>(shard_paths, dir, "§.mlp.down_proj.weight"(base)),
+            wd_s = load_bf16_2d_dev<size D, size GFH, size GF>(shard_paths, dir, "§.mlp.down_proj.scales"(base)),
+            wd_b = load_bf16_2d_dev<size D, size GFH, size GF>(shard_paths, dir, "§.mlp.down_proj.biases"(base))
+        })
+    }
+
+    mut tensor<f32, [1]> sink ← tf32[1] {}
+    let WorkDom dom ← make_dom(mut sink)
+    mut list<tensor<f32, [C, KVD]>> kcaches ← make_kv_caches(mc.num_hidden_layers, mut sink)
+    mut list<tensor<f32, [C, KVD]>> vcaches ← make_kv_caches(mc.num_hidden_layers, mut sink)
+    mut tensor<i32, [1]> ids_buf ← ti32[1] {}
+    mut tensor<f32, [D]> xn ← prime1<size D>(mut sink)
+    mut tensor<f32, [QD]> q ← prime1<size QD>(mut sink)
+    mut tensor<f32, [KVD]> k ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [KVD]> v ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [QD]> qr ← prime1<size QD>(mut sink)
+    mut tensor<f32, [H, C]> sc ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [H, C]> pr ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [P, QD]> cp ← prime2<size P, size QD>(mut sink)
+    mut tensor<f32, [QD]> ctx ← prime1<size QD>(mut sink)
+    mut tensor<f32, [D]> h1 ← prime1<size D>(mut sink)
+    mut tensor<f32, [F]> gate ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> up ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> act ← prime1<size F>(mut sink)
+    mut tensor<f32, [D]> h_cur ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> h_next ← prime1<size D>(mut sink)
+    mut tensor<f32, [V]> logits ← prime1<size V>(mut sink)
+    mut tensor<f32, [SPAN]> rtcos ← prime1<size SPAN>(mut sink)
+    mut tensor<f32, [SPAN]> rtsin ← prime1<size SPAN>(mut sink)
+
+    let f32 peps ← mc.rms_norm_eps
+    let i32 pgroup ← (mc.num_attention_heads / mc.num_key_value_heads) ↦ i32 ⊥ 1
+    let i32 pdh ← mc.head_dim ↦ i32 ⊥ 64
+    let f32 pscale ← 1.0 ∷ f32 / √ (mc.head_dim ↦ f32)
+    let f32 plntheta ← ln (mc.rope_theta)
+    let int load_ms ← (time.monotonic() - t_load0) / 1000000
+    let int total_steps ← prompt_ids.length() + MAX_GEN - 1
+    let tensor<i32, [PROMPT_LEN]> prompt_t ← make_prompt_tensor(prompt_ids)
+    mut tensor<i32, [MAX_GEN_SZ]> gen_buf ← ti32[MAX_GEN_SZ] {}
+    mut tensor<f32, [1]> first_logit_buf ← tf32[1] {}
+
+    let int t0 ← time.monotonic()
+    for exclusive total_steps let step {
+        let i32 tpos ← step ↦ i32 ⊥ 0
+        if step ≺ prompt_ids.length() {
+            do device {
+                load_prompt_token(prompt_t, mut ids_buf, tpos)
+            }
+        }
+        ga.gather_u32_bf16(emb_w, emb_s, emb_b, ids_buf, mut h_cur, bits, 64 ∷ i32)
+        ds.rope_table(mut rtcos, mut rtsin, tpos, plntheta)
+
+        for exclusive mc.num_hidden_layers let l {
+            let AffineLayer<size PD, size GD, size PF, size GF> ly ← layers[l]
+            mut tensor<f32, [C, KVD]> kc ← kcaches[l]
+            mut tensor<f32, [C, KVD]> vc ← vcaches[l]
+            if l % 2 ≡ 0 {
+                do device {
+                    ds.rmsnorm(h_cur, ly.anorm, mut xn, peps)
+                    ga.linear_matvec_u32_bf16(ly.wq_w, ly.wq_s, ly.wq_b, xn, mut q, bits, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wk_w, ly.wk_s, ly.wk_b, xn, mut k, bits, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wv_w, ly.wv_s, ly.wv_b, xn, mut v, bits, 64 ∷ i32)
+                    ds.rope_half_table_qk_kv_write(q, k, v, rtcos, rtsin, mut qr, mut kc, mut vc, tpos)
+                    ds.attn_scores(dom.hcdom, qr, kc, mut sc, tpos, pgroup, pdh, pscale)
+                    ds.row_softmax_prefix(dom.hdom, sc, mut pr, tpos + (1 ∷ i32))
+                    ds.context_part(dom.cpdom, pr, vc, mut cp, tpos, pgroup, pdh)
+                    ds.context_fin(dom.qdom, cp, mut ctx)
+                    ga.linear_matvec_u32_bf16(ly.wo_w, ly.wo_s, ly.wo_b, ctx, mut xn, bits, 64 ∷ i32)
+                    ds.residual_add(h_cur, xn, mut h1)
+                    ds.rmsnorm(h1, ly.fnorm, mut xn, peps)
+                    ga.linear_matvec_u32_bf16(ly.wg_w, ly.wg_s, ly.wg_b, xn, mut gate, bits, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wu_w, ly.wu_s, ly.wu_b, xn, mut up, bits, 64 ∷ i32)
+                    ds.swiglu(gate, up, mut act)
+                    ga.linear_matvec_u32_bf16(ly.wd_w, ly.wd_s, ly.wd_b, act, mut xn, bits, 64 ∷ i32)
+                    ds.residual_add(h1, xn, mut h_next)
+                }
+            }
+            else {
+                do device {
+                    ds.rmsnorm(h_next, ly.anorm, mut xn, peps)
+                    ga.linear_matvec_u32_bf16(ly.wq_w, ly.wq_s, ly.wq_b, xn, mut q, bits, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wk_w, ly.wk_s, ly.wk_b, xn, mut k, bits, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wv_w, ly.wv_s, ly.wv_b, xn, mut v, bits, 64 ∷ i32)
+                    ds.rope_half_table_qk_kv_write(q, k, v, rtcos, rtsin, mut qr, mut kc, mut vc, tpos)
+                    ds.attn_scores(dom.hcdom, qr, kc, mut sc, tpos, pgroup, pdh, pscale)
+                    ds.row_softmax_prefix(dom.hdom, sc, mut pr, tpos + (1 ∷ i32))
+                    ds.context_part(dom.cpdom, pr, vc, mut cp, tpos, pgroup, pdh)
+                    ds.context_fin(dom.qdom, cp, mut ctx)
+                    ga.linear_matvec_u32_bf16(ly.wo_w, ly.wo_s, ly.wo_b, ctx, mut xn, bits, 64 ∷ i32)
+                    ds.residual_add(h_next, xn, mut h1)
+                    ds.rmsnorm(h1, ly.fnorm, mut xn, peps)
+                    ga.linear_matvec_u32_bf16(ly.wg_w, ly.wg_s, ly.wg_b, xn, mut gate, bits, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wu_w, ly.wu_s, ly.wu_b, xn, mut up, bits, 64 ∷ i32)
+                    ds.swiglu(gate, up, mut act)
+                    ga.linear_matvec_u32_bf16(ly.wd_w, ly.wd_s, ly.wd_b, act, mut xn, bits, 64 ∷ i32)
+                    ds.residual_add(h1, xn, mut h_cur)
+                }
+            }
+        }
+        if step ≥ prompt_ids.length() - 1 {
+            let tensor<f32, [D]> h_out ← (mc.num_hidden_layers % 2 ≡ 0) ✓ h_cur ✗ h_next
+            let i32 gen_idx ← (step - (prompt_ids.length() - 1)) ↦ i32 ⊥ 0
+            do device {
+                ds.rmsnorm(h_out, onorm, mut xn, peps)
+                ga.linear_matvec_u32_bf16(emb_w, emb_s, emb_b, xn, mut logits, bits, 64 ∷ i32)
+                ds.argmax_token(logits, mut ids_buf)
+                record_gen_token(ids_buf, mut gen_buf, gen_idx)
+                if gen_idx ≡ 0 {
+                    capture_first_logit(ids_buf, logits, mut first_logit_buf)
+                }
+            }
+        }
+    }
+    let list<int> gen_ids ← read_gen_ids(gen_buf)
+    let int first_top1 ← gen_ids[0]
+    let f32 first_logit ← first_logit_buf[[0]]
+    report_result(fmt_name, load_ms, t0, total_steps, first_top1, first_logit, gen_ids, tok)
+}
+
+fn run_mxfp4(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig mc, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0) → void ⇥ string {
+    let tensor<u32, [V, PD_4]> emb_w ← load_u32_2d<size V, size PD_4>(shard_paths, dir, "model.embed_tokens.weight")
+    let tensor<u8, [V, GD_32]> emb_s ← load_u8_2d<size V, size GD_32>(shard_paths, dir, "model.embed_tokens.scales")
+    let tensor<f32, [D]> onorm ← load_norm_1d(shard_paths, dir, "model.norm.weight")
+
+    mut list<FpQuantLayer<size PD_4, size GD_32, size PF_4, size GF_32>> layers ← empty
+    for exclusive mc.num_hidden_layers let l {
+        let string base ← "model.layers.§"(l ↦ string)
+        layers.append(FpQuantLayer<size PD_4, size GD_32, size PF_4, size GF_32> {
+            anorm = load_norm_1d(shard_paths, dir, "§.input_layernorm.weight"(base)),
+            wq_w = load_u32_2d<size QD, size PD_4>(shard_paths, dir, "§.self_attn.q_proj.weight"(base)),
+            wq_s = load_u8_2d<size QD, size GD_32>(shard_paths, dir, "§.self_attn.q_proj.scales"(base)),
+            wk_w = load_u32_2d<size KVD, size PD_4>(shard_paths, dir, "§.self_attn.k_proj.weight"(base)),
+            wk_s = load_u8_2d<size KVD, size GD_32>(shard_paths, dir, "§.self_attn.k_proj.scales"(base)),
+            wv_w = load_u32_2d<size KVD, size PD_4>(shard_paths, dir, "§.self_attn.v_proj.weight"(base)),
+            wv_s = load_u8_2d<size KVD, size GD_32>(shard_paths, dir, "§.self_attn.v_proj.scales"(base)),
+            wo_w = load_u32_2d<size D, size PD_4>(shard_paths, dir, "§.self_attn.o_proj.weight"(base)),
+            wo_s = load_u8_2d<size D, size GD_32>(shard_paths, dir, "§.self_attn.o_proj.scales"(base)),
+            fnorm = load_norm_1d(shard_paths, dir, "§.post_attention_layernorm.weight"(base)),
+            wg_w = load_u32_2d<size F, size PD_4>(shard_paths, dir, "§.mlp.gate_proj.weight"(base)),
+            wg_s = load_u8_2d<size F, size GD_32>(shard_paths, dir, "§.mlp.gate_proj.scales"(base)),
+            wu_w = load_u32_2d<size F, size PD_4>(shard_paths, dir, "§.mlp.up_proj.weight"(base)),
+            wu_s = load_u8_2d<size F, size GD_32>(shard_paths, dir, "§.mlp.up_proj.scales"(base)),
+            wd_w = load_u32_2d<size D, size PF_4>(shard_paths, dir, "§.mlp.down_proj.weight"(base)),
+            wd_s = load_u8_2d<size D, size GF_32>(shard_paths, dir, "§.mlp.down_proj.scales"(base))
+        })
+    }
+
+    mut tensor<f32, [1]> sink ← tf32[1] {}
+    let WorkDom dom ← make_dom(mut sink)
+    mut list<tensor<f32, [C, KVD]>> kcaches ← make_kv_caches(mc.num_hidden_layers, mut sink)
+    mut list<tensor<f32, [C, KVD]>> vcaches ← make_kv_caches(mc.num_hidden_layers, mut sink)
+    mut tensor<i32, [1]> ids_buf ← ti32[1] {}
+    mut tensor<f32, [D]> xn ← prime1<size D>(mut sink)
+    mut tensor<f32, [QD]> q ← prime1<size QD>(mut sink)
+    mut tensor<f32, [KVD]> k ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [KVD]> v ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [QD]> qr ← prime1<size QD>(mut sink)
+    mut tensor<f32, [H, C]> sc ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [H, C]> pr ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [P, QD]> cp ← prime2<size P, size QD>(mut sink)
+    mut tensor<f32, [QD]> ctx ← prime1<size QD>(mut sink)
+    mut tensor<f32, [D]> h1 ← prime1<size D>(mut sink)
+    mut tensor<f32, [F]> gate ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> up ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> act ← prime1<size F>(mut sink)
+    mut tensor<f32, [D]> h_cur ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> h_next ← prime1<size D>(mut sink)
+    mut tensor<f32, [V]> logits ← prime1<size V>(mut sink)
+    mut tensor<f32, [SPAN]> rtcos ← prime1<size SPAN>(mut sink)
+    mut tensor<f32, [SPAN]> rtsin ← prime1<size SPAN>(mut sink)
+
+    let f32 peps ← mc.rms_norm_eps
+    let i32 pgroup ← (mc.num_attention_heads / mc.num_key_value_heads) ↦ i32 ⊥ 1
+    let i32 pdh ← mc.head_dim ↦ i32 ⊥ 64
+    let f32 pscale ← 1.0 ∷ f32 / √ (mc.head_dim ↦ f32)
+    let f32 plntheta ← ln (mc.rope_theta)
+    let int load_ms ← (time.monotonic() - t_load0) / 1000000
+    let int total_steps ← prompt_ids.length() + MAX_GEN - 1
+    let tensor<i32, [PROMPT_LEN]> prompt_t ← make_prompt_tensor(prompt_ids)
+    mut tensor<i32, [MAX_GEN_SZ]> gen_buf ← ti32[MAX_GEN_SZ] {}
+    mut tensor<f32, [1]> first_logit_buf ← tf32[1] {}
+
+    let int t0 ← time.monotonic()
+    for exclusive total_steps let step {
+        let i32 tpos ← step ↦ i32 ⊥ 0
+        if step ≺ prompt_ids.length() {
+            do device {
+                load_prompt_token(prompt_t, mut ids_buf, tpos)
+            }
+        }
+        bf4.gather_u32(emb_w, emb_s, ids_buf, mut h_cur, 1 ∷ i32, 32 ∷ i32)
+        ds.rope_table(mut rtcos, mut rtsin, tpos, plntheta)
+
+        for exclusive mc.num_hidden_layers let l {
+            let FpQuantLayer<size PD_4, size GD_32, size PF_4, size GF_32> ly ← layers[l]
+            mut tensor<f32, [C, KVD]> kc ← kcaches[l]
+            mut tensor<f32, [C, KVD]> vc ← vcaches[l]
+            if l % 2 ≡ 0 {
+                do device {
+                    ds.rmsnorm(h_cur, ly.anorm, mut xn, peps)
+                    bf4.linear_matvec_u32(ly.wq_w, ly.wq_s, xn, mut q, 1 ∷ i32, 32 ∷ i32)
+                    bf4.linear_matvec_u32(ly.wk_w, ly.wk_s, xn, mut k, 1 ∷ i32, 32 ∷ i32)
+                    bf4.linear_matvec_u32(ly.wv_w, ly.wv_s, xn, mut v, 1 ∷ i32, 32 ∷ i32)
+                    ds.rope_half_table_qk_kv_write(q, k, v, rtcos, rtsin, mut qr, mut kc, mut vc, tpos)
+                    ds.attn_scores(dom.hcdom, qr, kc, mut sc, tpos, pgroup, pdh, pscale)
+                    ds.row_softmax_prefix(dom.hdom, sc, mut pr, tpos + (1 ∷ i32))
+                    ds.context_part(dom.cpdom, pr, vc, mut cp, tpos, pgroup, pdh)
+                    ds.context_fin(dom.qdom, cp, mut ctx)
+                    bf4.linear_matvec_u32(ly.wo_w, ly.wo_s, ctx, mut xn, 1 ∷ i32, 32 ∷ i32)
+                    ds.residual_add(h_cur, xn, mut h1)
+                    ds.rmsnorm(h1, ly.fnorm, mut xn, peps)
+                    bf4.linear_matvec_u32(ly.wg_w, ly.wg_s, xn, mut gate, 1 ∷ i32, 32 ∷ i32)
+                    bf4.linear_matvec_u32(ly.wu_w, ly.wu_s, xn, mut up, 1 ∷ i32, 32 ∷ i32)
+                    ds.swiglu(gate, up, mut act)
+                    bf4.linear_matvec_u32(ly.wd_w, ly.wd_s, act, mut xn, 1 ∷ i32, 32 ∷ i32)
+                    ds.residual_add(h1, xn, mut h_next)
+                }
+            }
+            else {
+                do device {
+                    ds.rmsnorm(h_next, ly.anorm, mut xn, peps)
+                    bf4.linear_matvec_u32(ly.wq_w, ly.wq_s, xn, mut q, 1 ∷ i32, 32 ∷ i32)
+                    bf4.linear_matvec_u32(ly.wk_w, ly.wk_s, xn, mut k, 1 ∷ i32, 32 ∷ i32)
+                    bf4.linear_matvec_u32(ly.wv_w, ly.wv_s, xn, mut v, 1 ∷ i32, 32 ∷ i32)
+                    ds.rope_half_table_qk_kv_write(q, k, v, rtcos, rtsin, mut qr, mut kc, mut vc, tpos)
+                    ds.attn_scores(dom.hcdom, qr, kc, mut sc, tpos, pgroup, pdh, pscale)
+                    ds.row_softmax_prefix(dom.hdom, sc, mut pr, tpos + (1 ∷ i32))
+                    ds.context_part(dom.cpdom, pr, vc, mut cp, tpos, pgroup, pdh)
+                    ds.context_fin(dom.qdom, cp, mut ctx)
+                    bf4.linear_matvec_u32(ly.wo_w, ly.wo_s, ctx, mut xn, 1 ∷ i32, 32 ∷ i32)
+                    ds.residual_add(h_next, xn, mut h1)
+                    ds.rmsnorm(h1, ly.fnorm, mut xn, peps)
+                    bf4.linear_matvec_u32(ly.wg_w, ly.wg_s, xn, mut gate, 1 ∷ i32, 32 ∷ i32)
+                    bf4.linear_matvec_u32(ly.wu_w, ly.wu_s, xn, mut up, 1 ∷ i32, 32 ∷ i32)
+                    ds.swiglu(gate, up, mut act)
+                    bf4.linear_matvec_u32(ly.wd_w, ly.wd_s, act, mut xn, 1 ∷ i32, 32 ∷ i32)
+                    ds.residual_add(h1, xn, mut h_cur)
+                }
+            }
+        }
+        if step ≥ prompt_ids.length() - 1 {
+            let tensor<f32, [D]> h_out ← (mc.num_hidden_layers % 2 ≡ 0) ✓ h_cur ✗ h_next
+            let i32 gen_idx ← (step - (prompt_ids.length() - 1)) ↦ i32 ⊥ 0
+            do device {
+                ds.rmsnorm(h_out, onorm, mut xn, peps)
+                bf4.linear_matvec_u32(emb_w, emb_s, xn, mut logits, 1 ∷ i32, 32 ∷ i32)
+                ds.argmax_token(logits, mut ids_buf)
+                record_gen_token(ids_buf, mut gen_buf, gen_idx)
+                if gen_idx ≡ 0 {
+                    capture_first_logit(ids_buf, logits, mut first_logit_buf)
+                }
+            }
+        }
+    }
+    let list<int> gen_ids ← read_gen_ids(gen_buf)
+    let int first_top1 ← gen_ids[0]
+    let f32 first_logit ← first_logit_buf[[0]]
+    report_result("mxfp4", load_ms, t0, total_steps, first_top1, first_logit, gen_ids, tok)
+}
+
+fn resolve_affine_bits(cfg.ModelConfig mc, string module_name) → int {
+    mut int fallback ← 4
+    if mc.quantization not is none {
+        let cfg.QuantConfig qc ← mc.quantization
+        fallback ← qc.bits coalesce 4
+    }
+    if mc.hf_quantization not is none {
+        let cfg.HfQuantConfig hfq ← mc.hf_quantization
+        let cfg.TensorQuantOverride ∪ none ov ← cfg.resolve_tensor_quant(hfq, module_name)
+        if ov not is none {
+            let cfg.TensorQuantOverride o ← ov
+            return o.bits coalesce (hfq.base.bits coalesce fallback)
+        }
+        return hfq.base.bits coalesce fallback
+    }
+    return fallback
+}
+
+fn load_mixed_proj_d(list<string> shard_paths, td.TensorDirectory dir, string prefix, int bits) → MixedProjD ⇥ string {
+    let string w_name ← "§.weight"(prefix)
+    let string s_name ← "§.scales"(prefix)
+    let string b_name ← "§.biases"(prefix)
+    if bits ≡ 2 {
+        return variant MixedProjD.Bits2 {
+            w = load_u32_2d<size D, size PD_2>(shard_paths, dir, w_name),
+            s = load_bf16_2d_dev<size D, size GDH_64, size GD_64>(shard_paths, dir, s_name),
+            b = load_bf16_2d_dev<size D, size GDH_64, size GD_64>(shard_paths, dir, b_name)
+        }
+    }
+    if bits ≡ 6 {
+        return variant MixedProjD.Bits6 {
+            w = load_u32_2d<size D, size PD_6>(shard_paths, dir, w_name),
+            s = load_bf16_2d_dev<size D, size GDH_64, size GD_64>(shard_paths, dir, s_name),
+            b = load_bf16_2d_dev<size D, size GDH_64, size GD_64>(shard_paths, dir, b_name)
+        }
+    }
+    throw "quant_corpus: mixed-2-6 unsupported bits § for §"(bits ↦ string, prefix)
+}
+
+fn load_mixed_proj_df(list<string> shard_paths, td.TensorDirectory dir, string prefix, int bits) → MixedProjDF ⇥ string {
+    let string w_name ← "§.weight"(prefix)
+    let string s_name ← "§.scales"(prefix)
+    let string b_name ← "§.biases"(prefix)
+    if bits ≡ 2 {
+        return variant MixedProjDF.Bits2 {
+            w = load_u32_2d<size D, size PF_2>(shard_paths, dir, w_name),
+            s = load_bf16_2d_dev<size D, size GFH_64, size GF_64>(shard_paths, dir, s_name),
+            b = load_bf16_2d_dev<size D, size GFH_64, size GF_64>(shard_paths, dir, b_name)
+        }
+    }
+    if bits ≡ 6 {
+        return variant MixedProjDF.Bits6 {
+            w = load_u32_2d<size D, size PF_6>(shard_paths, dir, w_name),
+            s = load_bf16_2d_dev<size D, size GFH_64, size GF_64>(shard_paths, dir, s_name),
+            b = load_bf16_2d_dev<size D, size GFH_64, size GF_64>(shard_paths, dir, b_name)
+        }
+    }
+    throw "quant_corpus: mixed-2-6 unsupported bits § for §"(bits ↦ string, prefix)
+}
+
+fn run_mixed_2_6(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig mc, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0) → void ⇥ string {
+    let int emb_bits ← resolve_affine_bits(mc, "model.embed_tokens.weight")
+    require emb_bits ≡ 2 throw "quant_corpus: mixed-2-6 expected 2-bit embed_tokens, got §"(emb_bits ↦ string)
+
+    let tensor<u32, [V, PD_2]> emb_w ← load_u32_2d<size V, size PD_2>(shard_paths, dir, "model.embed_tokens.weight")
+    let tensor<bf16, [V, GD_64]> emb_s ← load_bf16_2d_dev<size V, size GDH_64, size GD_64>(shard_paths, dir, "model.embed_tokens.scales")
+    let tensor<bf16, [V, GD_64]> emb_b ← load_bf16_2d_dev<size V, size GDH_64, size GD_64>(shard_paths, dir, "model.embed_tokens.biases")
+    let tensor<f32, [D]> onorm ← load_norm_1d(shard_paths, dir, "model.norm.weight")
+
+    mut list<Mixed26Layer> layers ← empty
+    for exclusive mc.num_hidden_layers let l {
+        let string base ← "model.layers.§"(l ↦ string)
+        let string q_pre ← "§.self_attn.q_proj"(base)
+        let string k_pre ← "§.self_attn.k_proj"(base)
+        let string v_pre ← "§.self_attn.v_proj"(base)
+        let string o_pre ← "§.self_attn.o_proj"(base)
+        let string g_pre ← "§.mlp.gate_proj"(base)
+        let string u_pre ← "§.mlp.up_proj"(base)
+        let string d_pre ← "§.mlp.down_proj"(base)
+        require resolve_affine_bits(mc, "§.weight"(q_pre)) ≡ 2 throw "quant_corpus: mixed-2-6 expected 2-bit §"(q_pre)
+        require resolve_affine_bits(mc, "§.weight"(k_pre)) ≡ 2 throw "quant_corpus: mixed-2-6 expected 2-bit §"(k_pre)
+        require resolve_affine_bits(mc, "§.weight"(o_pre)) ≡ 2 throw "quant_corpus: mixed-2-6 expected 2-bit §"(o_pre)
+        require resolve_affine_bits(mc, "§.weight"(g_pre)) ≡ 2 throw "quant_corpus: mixed-2-6 expected 2-bit §"(g_pre)
+        require resolve_affine_bits(mc, "§.weight"(u_pre)) ≡ 2 throw "quant_corpus: mixed-2-6 expected 2-bit §"(u_pre)
+        let int v_bits ← resolve_affine_bits(mc, "§.weight"(v_pre))
+        let int d_bits ← resolve_affine_bits(mc, "§.weight"(d_pre))
+        layers.append(Mixed26Layer {
+            anorm = load_norm_1d(shard_paths, dir, "§.input_layernorm.weight"(base)),
+            wq_w = load_u32_2d<size QD, size PD_2>(shard_paths, dir, "§.weight"(q_pre)),
+            wq_s = load_bf16_2d_dev<size QD, size GDH_64, size GD_64>(shard_paths, dir, "§.scales"(q_pre)),
+            wq_b = load_bf16_2d_dev<size QD, size GDH_64, size GD_64>(shard_paths, dir, "§.biases"(q_pre)),
+            wk_w = load_u32_2d<size KVD, size PD_2>(shard_paths, dir, "§.weight"(k_pre)),
+            wk_s = load_bf16_2d_dev<size KVD, size GDH_64, size GD_64>(shard_paths, dir, "§.scales"(k_pre)),
+            wk_b = load_bf16_2d_dev<size KVD, size GDH_64, size GD_64>(shard_paths, dir, "§.biases"(k_pre)),
+            wv = load_mixed_proj_d(shard_paths, dir, v_pre, v_bits),
+            wo_w = load_u32_2d<size D, size PD_2>(shard_paths, dir, "§.weight"(o_pre)),
+            wo_s = load_bf16_2d_dev<size D, size GDH_64, size GD_64>(shard_paths, dir, "§.scales"(o_pre)),
+            wo_b = load_bf16_2d_dev<size D, size GDH_64, size GD_64>(shard_paths, dir, "§.biases"(o_pre)),
+            fnorm = load_norm_1d(shard_paths, dir, "§.post_attention_layernorm.weight"(base)),
+            wg_w = load_u32_2d<size F, size PD_2>(shard_paths, dir, "§.weight"(g_pre)),
+            wg_s = load_bf16_2d_dev<size F, size GDH_64, size GD_64>(shard_paths, dir, "§.scales"(g_pre)),
+            wg_b = load_bf16_2d_dev<size F, size GDH_64, size GD_64>(shard_paths, dir, "§.biases"(g_pre)),
+            wu_w = load_u32_2d<size F, size PD_2>(shard_paths, dir, "§.weight"(u_pre)),
+            wu_s = load_bf16_2d_dev<size F, size GDH_64, size GD_64>(shard_paths, dir, "§.scales"(u_pre)),
+            wu_b = load_bf16_2d_dev<size F, size GDH_64, size GD_64>(shard_paths, dir, "§.biases"(u_pre)),
+            wd = load_mixed_proj_df(shard_paths, dir, d_pre, d_bits)
+        })
+    }
+
+    mut tensor<f32, [1]> sink ← tf32[1] {}
+    let WorkDom dom ← make_dom(mut sink)
+    mut list<tensor<f32, [C, KVD]>> kcaches ← make_kv_caches(mc.num_hidden_layers, mut sink)
+    mut list<tensor<f32, [C, KVD]>> vcaches ← make_kv_caches(mc.num_hidden_layers, mut sink)
+    mut tensor<i32, [1]> ids_buf ← ti32[1] {}
+    mut tensor<f32, [D]> xn ← prime1<size D>(mut sink)
+    mut tensor<f32, [QD]> q ← prime1<size QD>(mut sink)
+    mut tensor<f32, [KVD]> k ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [KVD]> v ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [QD]> qr ← prime1<size QD>(mut sink)
+    mut tensor<f32, [H, C]> sc ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [H, C]> pr ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [P, QD]> cp ← prime2<size P, size QD>(mut sink)
+    mut tensor<f32, [QD]> ctx ← prime1<size QD>(mut sink)
+    mut tensor<f32, [D]> h1 ← prime1<size D>(mut sink)
+    mut tensor<f32, [F]> gate ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> up ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> act ← prime1<size F>(mut sink)
+    mut tensor<f32, [D]> h_cur ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> h_next ← prime1<size D>(mut sink)
+    mut tensor<f32, [V]> logits ← prime1<size V>(mut sink)
+    mut tensor<f32, [SPAN]> rtcos ← prime1<size SPAN>(mut sink)
+    mut tensor<f32, [SPAN]> rtsin ← prime1<size SPAN>(mut sink)
+
+    let f32 peps ← mc.rms_norm_eps
+    let i32 pgroup ← (mc.num_attention_heads / mc.num_key_value_heads) ↦ i32 ⊥ 1
+    let i32 pdh ← mc.head_dim ↦ i32 ⊥ 64
+    let f32 pscale ← 1.0 ∷ f32 / √ (mc.head_dim ↦ f32)
+    let f32 plntheta ← ln (mc.rope_theta)
+    let int load_ms ← (time.monotonic() - t_load0) / 1000000
+    let int total_steps ← prompt_ids.length() + MAX_GEN - 1
+    let tensor<i32, [PROMPT_LEN]> prompt_t ← make_prompt_tensor(prompt_ids)
+    mut tensor<i32, [MAX_GEN_SZ]> gen_buf ← ti32[MAX_GEN_SZ] {}
+    mut tensor<f32, [1]> first_logit_buf ← tf32[1] {}
+
+    let int t0 ← time.monotonic()
+    for exclusive total_steps let step {
+        let i32 tpos ← step ↦ i32 ⊥ 0
+        if step ≺ prompt_ids.length() {
+            do device {
+                load_prompt_token(prompt_t, mut ids_buf, tpos)
+            }
+        }
+        ga.gather_u32_bf16(emb_w, emb_s, emb_b, ids_buf, mut h_cur, 2 ∷ i32, 64 ∷ i32)
+        ds.rope_table(mut rtcos, mut rtsin, tpos, plntheta)
+
+        for exclusive mc.num_hidden_layers let l {
+            let Mixed26Layer ly ← layers[l]
+            mut tensor<f32, [C, KVD]> kc ← kcaches[l]
+            mut tensor<f32, [C, KVD]> vc ← vcaches[l]
+            if l % 2 ≡ 0 {
+                do device {
+                    ds.rmsnorm(h_cur, ly.anorm, mut xn, peps)
+                    ga.linear_matvec_u32_bf16(ly.wq_w, ly.wq_s, ly.wq_b, xn, mut q, 2 ∷ i32, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wk_w, ly.wk_s, ly.wk_b, xn, mut k, 2 ∷ i32, 64 ∷ i32)
+                }
+                match ly.wv {
+                    case MixedProjD.Bits2 let pw, ps, pb {
+                        do device {
+                            ga.linear_matvec_u32_bf16(pw, ps, pb, xn, mut v, 2 ∷ i32, 64 ∷ i32)
+                        }
+                    }
+                    case MixedProjD.Bits6 let pw, ps, pb {
+                        do device {
+                            ga.linear_matvec_u32_bf16(pw, ps, pb, xn, mut v, 6 ∷ i32, 64 ∷ i32)
+                        }
+                    }
+                }
+                do device {
+                    ds.rope_half_table_qk_kv_write(q, k, v, rtcos, rtsin, mut qr, mut kc, mut vc, tpos)
+                    ds.attn_scores(dom.hcdom, qr, kc, mut sc, tpos, pgroup, pdh, pscale)
+                    ds.row_softmax_prefix(dom.hdom, sc, mut pr, tpos + (1 ∷ i32))
+                    ds.context_part(dom.cpdom, pr, vc, mut cp, tpos, pgroup, pdh)
+                    ds.context_fin(dom.qdom, cp, mut ctx)
+                    ga.linear_matvec_u32_bf16(ly.wo_w, ly.wo_s, ly.wo_b, ctx, mut xn, 2 ∷ i32, 64 ∷ i32)
+                    ds.residual_add(h_cur, xn, mut h1)
+                    ds.rmsnorm(h1, ly.fnorm, mut xn, peps)
+                    ga.linear_matvec_u32_bf16(ly.wg_w, ly.wg_s, ly.wg_b, xn, mut gate, 2 ∷ i32, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wu_w, ly.wu_s, ly.wu_b, xn, mut up, 2 ∷ i32, 64 ∷ i32)
+                    ds.swiglu(gate, up, mut act)
+                }
+                match ly.wd {
+                    case MixedProjDF.Bits2 let pw, ps, pb {
+                        do device {
+                            ga.linear_matvec_u32_bf16(pw, ps, pb, act, mut xn, 2 ∷ i32, 64 ∷ i32)
+                            ds.residual_add(h1, xn, mut h_next)
+                        }
+                    }
+                    case MixedProjDF.Bits6 let pw, ps, pb {
+                        do device {
+                            ga.linear_matvec_u32_bf16(pw, ps, pb, act, mut xn, 6 ∷ i32, 64 ∷ i32)
+                            ds.residual_add(h1, xn, mut h_next)
+                        }
+                    }
+                }
+            }
+            else {
+                do device {
+                    ds.rmsnorm(h_next, ly.anorm, mut xn, peps)
+                    ga.linear_matvec_u32_bf16(ly.wq_w, ly.wq_s, ly.wq_b, xn, mut q, 2 ∷ i32, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wk_w, ly.wk_s, ly.wk_b, xn, mut k, 2 ∷ i32, 64 ∷ i32)
+                }
+                match ly.wv {
+                    case MixedProjD.Bits2 let pw, ps, pb {
+                        do device {
+                            ga.linear_matvec_u32_bf16(pw, ps, pb, xn, mut v, 2 ∷ i32, 64 ∷ i32)
+                        }
+                    }
+                    case MixedProjD.Bits6 let pw, ps, pb {
+                        do device {
+                            ga.linear_matvec_u32_bf16(pw, ps, pb, xn, mut v, 6 ∷ i32, 64 ∷ i32)
+                        }
+                    }
+                }
+                do device {
+                    ds.rope_half_table_qk_kv_write(q, k, v, rtcos, rtsin, mut qr, mut kc, mut vc, tpos)
+                    ds.attn_scores(dom.hcdom, qr, kc, mut sc, tpos, pgroup, pdh, pscale)
+                    ds.row_softmax_prefix(dom.hdom, sc, mut pr, tpos + (1 ∷ i32))
+                    ds.context_part(dom.cpdom, pr, vc, mut cp, tpos, pgroup, pdh)
+                    ds.context_fin(dom.qdom, cp, mut ctx)
+                    ga.linear_matvec_u32_bf16(ly.wo_w, ly.wo_s, ly.wo_b, ctx, mut xn, 2 ∷ i32, 64 ∷ i32)
+                    ds.residual_add(h_next, xn, mut h1)
+                    ds.rmsnorm(h1, ly.fnorm, mut xn, peps)
+                    ga.linear_matvec_u32_bf16(ly.wg_w, ly.wg_s, ly.wg_b, xn, mut gate, 2 ∷ i32, 64 ∷ i32)
+                    ga.linear_matvec_u32_bf16(ly.wu_w, ly.wu_s, ly.wu_b, xn, mut up, 2 ∷ i32, 64 ∷ i32)
+                    ds.swiglu(gate, up, mut act)
+                }
+                match ly.wd {
+                    case MixedProjDF.Bits2 let pw, ps, pb {
+                        do device {
+                            ga.linear_matvec_u32_bf16(pw, ps, pb, act, mut xn, 2 ∷ i32, 64 ∷ i32)
+                            ds.residual_add(h1, xn, mut h_cur)
+                        }
+                    }
+                    case MixedProjDF.Bits6 let pw, ps, pb {
+                        do device {
+                            ga.linear_matvec_u32_bf16(pw, ps, pb, act, mut xn, 6 ∷ i32, 64 ∷ i32)
+                            ds.residual_add(h1, xn, mut h_cur)
+                        }
+                    }
+                }
+            }
+        }
+        if step ≥ prompt_ids.length() - 1 {
+            let tensor<f32, [D]> h_out ← (mc.num_hidden_layers % 2 ≡ 0) ✓ h_cur ✗ h_next
+            let i32 gen_idx ← (step - (prompt_ids.length() - 1)) ↦ i32 ⊥ 0
+            do device {
+                ds.rmsnorm(h_out, onorm, mut xn, peps)
+                ga.linear_matvec_u32_bf16(emb_w, emb_s, emb_b, xn, mut logits, 2 ∷ i32, 64 ∷ i32)
+                ds.argmax_token(logits, mut ids_buf)
+                record_gen_token(ids_buf, mut gen_buf, gen_idx)
+                if gen_idx ≡ 0 {
+                    capture_first_logit(ids_buf, logits, mut first_logit_buf)
+                }
+            }
+        }
+    }
+    let list<int> gen_ids ← read_gen_ids(gen_buf)
+    let int first_top1 ← gen_ids[0]
+    let f32 first_logit ← first_logit_buf[[0]]
+    report_result("mixed-2-6", load_ms, t0, total_steps, first_top1, first_logit, gen_ids, tok)
+}
+
+# -------------------------------------------------------------------------
+# Bundle admission + dispatch
+# -------------------------------------------------------------------------
+
+fn discover_shards(string model_dir) → list<string> ⇥ string {
+    let string single ← "§/model.safetensors"(model_dir)
+    if fs.exists(single) {
+        return [single]
+    }
+    let string two_a ← "§/model-00001-of-00002.safetensors"(model_dir)
+    let string two_b ← "§/model-00002-of-00002.safetensors"(model_dir)
+    if fs.exists(two_a) and fs.exists(two_b) {
+        return [two_a, two_b]
+    }
+    throw "quant_corpus: no supported safetensors shards found in §"(model_dir)
+}
+
+class AdmittedShard {
+    let artifact.ContentIdentity st_id
+    let capsule.SafetensorsManifest saf_m
+}
+
+fn admit_shard_header(string st_path) → AdmittedShard ⇥ string {
+    mut int st_len ← 0
+    mut list<b8> prefix8 ← empty
+    do {
+        st_len ← fs.byte_length(st_path)
+        prefix8 ← fs.read_range(st_path, 0, 8)
+    }
+    catch err {
+        throw "quant_corpus: failed reading safetensors prefix §"(st_path)
+    }
+    mut int hlen ← 0
+    do {
+        let u64 hlen_u ↤ prefix8 via le
+        hlen ↤ hlen_u
+    }
+    catch err {
+        throw "quant_corpus: invalid safetensors header length §"(st_path)
+    }
+    mut list<b8> raw_hdr ← empty
+    do {
+        raw_hdr ← fs.read_range(st_path, 0, 8 + hlen)
+    }
+    catch err {
+        throw "quant_corpus: failed reading safetensors header §"(st_path)
+    }
+
+    mut list<u8> hdr_u8 ← empty
+    for from raw_hdr let b {
+        hdr_u8.append(b ↦ u8)
+    }
+    mut artifact.ContentIdentity ∪ none maybe_id ← null
+    do {
+        maybe_id ← artifact.identity("sha-256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", st_len)
+    }
+    catch err {
+        throw "quant_corpus: identity failed for §"(st_path)
+    }
+    if maybe_id is none then throw "quant_corpus: identity failed"
+    let artifact.ContentIdentity st_id ← maybe_id
+    mut capsule.Capsule ∪ none maybe_cap ← null
+    do {
+        maybe_cap ← st.admit_header(hdr_u8, st_len, st_id)
+    }
+    catch err {
+        throw "quant_corpus: safetensors admission failed for §"(st_path)
+    }
+    if maybe_cap is none then throw "quant_corpus: admission failed"
+    let capsule.Capsule cap ← maybe_cap
+    match cap.manifest {
+        case capsule.Manifest.Safetensors let saf_m {
+            return AdmittedShard { st_id = st_id, saf_m = saf_m }
+        }
+        default {
+            throw "quant_corpus: non-safetensors manifest"
+        }
+    }
+}
+
+fn detect_format(cfg.ModelConfig mc, string override_fmt) → string ⇥ string {
+    if override_fmt.length() ≻ 0 {
+        return override_fmt
+    }
+    if mc.hf_quantization not is none {
+        let cfg.HfQuantConfig hfq ← mc.hf_quantization
+        let string hmode ← hfq.base.mode coalesce ""
+        if hmode ≡ "affine" and hfq.overrides.length() ≻ 0 {
+            return "mixed-2-6"
+        }
+    }
+    if mc.quantization not is none {
+        let cfg.QuantConfig qc ← mc.quantization
+        let string mode ← qc.mode coalesce ""
+        let int bits ← qc.bits coalesce 0
+        if mode ≡ "affine" {
+            if bits ≡ 5 then return "affine-5bit"
+            if bits ≡ 3 then return "affine-3bit"
+            if bits ≡ 2 then return "affine-2bit"
+        }
+        if mode ≡ "mxfp4" then return "mxfp4"
+    }
+    throw "quant_corpus: unsupported Wave B format"
+}
+
+fn run_corpus(string model_dir, string tok_dir_arg, string fmt_override) → void ⇥ string {
+    let int t_load0 ← time.monotonic()
+    let string cfg_path ← "§/config.json"(model_dir)
+    mut list<b8> cfg_bytes ← empty
+    do {
+        cfg_bytes ← fs.read_bytes(cfg_path)
+    }
+    catch err {
+        throw "quant_corpus: cannot open §"(cfg_path)
+    }
+    mut cfg.ModelConfig ∪ none maybe_mc ← null
+    do {
+        maybe_mc ← cfg.parse_bytes(cfg_bytes)
+    }
+    catch err {
+        throw "quant_corpus: config parse failed: §"(err.message)
+    }
+    if maybe_mc is none then throw "quant_corpus: config parse failed"
+    let cfg.ModelConfig mc ← maybe_mc
+
+    let list<string> shard_paths ← discover_shards(model_dir)
+    mut list<artifact.ContentIdentity> shard_ids ← empty
+    mut list<td.ShardSource> sources ← empty
+    for exclusive shard_paths.length() let idx {
+        let AdmittedShard adm ← admit_shard_header(shard_paths[idx])
+        shard_ids.append(adm.st_id)
+        sources.append(variant td.ShardSource.SafetensorsSource { role = variant bundle.MemberRole.Backbone, shard_index = idx, manifest = adm.saf_m })
+    }
+
+    mut artifact.ContentIdentity ∪ none maybe_cfg_id ← null
+    do {
+        maybe_cfg_id ← artifact.identity("sha-256", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", cfg_bytes.length())
+    }
+    catch err {
+        throw "quant_corpus: config identity failed"
+    }
+    if maybe_cfg_id is none then throw "quant_corpus: config identity failed"
+    let artifact.ContentIdentity cfg_id ← maybe_cfg_id
+    mut bundle.ModelBundle ∪ none maybe_b ← null
+    do {
+        maybe_b ← bundle.safetensors_unindexed(shard_ids, cfg_id, null, null, null, null)
+    }
+    catch err {
+        throw "quant_corpus: bundle build failed"
+    }
+    if maybe_b is none then throw "quant_corpus: bundle build failed"
+    let bundle.ModelBundle b ← maybe_b
+    mut td.TensorDirectory ∪ none maybe_dir ← null
+    do {
+        maybe_dir ← td.build(b, sources, empty, empty)
+    }
+    catch err {
+        throw "quant_corpus: directory build failed"
+    }
+    if maybe_dir is none then throw "quant_corpus: directory build failed"
+    let td.TensorDirectory dir ← maybe_dir
+
+    let string fmt_name ← detect_format(mc, fmt_override)
+    let string tok_dir ← fs.exists("§/vocab.json"(model_dir)) ✓ model_dir ✗ tok_dir_arg
+    let bpe.Tokenizer tok ← load_bpe_tokenizer(tok_dir)
+    mut list<int> prompt_ids ← empty
+    do {
+        prompt_ids ← bpe.encode_prompt(tok, PROMPT)
+    }
+    catch err {
+        throw "quant_corpus: tokenizer encode failed"
+    }
+
+    if fmt_name ≡ "affine-5bit" {
+        run_affine<size PD_5, size GD_64, size GDH_64, size PF_5, size GF_64, size GFH_64>("affine-5bit", 5 ∷ i32, shard_paths, dir, mc, tok, prompt_ids, t_load0)
+    }
+    elif fmt_name ≡ "affine-3bit" {
+        run_affine<size PD_3, size GD_64, size GDH_64, size PF_3, size GF_64, size GFH_64>("affine-3bit", 3 ∷ i32, shard_paths, dir, mc, tok, prompt_ids, t_load0)
+    }
+    elif fmt_name ≡ "affine-2bit" {
+        run_affine<size PD_2, size GD_64, size GDH_64, size PF_2, size GF_64, size GFH_64>("affine-2bit", 2 ∷ i32, shard_paths, dir, mc, tok, prompt_ids, t_load0)
+    }
+    elif fmt_name ≡ "mixed-2-6" {
+        run_mixed_2_6(shard_paths, dir, mc, tok, prompt_ids, t_load0)
+    }
+    elif fmt_name ≡ "mxfp4" {
+        run_mxfp4(shard_paths, dir, mc, tok, prompt_ids, t_load0)
+    }
+    else {
+        throw "quant_corpus: unknown Wave B format §"(fmt_name)
+    }
+}
+
+fn default_base_dir() → string {
+    let string ∪ none home ← process.read_env("HOME")
+    if home is string then return "§/ai/models/quant-corpus/SmolLM2-1.7B-Instruct/mlx/mxfp4"(home)
+    return "/Users/ianzepp/ai/models/quant-corpus/SmolLM2-1.7B-Instruct/mlx/mxfp4"
+}
+
+fn default_tok_dir() → string {
+    let string ∪ none home ← process.read_env("HOME")
+    if home is string then return "§/ai/models/quant-corpus/SmolLM2-1.7B-Instruct/base-bf16"(home)
+    return "/Users/ianzepp/ai/models/quant-corpus/SmolLM2-1.7B-Instruct/base-bf16"
+}
+
+main {
+    let list<string> args ← process.argv() ↦ list<string>
+    let string model_dir ← args.length() ≥ 1 ✓ args[0] ✗ default_base_dir()
+    mut string tok_dir ← default_tok_dir()
+    mut string fmt_override ← ""
+    mut int i ← 1
+    while i ≺ args.length() {
+        if args[i] ≡ "--tokenizer-dir" and i + 1 ≺ args.length() {
+            tok_dir ← args[i + 1]
+            i ← i + 2
+        }
+        elif args[i] ≡ "--format" and i + 1 ≺ args.length() {
+            fmt_override ← args[i + 1]
+            i ← i + 2
+        }
+        else {
+            i ← i + 1
+        }
+    }
+    do {
+        run_corpus(model_dir, tok_dir, fmt_override)
+    }
+    catch err {
+        print err
+        process.exit_process(1)
+    }
+}

@@ -1,0 +1,463 @@
++++ toml
+locale = "en"
+
++++ faber
+# BlockFp4 (MXFP4) — block-scaled FP4 E2M1 with UE8M0 scales.
+#
+# Public import: import from "gradus:quant/block_fp4" let block_fp4
+#
+# --- Contract ------------------------------------------------------------
+#
+# Pure-Faber representation (zero compiler format tables):
+#   * `weight`: packed E2M1 (`u8` `[Out, In / 2]` or `u32` `[Out, In / 8]`,
+#     little-endian nibble order: low nibble first)
+#   * `scales`: `u8` UE8M0 block scales `[Out / Br, In / Bc]`
+#     (per-group `[Out, In / G]` is `Br = 1, Bc = G`)
+#   * Dequantize: `w[r, j] = e2m1(weight[r, j]) * ue8m0(scales[r / Br, j / Bc])`
+
+import from "gradus:quant/fp_primitives" let fp
+
+const list<f32, size 8> E2M1_MAG = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+
+@ public
+union BlockFp4Error {
+    @ shared
+    string message
+
+    BadConfig,
+    BadShape,
+    BadPack
+}
+
+@ public
+union PackKind {
+    PackU8,
+    PackU32
+}
+
+@ public
+class BlockFp4Spec {
+    let int out_features
+    let int in_features
+    let int block_rows
+    let int block_cols
+    let PackKind pack
+    let int packed_cols
+    let int scale_rows
+    let int scale_cols
+}
+
+@ public
+fn admit_spec(int out_features, int in_features, int block_rows, int block_cols, PackKind pack) → BlockFp4Spec ⇥ BlockFp4Error {
+    require out_features ≥ 1 throw variant BadShape { message = "out_features must be at least 1" }
+    require in_features ≥ 1 throw variant BadShape { message = "in_features must be at least 1" }
+    require block_rows ≥ 1 throw variant BadConfig { message = "block_rows must be at least 1" }
+    require block_cols ≥ 1 throw variant BadConfig { message = "block_cols must be at least 1" }
+    require out_features % block_rows ≡ 0 throw variant BadShape { message = "out_features must be divisible by block_rows" }
+    require in_features % block_cols ≡ 0 throw variant BadShape { message = "in_features must be divisible by block_cols" }
+
+    mut int packed_cols ← 0
+
+    match pack {
+        case PackU8 {
+            require in_features % 2 ≡ 0 throw variant BadShape { message = "in_features must be divisible by 2 for u8 E2M1 packing" }
+            packed_cols ← in_features / 2
+        }
+        case PackU32 {
+            require in_features % 8 ≡ 0 throw variant BadShape { message = "in_features must be divisible by 8 for u32 E2M1 packing" }
+            packed_cols ← in_features / 8
+        }
+    }
+
+    let int scale_rows ← out_features / block_rows
+    let int scale_cols ← in_features / block_cols
+    return BlockFp4Spec {
+        out_features = out_features,
+        in_features = in_features,
+        block_rows = block_rows,
+        block_cols = block_cols,
+        pack = pack,
+        packed_cols = packed_cols,
+        scale_rows = scale_rows,
+        scale_cols = scale_cols
+    }
+}
+
+@ public
+fn admit_group_spec(int out_features, int in_features, int group_size, PackKind pack) → BlockFp4Spec ⇥ BlockFp4Error {
+    return admit_spec(out_features, in_features, 1, group_size, pack)
+}
+
+# -------------------------------------------------------------------------
+# Typed host reference decode and GEMV
+# -------------------------------------------------------------------------
+
+fn ue8m0_list_to_f32(list<u8> scales) → list<f32> {
+    mut list<f32> out ← empty
+
+    for from scales let b {
+        out.append(fp.ue8m0(b))
+    }
+
+    return out
+}
+
+fn dequantize_u8_with_f32_scales(BlockFp4Spec spec, list<u8> weight, list<f32> scales) → list<f32> ⇥ BlockFp4Error {
+    match spec.pack {
+        case PackU8 {
+            pass
+        }
+        default {
+            throw variant BadPack { message = "expected PackU8 spec" }
+        }
+    }
+
+    require weight.length() ≡ spec.out_features * spec.packed_cols throw variant BadShape { message = "weight length mismatch" }
+    require scales.length() ≡ spec.scale_rows * spec.scale_cols throw variant BadShape { message = "scales length mismatch" }
+
+    mut list<f32> out ← empty
+
+    for exclusive spec.out_features let r {
+        let int sr ← r / spec.block_rows
+        let int w_base ← r * spec.packed_cols
+        let int s_base ← sr * spec.scale_cols
+
+        for exclusive spec.in_features let j {
+            let u8 packed ← weight[w_base + (j / 2)]
+            let f32 q ← (j % 2 ≡ 0) ✓ fp.e2m1x2_lo(packed) ✗ fp.e2m1x2_hi(packed)
+            let f32 s ← scales[s_base + (j / spec.block_cols)]
+            out.append(q * s)
+        }
+    }
+
+    return out
+}
+
+fn dequantize_u32_with_f32_scales(BlockFp4Spec spec, list<u32> weight, list<f32> scales) → list<f32> ⇥ BlockFp4Error {
+    match spec.pack {
+        case PackU32 {
+            pass
+        }
+        default {
+            throw variant BadPack { message = "expected PackU32 spec" }
+        }
+    }
+
+    require weight.length() ≡ spec.out_features * spec.packed_cols throw variant BadShape { message = "weight length mismatch" }
+    require scales.length() ≡ spec.scale_rows * spec.scale_cols throw variant BadShape { message = "scales length mismatch" }
+
+    mut list<f32> out ← empty
+
+    for exclusive spec.out_features let r {
+        let int sr ← r / spec.block_rows
+        let int w_base ← r * spec.packed_cols
+        let int s_base ← sr * spec.scale_cols
+
+        for exclusive spec.in_features let j {
+            let int word_idx ← j / 8
+            let int shift ← (j % 8) * 4
+            let int word ← weight[w_base + word_idx] ↦ int
+            let u8 nib ← ((word ⇒ shift) ∧ 15) ↦ wrapping<u8>
+            let f32 q ← fp.e2m1(nib)
+            let f32 s ← scales[s_base + (j / spec.block_cols)]
+            out.append(q * s)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn ref_dequantize_u8(BlockFp4Spec spec, list<u8> weight, list<u8> scales) → list<f32> ⇥ BlockFp4Error {
+    return dequantize_u8_with_f32_scales(spec, weight, ue8m0_list_to_f32(scales))
+}
+
+@ public
+fn ref_dequantize_u32(BlockFp4Spec spec, list<u32> weight, list<u8> scales) → list<f32> ⇥ BlockFp4Error {
+    return dequantize_u32_with_f32_scales(spec, weight, ue8m0_list_to_f32(scales))
+}
+
+@ public
+fn ref_matvec(int out_features, int in_features, list<f32> w_dense, list<f32> x) → list<f32> ⇥ BlockFp4Error {
+    require w_dense.length() ≡ out_features * in_features throw variant BadShape { message = "dense weight length mismatch" }
+    require x.length() ≡ in_features throw variant BadShape { message = "input vector length mismatch" }
+
+    mut list<f32> y ← empty
+
+    for exclusive out_features let r {
+        mut f32 acc ← 0.0 ∷ f32
+        let int base ← r * in_features
+
+        for exclusive in_features let j {
+            acc ← acc + w_dense[base + j] * x[j]
+        }
+
+        y.append(acc)
+    }
+
+    return y
+}
+
+# -------------------------------------------------------------------------
+# Shape-generic @ kernel packed GEMV contractions (CPU + Metal)
+# -------------------------------------------------------------------------
+
+# Geometry invariant: ScaleCols * block_cols == In.
+@ public
+kernel linear_matvec_u8<size Out, size PackedIn, size ScaleRows, size ScaleCols, size In>(tensor<u8, [Out, PackedIn]> weight, tensor<u8, [ScaleRows, ScaleCols]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out]> y, i32 block_rows, i32 block_cols) → void {
+    assert block_rows ∈ 1 … 4096 and block_cols ∈ 1 … 4096 and ScaleCols ∈ 1 … 65536 and In ∈ 1 … 16777216 panic "linear_matvec_u8: invalid geometry"
+    for from y at [row] thread lane let e {
+        let i32 n_scale_cols ← ScaleCols ↦ i32
+        let i32 sr ← row / block_rows
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive n_scale_cols let sc {
+            let i32 se ← scales[[sr, sc]] ↦ i32
+            let f32 s ← (se ≡ 255) ✓ nan ✗ (((se - 127) ↦ f32).exp2())
+            let i32 x_base ← sc * block_cols
+            mut f32 b_acc ← 0.0 ∷ f32
+
+            for exclusive block_cols let k {
+                let i32 jj ← x_base + k
+                let b32 pb ← (weight[[row, jj / 2]] ↦ u32) ↦ b32
+                let u32 sh ← ((jj % 2) * 4) ↦ u32 ⊥ (0 ∷ u32)
+                let i32 nib ← (((pb ⇒ sh) ∧ ((15 ∷ u32) ↦ b32)) ↦ u32) ↦ wrapping<i32>
+                let f32 m ← E2M1_MAG[nib ∧ 7]
+                let f32 q ← ((nib ∧ 8) ≢ 0) ✓ -m ✗ m
+                b_acc ← b_acc + q * x[[jj]]
+            }
+
+            acc ← acc + s * b_acc
+        }
+
+        y[[row]] ← acc
+    }
+}
+
+# Geometry invariant: ScaleCols * block_cols == In.
+@ public
+kernel linear_matvec_u32<size Out, size PackedIn, size ScaleRows, size ScaleCols, size In>(tensor<u32, [Out, PackedIn]> weight, tensor<u8, [ScaleRows, ScaleCols]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out]> y, i32 block_rows, i32 block_cols) → void {
+    assert block_rows ∈ 1 … 4096 and block_cols ∈ 1 … 4096 and ScaleCols ∈ 1 … 65536 and In ∈ 1 … 16777216 panic "linear_matvec_u32: invalid geometry"
+    for from y at [row] thread lane let e {
+        let i32 n_scale_cols ← ScaleCols ↦ i32
+        let i32 sr ← row / block_rows
+        mut f32 acc ← 0.0 ∷ f32
+
+        if block_cols % 8 ≡ 0 {
+            let i32 words_per_block ← block_cols / 8
+
+            for exclusive n_scale_cols let sc {
+                let i32 se ← scales[[sr, sc]] ↦ i32
+                let f32 s ← (se ≡ 255) ✓ nan ✗ (((se - 127) ↦ f32).exp2())
+                let i32 w_base ← sc * words_per_block
+                let i32 x_base ← sc * block_cols
+                mut f32 b_acc ← 0.0 ∷ f32
+
+                for exclusive words_per_block let wg {
+                    let i32 w_idx ← w_base + wg
+                    let u32 w ← weight[[row, w_idx]]
+                    let i32 j0 ← x_base + wg * 8
+                    let i32 j1 ← j0 + 1
+                    let i32 j2 ← j0 + 2
+                    let i32 j3 ← j0 + 3
+                    let i32 j4 ← j0 + 4
+                    let i32 j5 ← j0 + 5
+                    let i32 j6 ← j0 + 6
+                    let i32 j7 ← j0 + 7
+
+                    let i32 n0 ← (w ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 m0 ← E2M1_MAG[n0 ∧ 7]
+                    let f32 q0 ← ((n0 ∧ 8) ≢ 0) ✓ -m0 ✗ m0
+
+                    let i32 n1 ← ((w ⇒ (4 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 m1 ← E2M1_MAG[n1 ∧ 7]
+                    let f32 q1 ← ((n1 ∧ 8) ≢ 0) ✓ -m1 ✗ m1
+
+                    let i32 n2 ← ((w ⇒ (8 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 m2 ← E2M1_MAG[n2 ∧ 7]
+                    let f32 q2 ← ((n2 ∧ 8) ≢ 0) ✓ -m2 ✗ m2
+
+                    let i32 n3 ← ((w ⇒ (12 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 m3 ← E2M1_MAG[n3 ∧ 7]
+                    let f32 q3 ← ((n3 ∧ 8) ≢ 0) ✓ -m3 ✗ m3
+
+                    let i32 n4 ← ((w ⇒ (16 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 m4 ← E2M1_MAG[n4 ∧ 7]
+                    let f32 q4 ← ((n4 ∧ 8) ≢ 0) ✓ -m4 ✗ m4
+
+                    let i32 n5 ← ((w ⇒ (20 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 m5 ← E2M1_MAG[n5 ∧ 7]
+                    let f32 q5 ← ((n5 ∧ 8) ≢ 0) ✓ -m5 ✗ m5
+
+                    let i32 n6 ← ((w ⇒ (24 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 m6 ← E2M1_MAG[n6 ∧ 7]
+                    let f32 q6 ← ((n6 ∧ 8) ≢ 0) ✓ -m6 ✗ m6
+
+                    let i32 n7 ← ((w ⇒ (28 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 m7 ← E2M1_MAG[n7 ∧ 7]
+                    let f32 q7 ← ((n7 ∧ 8) ≢ 0) ✓ -m7 ✗ m7
+
+                    b_acc ← b_acc + q0 * x[[j0]] + q1 * x[[j1]] + q2 * x[[j2]] + q3 * x[[j3]] + q4 * x[[j4]] + q5 * x[[j5]] + q6 * x[[j6]] + q7 * x[[j7]]
+                }
+
+                acc ← acc + s * b_acc
+            }
+        }
+        else {
+            for exclusive n_scale_cols let sc {
+                let i32 se ← scales[[sr, sc]] ↦ i32
+                let f32 s ← (se ≡ 255) ✓ nan ✗ (((se - 127) ↦ f32).exp2())
+                let i32 x_base ← sc * block_cols
+                mut f32 b_acc ← 0.0 ∷ f32
+
+                for exclusive block_cols let k {
+                    let i32 jj ← x_base + k
+                    let b32 wb ← weight[[row, jj / 8]] ↦ b32
+                    let u32 sh ← ((jj % 8) * 4) ↦ u32 ⊥ (0 ∷ u32)
+                    let i32 nib ← (((wb ⇒ sh) ∧ ((15 ∷ u32) ↦ b32)) ↦ u32) ↦ wrapping<i32>
+                    let f32 m ← E2M1_MAG[nib ∧ 7]
+                    let f32 q ← ((nib ∧ 8) ≢ 0) ✓ -m ✗ m
+                    b_acc ← b_acc + q * x[[jj]]
+                }
+
+                acc ← acc + s * b_acc
+            }
+        }
+
+        y[[row]] ← acc
+    }
+}
+
+@ public
+kernel gather_u32<size V, size PackedD, size ScaleRows, size ScaleCols, size D>(tensor<u32, [V, PackedD]> weight, tensor<u8, [ScaleRows, ScaleCols]> scales, tensor<i32, [1]> ids, mut tensor<f32, [D]> out, i32 block_rows, i32 block_cols) → void {
+    assert block_rows ∈ 1 … 4096 and block_cols ∈ 1 … 4096 and V ∈ 1 … 16777216 and D ∈ 1 … 16777216 panic "gather_u32: invalid geometry"
+    for from out at [j] thread lane {
+        let i32 row ← ids[0]
+        if row ≥ 0 and row ≺ V {
+            let i32 ji ← j ↦ i32
+            let i32 se ← scales[[row / block_rows, ji / block_cols]] ↦ i32
+            let f32 s ← (se ≡ 255) ✓ nan ✗ (((se - 127) ↦ f32).exp2())
+            let b32 wb ← weight[[row, ji / 8]] ↦ b32
+            let u32 sh ← ((ji % 8) * 4) ↦ u32 ⊥ (0 ∷ u32)
+            let i32 nib ← (((wb ⇒ sh) ∧ ((15 ∷ u32) ↦ b32)) ↦ u32) ↦ wrapping<i32>
+            let f32 m ← E2M1_MAG[nib ∧ 7]
+            let f32 q ← ((nib ∧ 8) ≢ 0) ✓ -m ✗ m
+            out[[j]] ← q * s
+        }
+    }
+}
+
++++ faber test
+import from "gradus:quant/block_fp4" let bf4
+
+fn close(f32 a, f32 b) → bool {
+    let f32 diff ← (a - b).abs()
+    let f32 tol ← (1.0e-5 ∷ f32) + (1.0e-4 ∷ f32) * b.abs()
+    return diff ≤ tol
+}
+
+fn spec_result(int o, int i, int br, int bc, bf4.PackKind p) → string {
+    do {
+        bf4.admit_spec(o, i, br, bc, p)
+        return "ok"
+    }
+    catch err {
+        return err.message
+    }
+}
+
+test "BlockFp4 spec validates shape/block/pack divisibility fail-closed" {
+    assert spec_result(4, 16, 1, 8, variant bf4.PackKind.PackU32) ≡ "ok"
+    assert spec_result(4, 16, 2, 4, variant bf4.PackKind.PackU8) ≡ "ok"
+    assert spec_result(4, 12, 1, 4, variant bf4.PackKind.PackU32) ≡ "in_features must be divisible by 8 for u32 E2M1 packing"
+    assert spec_result(4, 15, 1, 5, variant bf4.PackKind.PackU8) ≡ "in_features must be divisible by 2 for u8 E2M1 packing"
+    assert spec_result(4, 16, 3, 8, variant bf4.PackKind.PackU32) ≡ "out_features must be divisible by block_rows"
+}
+
+test "BlockFp4 ref decode and u8/u32 GEMV kernels match (fast path and fallback)" {
+    # Out=2, In=8:
+    # Row 0: q = [1.0, 1.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0] (nibbles [2,2,0,0,4,4,4,4]) -> 0x44440022
+    # Row 1: q = [-1.5, 6.0, 0.5, -0.5, 3.0, -4.0, 1.0, 0.0] (nibbles [11,7,1,9,5,14,2,0]) -> 0x02e5917b
+    let list<u32> w_u32_list ← [0x44440022 ∷ u32, 0x02e5917b ∷ u32]
+    let list<u8> w_u8_list ← [
+        0x22 ∷ u8, 0x00 ∷ u8, 0x44 ∷ u8, 0x44 ∷ u8,
+        0x7b ∷ u8, 0x91 ∷ u8, 0xe5 ∷ u8, 0x02 ∷ u8
+    ]
+    # group_size=4: Row 0 scales=[128 (2.0), 127 (1.0)], Row 1 scales=[126 (0.5), 129 (4.0)]
+    let list<u8> s4_list ← [128 ∷ u8, 127 ∷ u8, 126 ∷ u8, 129 ∷ u8]
+    # group_size=8: Row 0 scale=[128 (2.0)], Row 1 scale=[127 (1.0)]
+    let list<u8> s8_list ← [128 ∷ u8, 127 ∷ u8]
+    let list<f32> x_list ← [1.0, -2.0, 0.5, 4.0, -1.0, 2.0, -0.5, 3.0]
+
+    do {
+        let bf4.BlockFp4Spec spec4_u8 ← bf4.admit_group_spec(2, 8, 4, variant bf4.PackKind.PackU8)
+        let bf4.BlockFp4Spec spec4_u32 ← bf4.admit_group_spec(2, 8, 4, variant bf4.PackKind.PackU32)
+        let list<f32> d4_u8 ← bf4.ref_dequantize_u8(spec4_u8, w_u8_list, s4_list)
+        let list<f32> d4_u32 ← bf4.ref_dequantize_u32(spec4_u32, w_u32_list, s4_list)
+        for exclusive d4_u8.length() let i {
+            assert close(d4_u8[i], d4_u32[i])
+        }
+        let list<f32> y4_ref ← bf4.ref_matvec(2, 8, d4_u32, x_list)
+
+        let bf4.BlockFp4Spec spec8_u32 ← bf4.admit_group_spec(2, 8, 8, variant bf4.PackKind.PackU32)
+        let list<f32> d8_u32 ← bf4.ref_dequantize_u32(spec8_u32, w_u32_list, s8_list)
+        let list<f32> y8_ref ← bf4.ref_matvec(2, 8, d8_u32, x_list)
+
+        mut tensor<u8, [2, 4]> w_u8_t ← tu8[2, 4] {}
+        for exclusive 2 let r {
+            for exclusive 4 let c {
+                w_u8_t[[r, c]] ← w_u8_list[r * 4 + c]
+            }
+        }
+        mut tensor<u32, [2, 1]> w_u32_t ← tu32[2, 1] {}
+        w_u32_t[[0, 0]] ← w_u32_list[0]
+        w_u32_t[[1, 0]] ← w_u32_list[1]
+
+        mut tensor<u8, [2, 2]> s4_t ← tu8[2, 2] {}
+        s4_t[[0, 0]] ← s4_list[0]
+        s4_t[[0, 1]] ← s4_list[1]
+        s4_t[[1, 0]] ← s4_list[2]
+        s4_t[[1, 1]] ← s4_list[3]
+
+        mut tensor<u8, [2, 1]> s8_t ← tu8[2, 1] {}
+        s8_t[[0, 0]] ← s8_list[0]
+        s8_t[[1, 0]] ← s8_list[1]
+
+        mut tensor<f32, [8]> x_t ← tf32[8] {}
+        for exclusive 8 let j {
+            x_t[[j]] ← x_list[j]
+        }
+
+        mut tensor<f32, [2]> y4_u8 ← tf32[2] {}
+        mut tensor<f32, [2]> y4_u32 ← tf32[2] {}
+        mut tensor<f32, [2]> y8_u32 ← tf32[2] {}
+
+        bf4.linear_matvec_u8(w_u8_t, s4_t, x_t, mut y4_u8, 1 ∷ i32, 4 ∷ i32)
+        bf4.linear_matvec_u32(w_u32_t, s4_t, x_t, mut y4_u32, 1 ∷ i32, 4 ∷ i32)
+        bf4.linear_matvec_u32(w_u32_t, s8_t, x_t, mut y8_u32, 1 ∷ i32, 8 ∷ i32)
+
+        assert close(y4_u8[[0]], y4_ref[0])
+        assert close(y4_u8[[1]], y4_ref[1])
+        assert close(y4_u32[[0]], y4_ref[0])
+        assert close(y4_u32[[1]], y4_ref[1])
+        assert close(y8_u32[[0]], y8_ref[0])
+        assert close(y8_u32[[1]], y8_ref[1])
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "BlockFp4 gather_u32" {
+    mut tensor<u32, [1, 1]> w ← tu32[1, 1] {}
+    w[[0, 0]] ← 0x44440022 ∷ u32
+    mut tensor<u8, [1, 1]> sc ← tu8[1, 1] {}
+    sc[[0, 0]] ← 128 ∷ u8
+    mut tensor<i32, [1]> ids ← ti32[1] {}
+    ids[[0]] ← 0 ∷ i32
+    mut tensor<f32, [8]> out ← tf32[8] {}
+    bf4.gather_u32(w, sc, ids, mut out, 1 ∷ i32, 8 ∷ i32)
+    assert close(out[[0]], 2.0 ∷ f32)
+    assert close(out[[2]], 0.0 ∷ f32)
+    assert close(out[[4]], 4.0 ∷ f32)
+}
