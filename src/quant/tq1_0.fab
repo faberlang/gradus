@@ -1,0 +1,267 @@
++++ toml
+locale = "en"
+
++++ faber
+# GGML TQ1_0 as a named block genus, decode helpers, and Metal kernels.
+#
+# Public import: import from "gradus:quant/tq1_0" tq1_0
+#
+# A TQ1_0 block quantizes 256 ternary weights {-1, 0, +1} in base-3:
+#   - qs[48]: 5 ternary digits per byte (3^5 = 243 < 256) for 240 weights
+#             (32-byte chunks for 0..159, 16-byte chunk for 160..239)
+#   - qh[4]:  4 ternary digits per byte for weights 240..255
+#   - d:      ggml_half scale (2 bytes)
+# On disk a block is 54 bytes, little-endian, with no padding.
+
+@ public
+const int TQ1_0_ELEMENTS = 256
+
+@ public
+const int TQ1_0_BYTES = 54
+
+const list<u32, size 5> POW3 = [1 ∷ u32, 3 ∷ u32, 9 ∷ u32, 27 ∷ u32, 81 ∷ u32]
+
+@ public
+class TQ1_0 {
+    let list<u8, size 48> qs
+    let list<u8, size 4> qh
+    let f16 d
+}
+
+@ public
+union TQ1_0Error {
+    @ shared
+    string message
+
+    BadBlock,
+    BadScale
+}
+
+fn is_nan_half_bits(int bits) → bool {
+    if bits ⇒ 10 ∧ 31 ≡ 31 {
+        if bits ∧ 1023 ≢ 0 then return true
+    }
+    return false
+}
+
+@ public
+fn decode(TQ1_0 b, i32 k) → f32 {
+    let int ki ← k ↦ int
+    mut int byte_val ← 0
+    mut int p ← 1
+    if ki ≺ 160 {
+        byte_val ← b.qs[ki % 32] ↦ int
+        p ← POW3[(ki / 32) % 5] ↦ int
+    }
+    elif ki ≺ 240 {
+        byte_val ← b.qs[32 + ki % 16] ↦ int
+        p ← POW3[(ki / 16) % 5] ↦ int
+    }
+    else {
+        byte_val ← b.qh[ki % 4] ↦ int
+        p ← POW3[(ki / 4) % 4] ↦ int
+    }
+    let int q_u8 ← (byte_val * p) ∧ 255
+    let int xi ← (q_u8 * 3) ⇒ 8
+    return ((xi - 1) ↦ f32) * (b.d ↦ f32)
+}
+
+@ public
+fn from_bytes(list<u8> raw) → TQ1_0 ⇥ TQ1_0Error {
+    if raw.length() ≢ TQ1_0_BYTES {
+        throw variant BadBlock { message = "TQ1_0 block byte length mismatch" }
+    }
+    let u16 d_bits ← raw[52 ‥ 54] ↦ u16 via le ⊥ 0 ∷ u16
+    if is_nan_half_bits(d_bits ↦ int) {
+        throw variant BadScale { message = "NaN half scale d in TQ1_0 block" }
+    }
+    let f16 d ← (d_bits ↦ b16) ↦ f16
+    do {
+        return TQ1_0 { qs = raw[0 ‥ 48] ↦ list<u8, size 48>, qh = raw[48 ‥ 52] ↦ list<u8, size 4>, d = d }
+    }
+    catch err {
+        throw variant BadBlock { message = "TQ1_0 block byte length mismatch" }
+    }
+}
+
+@ public
+fn decode_block(list<u8> raw) → list<f32> ⇥ TQ1_0Error {
+    let TQ1_0 b ← from_bytes(raw)
+    mut list<f32> y ← empty
+    for exclusive TQ1_0_ELEMENTS let k {
+        y.append(decode(b, k ↦ i32 ⊥ 0))
+    }
+    return y
+}
+
+@ public
+kernel decode_tensor<size N>(tensor<TQ1_0, [N]> blocks, mut tensor<f32, [N, 256]> output) → void {
+    for from output at [b, k] thread lane {
+        let TQ1_0 blk ← blocks[[b]]
+        mut u32 byte_val ← 0 ∷ u32
+        mut u32 p ← 1 ∷ u32
+        if k ≺ 160 {
+            byte_val ← blk.qs[k % 32] ↦ u32
+            p ← POW3[(k / 32) % 5]
+        }
+        elif k ≺ 240 {
+            byte_val ← blk.qs[32 + k % 16] ↦ u32
+            p ← POW3[(k / 16) % 5]
+        }
+        else {
+            byte_val ← blk.qh[k % 4] ↦ u32
+            p ← POW3[(k / 4) % 4]
+        }
+        let u32 q_u8 ← (((byte_val * p) ↦ b32) ∧ (255 ∷ b32)) ↦ u32
+        let i32 xi ← ((((q_u8 * (3 ∷ u32)) ↦ b32) ⇒ (8 ∷ u32)) ↦ u32) ↦ wrapping<i32>
+        output[[b, k]] ← ((xi - (1 ∷ i32)) ↦ f32) * (blk.d ↦ f32)
+    }
+}
+
+# Resident TQ1_0 fused block-dequantization matrix-vector product: y = dequant(blocks) * x.
+# Intentionally keeps weights packed in TQ1_0 blocks without materializing a dense
+# tensor<f32, [Out, In]> matrix (the dense `⇇ ·` glyph does not accept packed block structs).
+@ public
+kernel linear_matvec<size Out, size Blocks, size In>(tensor<TQ1_0, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out]> y) → void {
+    assert (Blocks ↦ int) * 256 ≡ (In ↦ int)
+
+    for from y at [row] thread lane {
+        y[[row]] ← reduce via sum exclusive In let j {
+            let i32 b ← j / 256
+            let i32 k ← j % 256
+            let TQ1_0 blk ← blocks[[row, b]]
+            mut u32 byte_val ← 0 ∷ u32
+            mut u32 p ← 1 ∷ u32
+            if k ≺ 160 {
+                byte_val ← blk.qs[k % 32] ↦ u32
+                p ← POW3[(k / 32) % 5]
+            }
+            elif k ≺ 240 {
+                byte_val ← blk.qs[32 + k % 16] ↦ u32
+                p ← POW3[(k / 16) % 5]
+            }
+            else {
+                byte_val ← blk.qh[k % 4] ↦ u32
+                p ← POW3[(k / 4) % 4]
+            }
+            let u32 q_u8 ← (((byte_val * p) ↦ b32) ∧ (255 ∷ b32)) ↦ u32
+            let i32 xi ← ((((q_u8 * (3 ∷ u32)) ↦ b32) ⇒ (8 ∷ u32)) ↦ u32) ↦ wrapping<i32>
+            let f32 w ← ((xi - (1 ∷ i32)) ↦ f32) * (blk.d ↦ f32)
+            return w * x[[j]]
+        }
+    }
+}
+
+# Resident TQ1_0 embedding gather: out[j] = dequant(blocks[ids[0]])[j].
+@ public
+kernel gather<size V, size Blocks, size D>(tensor<TQ1_0, [V, Blocks]> blocks, tensor<i32, [1]> ids, mut tensor<f32, [D]> out) → void {
+    assert (Blocks ↦ int) * 256 ≡ (D ↦ int)
+
+    for from out at [j] thread lane {
+        let i32 row ← ids[[0]]
+        let i32 b ← j / 256
+        let i32 k ← j % 256
+        let TQ1_0 blk ← blocks[[row, b]]
+        mut u32 byte_val ← 0 ∷ u32
+        mut u32 p ← 1 ∷ u32
+        if k ≺ 160 {
+            byte_val ← blk.qs[k % 32] ↦ u32
+            p ← POW3[(k / 32) % 5]
+        }
+        elif k ≺ 240 {
+            byte_val ← blk.qs[32 + k % 16] ↦ u32
+            p ← POW3[(k / 16) % 5]
+        }
+        else {
+            byte_val ← blk.qh[k % 4] ↦ u32
+            p ← POW3[(k / 4) % 4]
+        }
+        let u32 q_u8 ← (((byte_val * p) ↦ b32) ∧ (255 ∷ b32)) ↦ u32
+        let i32 xi ← ((((q_u8 * (3 ∷ u32)) ↦ b32) ⇒ (8 ∷ u32)) ↦ u32) ↦ wrapping<i32>
+        out[[j]] ← ((xi - (1 ∷ i32)) ↦ f32) * (blk.d ↦ f32)
+    }
+}
+
++++ faber test
+import from "gradus:quant/tq1_0" let tq1_0
+
+fn make_raw(int d_lo, int d_hi, int qs_fill, int qh_fill) → list<u8> {
+    mut list<u8> raw ← empty
+    for exclusive 48 let ? {
+        raw.append(qs_fill ↦ u8 ⊥ 0)
+    }
+    for exclusive 4 let ? {
+        raw.append(qh_fill ↦ u8 ⊥ 0)
+    }
+    raw.append(d_lo ↦ u8 ⊥ 0)
+    raw.append(d_hi ↦ u8 ⊥ 0)
+    return raw
+}
+
+test "TQ1_0 layout: 54 bytes per 256 weights" {
+    assert tq1_0.TQ1_0_ELEMENTS ≡ 256
+    assert tq1_0.TQ1_0_BYTES ≡ 54
+}
+
+test "TQ1_0 from_bytes rejects bad length and NaN scale" {
+    mut bool bad_len ← false
+    do {
+        tq1_0.from_bytes(empty)
+    }
+    catch err {
+        bad_len ← true
+    }
+    assert bad_len
+
+    mut bool bad_nan ← false
+    do {
+        tq1_0.from_bytes(make_raw(1, 124, 0, 0))
+    }
+    catch err {
+        bad_nan ← true
+    }
+    assert bad_nan
+}
+
+test "TQ1_0 decode, decode_tensor, and linear_matvec match across all 3 segments" {
+    # d = 1.0 (0x3c00 -> [0, 60]).
+    # qs[j] = 0 -> all -1.0; qh[j] = 255 (= ceil(242 * 256 / 243) -> all 4 fixed-point base-3 digits are 2 -> +1.0).
+    let list<u8> raw ← make_raw(0, 60, 0, 255)
+    do {
+        let tq1_0.TQ1_0 blk ← tq1_0.from_bytes(raw)
+        assert tq1_0.decode(blk, 0 ∷ i32) ≡ -1.0 ∷ f32
+        assert tq1_0.decode(blk, 160 ∷ i32) ≡ -1.0 ∷ f32
+        assert tq1_0.decode(blk, 240 ∷ i32) ≡ 1.0 ∷ f32
+        assert tq1_0.decode(blk, 255 ∷ i32) ≡ 1.0 ∷ f32
+    }
+    catch err {
+        assert false
+    }
+
+    let list<b8> buf ↤ raw
+    do {
+        let tensor<tq1_0.TQ1_0, [1]> blocks ← buf ↦ tensor<tq1_0.TQ1_0, [1]> via le
+        mut tensor<f32, [1, 256]> out ← tf32[1, 256] {}
+        tq1_0.decode_tensor(blocks, mut out)
+        for exclusive 240 let k {
+            assert out[[0, k]] ≡ -1.0 ∷ f32
+        }
+        for range 240 ‥ 256 let k {
+            assert out[[0, k]] ≡ 1.0 ∷ f32
+        }
+
+        let tensor<tq1_0.TQ1_0, [1, 1]> w ← buf ↦ tensor<tq1_0.TQ1_0, [1, 1]> via le
+        mut list<f32> xv ← empty
+        for exclusive 256 let ? {
+            xv.append(1.0 ∷ f32)
+        }
+        let tensor<f32, [256]> xt ↤ xv
+        mut tensor<f32, [1]> y ← tf32[1] {}
+        tq1_0.linear_matvec(w, xt, mut y)
+        # 240 * (-1) + 16 * (+1) = -224.0
+        assert y[[0]] ≡ -224.0 ∷ f32
+    }
+    catch err {
+        assert false
+    }
+}
