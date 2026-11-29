@@ -6,8 +6,10 @@ Device-resident Metal runner for the 2 ternary GGUF quant variants of `SmolLM2-1
 
 ```bash
 faber run --device metal exempla/quant-corpus-gguf-ternary -- \
-  /path/to/smollm2-1.7b-tq2_0.gguf tq2_0
+  /path/to/smollm2-1.7b-tq2_0.gguf [tq2_0|tq1_0] [--verify]
 ```
+
+Pass `--verify` to fail closed against the pinned oracle (`tq2_0` full 32-token match; `tq1_0` 12-token prefix match).
 
 ## Pinned Metal Oracle Receipts
 
