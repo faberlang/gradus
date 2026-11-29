@@ -1,0 +1,178 @@
++++ toml
+locale = "en"
+
++++ faber
+# GGML Q4_0 as a named block genus, decode helpers, and Metal kernels.
+#
+# Public import: import from "gradus:quant/q4_0" q4_0
+#
+# A Q4_0 block quantizes 32 weights to symmetric 4-bit integers (-8..7) with
+# one half scale `d`. On disk a block is 18 bytes, little-endian, no padding:
+#
+#     block_q4_0 { ggml_half d; uint8_t qs[16]; }
+#
+# Low nibbles `qs[j] & 0x0F` decode to elements `0..15`, and high nibbles
+# `qs[j] >> 4` decode to elements `16..31`:
+#
+#     y[j]      = ((qs[j] & 0x0F) - 8) * f32(d)
+#     y[j + 16] = ((qs[j] >> 4)   - 8) * f32(d)
+
+@ public
+const int Q4_0_ELEMENTS = 32
+
+@ public
+const int Q4_0_BYTES = 18
+
+@ public
+class Q4_0 {
+    let f16 d
+    let list<u8, size 16> qs
+}
+
+@ public
+union Q4_0Error {
+    @ shared
+    string message
+
+    BadBlock,
+    BadScale
+}
+
+fn is_nan_half_bits(int bits) → bool {
+    if bits ⇒ 10 ∧ 31 ≡ 31 {
+        if bits ∧ 1023 ≢ 0 then return true
+    }
+    return false
+}
+
+@ public
+fn decode(Q4_0 b, i32 k) → f32 {
+    let int idx ← k ↦ int
+    let int q ← idx ≺ 16 ✓ (b.qs[idx] ↦ int) ∧ 15 ✗ (b.qs[idx - 16] ↦ int) ⇒ 4
+    return ((q - 8) ↦ f32) * (b.d ↦ f32)
+}
+
+@ public
+fn from_bytes(list<u8> raw) → Q4_0 ⇥ Q4_0Error {
+    if raw.length() ≢ Q4_0_BYTES {
+        throw variant BadBlock { message = "Q4_0 block byte length mismatch" }
+    }
+    let u16 d_bits ← raw[0 ‥ 2] ↦ u16 via le ⊥ 0 ∷ u16
+    if is_nan_half_bits(d_bits ↦ int) {
+        throw variant BadScale { message = "NaN half scale in Q4_0 block" }
+    }
+    let f16 d ← (d_bits ↦ b16) ↦ f16
+    do {
+        return Q4_0 { d = d, qs = raw[2 ‥ 18] ↦ list<u8, size 16> }
+    }
+    catch err {
+        throw variant BadBlock { message = "Q4_0 block byte length mismatch" }
+    }
+}
+
+@ public
+fn decode_block(list<u8> raw) → list<f32> ⇥ Q4_0Error {
+    let Q4_0 b ← from_bytes(raw)
+    let f32 d ← b.d ↦ f32
+    mut list<f32> y ← empty
+    for exclusive Q4_0_ELEMENTS let ? {
+        y.append(0.0 ∷ f32)
+    }
+    for exclusive 16 let j {
+        let int byte ← b.qs[j] ↦ int
+        y[j] ← (((byte ∧ 15) - 8) ↦ f32) * d
+        y[j + 16] ← (((byte ⇒ 4) - 8) ↦ f32) * d
+    }
+    return y
+}
+
+@ public
+kernel decode_tensor<size N>(tensor<Q4_0, [N]> blocks, mut tensor<f32, [N, 32]> output) → void {
+    for from output at [b, k] thread lane {
+        let Q4_0 blk ← blocks[[b]]
+        let i32 qbyte ← blk.qs[k % 16] ↦ i32
+        let i32 qi ← k ≺ 16 ✓ qbyte % 16 - 8 ✗ qbyte / 16 - 8
+        output[[b, k]] ← (qi ↦ f32) * (blk.d ↦ f32)
+    }
+}
+
+# Resident Q4_0 matrix-vector product: y = dequant(blocks) * x.
+@ public
+kernel linear_matvec<size Out, size Blocks, size In>(tensor<Q4_0, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out]> y) → void {
+    assert (Blocks ↦ int) * 32 ≡ (In ↦ int)
+
+    for from y at [row] thread lane {
+        y[[row]] ← reduce via sum exclusive In let j {
+            let i32 b ← j / 32
+            let i32 k ← j % 32
+            let Q4_0 blk ← blocks[[row, b]]
+            let i32 qi ← k ≺ 16 ✓ (blk.qs[k] ↦ i32) % 16 - 8 ✗ (blk.qs[k - 16] ↦ i32) / 16 - 8
+            return (qi ↦ f32) * (blk.d ↦ f32) * x[[j]]
+        }
+    }
+}
+
+# Resident Q4_0 embedding gather: out[j] = dequant(blocks[ids[0]])[j].
+@ public
+kernel gather<size V, size Blocks, size D>(tensor<Q4_0, [V, Blocks]> blocks, tensor<i32, [1]> ids, mut tensor<f32, [D]> out) → void {
+    assert (Blocks ↦ int) * 32 ≡ (D ↦ int)
+
+    for from out at [j] thread lane {
+        let i32 row ← ids[[0]]
+        let i32 b ← j / 32
+        let i32 k ← j % 32
+        let Q4_0 blk ← blocks[[row, b]]
+        let i32 qi ← k ≺ 16 ✓ (blk.qs[k] ↦ i32) % 16 - 8 ✗ (blk.qs[k - 16] ↦ i32) / 16 - 8
+        out[[j]] ← (qi ↦ f32) * (blk.d ↦ f32)
+    }
+}
+
++++ faber test
+import from "gradus:quant/q4_0" q4_0
+
+fn bytes_of(list<int> vals) → list<u8> {
+    return vals.map(int v ∴ v ↦ u8 ⊥ 0)
+}
+
+test "q4_0 decode_block signed nibbles with unit scale" {
+    # d = 1.0 (0x3C00 -> [0, 60]); byte 0 = 0x90 (lo=0->-8, hi=9->+1)
+    mut list<int> raw ← [0, 60, 144]
+    for range 1 ‥ 16 let ? {
+        raw.append(136)
+    }
+    do {
+        let list<f32> y ← q4_0.decode_block(bytes_of(raw))
+        assert y.length() ≡ 32
+        assert y[0] ≡ (-8.0 ∷ f32)
+        assert y[16] ≡ (1.0 ∷ f32)
+        assert y[1] ≡ (0.0 ∷ f32)
+        assert y[17] ≡ (0.0 ∷ f32)
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "q4_0 from_bytes rejects bad length and NaN scale" {
+    mut bool bad_len ← false
+    do {
+        q4_0.from_bytes(bytes_of([0, 60]))
+    }
+    catch err {
+        bad_len ← true
+    }
+    assert bad_len
+
+    mut bool bad_nan ← false
+    do {
+        mut list<int> nan_raw ← [1, 124]
+        for range 0 ‥ 16 let ? {
+            nan_raw.append(0)
+        }
+        q4_0.from_bytes(bytes_of(nan_raw))
+    }
+    catch err {
+        bad_nan ← true
+    }
+    assert bad_nan
+}
