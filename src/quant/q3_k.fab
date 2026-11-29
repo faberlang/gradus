@@ -1,0 +1,249 @@
++++ toml
+locale = "en"
+
++++ faber
+# GGML Q3_K as a named block genus, decode helpers, and Metal kernels.
+#
+# Public import: import from "gradus:quant/q3_k" q3_k
+#
+# A Q3_K super-block quantizes 256 weights to signed 3-bit integers (-4..3)
+# across 16 sub-blocks of 16 weights, with 6-bit signed scales packed into 12
+# bytes and one half super-block scale d. On disk a block is 110 bytes:
+#
+#     block_q3_k { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; ggml_half d; }
+
+@ public
+const int Q3_K_ELEMENTS = 256
+
+@ public
+const int Q3_K_BYTES = 110
+
+@ public
+class Q3_K {
+    let list<u8, size 32> hmask
+    let list<u8, size 64> qs
+    let list<u8, size 12> scales
+    let f16 d
+}
+
+@ public
+union Q3_KError {
+    @ shared
+    string message
+
+    BadBlock,
+    BadScale
+}
+
+fn is_nan_half_bits(int bits) → bool {
+    if bits ⇒ 10 ∧ 31 ≡ 31 {
+        if bits ∧ 1023 ≢ 0 then return true
+    }
+    return false
+}
+
+@ public
+fn decode(Q3_K b, i32 k) → f32 {
+    let int ki ← k ↦ int
+    let int n ← ki / 128
+    let int rem ← ki % 128
+    let int g ← rem / 32
+    let int l ← rem % 32
+    let int sc_idx ← ki / 16
+    let int lo_byte ← b.scales[sc_idx % 8] ↦ int
+    let int lo4 ← sc_idx ≺ 8 ✓ lo_byte ∧ 15 ✗ lo_byte ⇒ 4
+    let int hi_byte ← b.scales[8 + sc_idx % 4] ↦ int
+    let int hi2 ← (hi_byte ⇒ (sc_idx / 4 * 2)) ∧ 3
+    let int sc ← (lo4 ∨ (hi2 * 16)) - 32
+    let int q_byte ← b.qs[n * 32 + l] ↦ int
+    let int q2 ← (q_byte ⇒ (g * 2)) ∧ 3
+    let int hm_byte ← b.hmask[l] ↦ int
+    let int hbit ← (hm_byte ⇒ (n * 4 + g)) ∧ 1
+    let int q ← q2 - (1 - hbit) * 4
+    return (b.d ↦ f32) * (sc ↦ f32) * (q ↦ f32)
+}
+
+@ public
+fn from_bytes(list<u8> raw) → Q3_K ⇥ Q3_KError {
+    if raw.length() ≢ Q3_K_BYTES {
+        throw variant BadBlock { message = "Q3_K block byte length mismatch" }
+    }
+    let u16 d_bits ← raw[108 ‥ 110] ↦ u16 via le ⊥ 0 ∷ u16
+    if is_nan_half_bits(d_bits ↦ int) {
+        throw variant BadScale { message = "NaN half scale in Q3_K block" }
+    }
+    let f16 d ← (d_bits ↦ b16) ↦ f16
+    do {
+        return Q3_K {
+            hmask = raw[0 ‥ 32] ↦ list<u8, size 32>,
+            qs = raw[32 ‥ 96] ↦ list<u8, size 64>,
+            scales = raw[96 ‥ 108] ↦ list<u8, size 12>,
+            d = d
+        }
+    }
+    catch err {
+        throw variant BadBlock { message = "Q3_K block byte length mismatch" }
+    }
+}
+
+@ public
+fn decode_block(list<u8> raw) → list<f32> ⇥ Q3_KError {
+    let Q3_K b ← from_bytes(raw)
+    mut list<f32> y ← empty
+    for exclusive Q3_K_ELEMENTS let k {
+        y.append(decode(b, k ↦ i32 ⊥ 0))
+    }
+    return y
+}
+
+@ public
+kernel decode_tensor<size N>(tensor<Q3_K, [N]> blocks, mut tensor<f32, [N, 256]> output) → void {
+    for from output at [b, k] thread lane {
+        let Q3_K blk ← blocks[[b]]
+        let i32 n ← k / 128
+        let i32 rem ← k % 128
+        let i32 g ← rem / 32
+        let i32 l ← rem % 32
+        let i32 sc_idx ← k / 16
+        let i32 lo_byte ← blk.scales[sc_idx % 8] ↦ i32
+        let i32 lo4 ← sc_idx ≺ 8 ✓ lo_byte % 16 ✗ lo_byte / 16
+        let i32 hi_byte ← blk.scales[8 + sc_idx % 4] ↦ i32
+        let i32 hi2 ← (((hi_byte ↦ b32) ⇒ ((sc_idx / 4 * 2) ↦ wrapping<u32>)) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        let i32 sc ← lo4 + hi2 * 16 - 32
+        let i32 q_byte ← blk.qs[n * 32 + l] ↦ i32
+        let i32 q2 ← (((q_byte ↦ b32) ⇒ ((g * 2) ↦ wrapping<u32>)) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        let i32 hm_byte ← blk.hmask[l] ↦ i32
+        let i32 hbit ← (((hm_byte ↦ b32) ⇒ ((n * 4 + g) ↦ wrapping<u32>)) ∧ (1 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        let i32 q ← q2 - (1 - hbit) * 4
+        output[[b, k]] ← (blk.d ↦ f32) * (sc ↦ f32) * (q ↦ f32)
+    }
+}
+
+# Resident Q3_K fused block-dequantization matrix-vector product: y = dequant(blocks) * x.
+# Intentionally keeps weights packed in Q3_K blocks without materializing a dense
+# tensor<f32, [Out, In]> matrix (the dense `⇇ ·` glyph does not accept packed block structs).
+@ public
+kernel linear_matvec<size Out, size Blocks, size In>(tensor<Q3_K, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out]> y) → void {
+    assert (Blocks ↦ int) * 256 ≡ (In ↦ int)
+
+    for from y at [row] thread lane {
+        y[[row]] ← reduce via sum exclusive In let j {
+            let i32 b ← j / 256
+            let i32 k ← j % 256
+            let i32 n ← k / 128
+            let i32 rem ← k % 128
+            let i32 g ← rem / 32
+            let i32 l ← rem % 32
+            let i32 sc_idx ← k / 16
+            let Q3_K blk ← blocks[[row, b]]
+            let i32 lo_byte ← blk.scales[sc_idx % 8] ↦ i32
+            let i32 lo4 ← sc_idx ≺ 8 ✓ lo_byte % 16 ✗ lo_byte / 16
+            let i32 hi_byte ← blk.scales[8 + sc_idx % 4] ↦ i32
+            let i32 hi2 ← (((hi_byte ↦ b32) ⇒ ((sc_idx / 4 * 2) ↦ wrapping<u32>)) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+            let i32 sc ← lo4 + hi2 * 16 - 32
+            let i32 q_byte ← blk.qs[n * 32 + l] ↦ i32
+            let i32 q2 ← (((q_byte ↦ b32) ⇒ ((g * 2) ↦ wrapping<u32>)) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+            let i32 hm_byte ← blk.hmask[l] ↦ i32
+            let i32 hbit ← (((hm_byte ↦ b32) ⇒ ((n * 4 + g) ↦ wrapping<u32>)) ∧ (1 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+            let i32 q ← q2 - (1 - hbit) * 4
+            return (blk.d ↦ f32) * (sc ↦ f32) * (q ↦ f32) * x[[j]]
+        }
+    }
+}
+
+# Resident Q3_K embedding gather: out[j] = dequant(blocks[ids[0]])[j].
+@ public
+kernel gather<size V, size Blocks, size D>(tensor<Q3_K, [V, Blocks]> blocks, tensor<i32, [1]> ids, mut tensor<f32, [D]> out) → void {
+    assert (Blocks ↦ int) * 256 ≡ (D ↦ int)
+
+    for from out at [j] thread lane {
+        let i32 row ← ids[[0]]
+        let i32 b ← j / 256
+        let i32 k ← j % 256
+        let i32 n ← k / 128
+        let i32 rem ← k % 128
+        let i32 g ← rem / 32
+        let i32 l ← rem % 32
+        let i32 sc_idx ← k / 16
+        let Q3_K blk ← blocks[[row, b]]
+        let i32 lo_byte ← blk.scales[sc_idx % 8] ↦ i32
+        let i32 lo4 ← sc_idx ≺ 8 ✓ lo_byte % 16 ✗ lo_byte / 16
+        let i32 hi_byte ← blk.scales[8 + sc_idx % 4] ↦ i32
+        let i32 hi2 ← (((hi_byte ↦ b32) ⇒ ((sc_idx / 4 * 2) ↦ wrapping<u32>)) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        let i32 sc ← lo4 + hi2 * 16 - 32
+        let i32 q_byte ← blk.qs[n * 32 + l] ↦ i32
+        let i32 q2 ← (((q_byte ↦ b32) ⇒ ((g * 2) ↦ wrapping<u32>)) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        let i32 hm_byte ← blk.hmask[l] ↦ i32
+        let i32 hbit ← (((hm_byte ↦ b32) ⇒ ((n * 4 + g) ↦ wrapping<u32>)) ∧ (1 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        let i32 q ← q2 - (1 - hbit) * 4
+        out[[j]] ← (blk.d ↦ f32) * (sc ↦ f32) * (q ↦ f32)
+    }
+}
+
++++ faber test
+import from "gradus:quant/q3_k" q3_k
+
+fn bytes_of(list<int> vals) → list<u8> {
+    return vals.map(int v ∴ v ↦ u8 ⊥ 0)
+}
+
+test "q3_k decode_block 6-bit signed scale and hmask bit" {
+    # hmask[0] = 1 (k=0 has hbit=1, k=32 has hbit=0)
+    # qs[0] = 0b_00_00_01_10 = 6 -> k=0 has q2=2, k=32 has q2=1
+    # scales[0] = 3 (lo4=3), scales[8] = 2 (hi2=2 for sc_idx=0) -> sc = (3 + 32) - 32 = 3
+    # d = 1.0 (0x3C00 -> [0, 60])
+    mut list<int> raw ← empty
+    raw.append(1)
+    for range 1 ‥ 32 let ? {
+        raw.append(0)
+    }
+    raw.append(6)
+    for range 1 ‥ 64 let ? {
+        raw.append(0)
+    }
+    raw.append(3)
+    for range 1 ‥ 8 let ? {
+        raw.append(0)
+    }
+    raw.append(2)
+    for range 9 ‥ 12 let ? {
+        raw.append(0)
+    }
+    raw.append(0)
+    raw.append(60)
+    do {
+        let list<f32> y ← q3_k.decode_block(bytes_of(raw))
+        assert y.length() ≡ 256
+        # k=0: d=1.0 * sc=3 * (q2=2 - 0) = 6.0
+        assert y[0] ≡ (6.0 ∷ f32)
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "q3_k from_bytes rejects bad length and NaN scale" {
+    mut bool bad_len ← false
+    do {
+        q3_k.from_bytes(bytes_of([0, 60]))
+    }
+    catch err {
+        bad_len ← true
+    }
+    assert bad_len
+
+    mut bool bad_nan ← false
+    do {
+        mut list<int> nan_raw ← empty
+        for range 0 ‥ 108 let ? {
+            nan_raw.append(0)
+        }
+        nan_raw.append(1)
+        nan_raw.append(124)
+        q3_k.from_bytes(bytes_of(nan_raw))
+    }
+    catch err {
+        bad_nan ← true
+    }
+    assert bad_nan
+}
