@@ -6,8 +6,10 @@ Device-resident Metal runner for `gguf/iq3_s` and `gguf/iq3_xxs` (`SmolLM2-1.7B-
 
 ```bash
 faber run --device metal exempla/quant-corpus-gguf-iq3 -- \
-  /path/to/smollm2-1.7b-iq3_s.gguf iq3_s
+  /path/to/smollm2-1.7b-iq3_s.gguf [iq3_s|iq3_xxs] [--verify]
 ```
+
+Pass `--verify` to fail closed if `decoded_eos` does not match the pinned oracle string (`oracle_verify=PASS` on match).
 
 ## Pinned Metal Oracle Receipts
 
