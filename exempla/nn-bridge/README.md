@@ -29,7 +29,7 @@ to the staged family.
 
 ```
 faber check exempla/nn-bridge
-faber run --target fmir exempla/nn-bridge
+faber run exempla/nn-bridge
 ```
 
 Known status, honestly: the staged comparison for the per-channel

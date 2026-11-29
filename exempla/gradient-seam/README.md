@@ -46,7 +46,7 @@ transform type-check).
 **No executed run is claimed here.** Campaign posture (PML6): exempla e2e and
 proba execution remain on the **FMIR lever** until that pre-release item opens.
 The co-located source header still records the library-import residual for
-`faber run -t fmir` on library-importing packages; the self-contained
+`faber run` on library-importing packages; the self-contained
 companion path lives in `exempla/gradient-seam-nolib/`.
 
 Historical S0-D rebaseline evidence (toolchain-dependent; not a standing
@@ -57,7 +57,7 @@ To run once the FMIR lever opens:
 
 ```bash
 faber check .
-faber run -t fmir .
+faber run .
 # compare printed loss / grad_w / FD diffs to the oracle table above
 ```
 

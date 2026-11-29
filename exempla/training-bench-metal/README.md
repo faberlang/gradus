@@ -78,6 +78,6 @@ fn mean_lin(tensor<f32, [32, 32]> x, tensor<f32, [32, 32]> w, tensor<f32, [32, 3
 ```
 
 with `x[i,j] = (7i + 3j) % 11 - 5`, `w[i,j] = (5i + 2j + 1) % 13 - 6`, `b = 0`:
-`--device reference` gives 0.024414063, `--device metal` gives -0.16015625. At
+`--device interpreter` gives 0.024414063, `--device metal` gives -0.16015625. At
 8×8 and 4×4 the two agree. Do not quote the large mode's steps per second until
 this passes.

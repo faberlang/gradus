@@ -67,9 +67,8 @@ Command, from the Hand packet:
 
 ```text
 cd /Users/ianzepp/work/faberlang/worktrees/hand-5/gradus
-env FABER_LIBRARY_HOME=/Users/ianzepp/work/faberlang/worktrees/hand-5 \
-  /Users/ianzepp/work/faberlang/worktrees/hand-5/radix/target/debug/faber \
-  run --target fmir exempla/dense-swiglu
+/Users/ianzepp/work/faberlang/worktrees/hand-5/radix/target/debug/faber \
+  run --library-home /Users/ianzepp/work/faberlang/worktrees/hand-5 exempla/dense-swiglu
 ```
 
 Observed result (2026-08-14): exit `0`; 14 PASS lines and 0 FAIL lines:

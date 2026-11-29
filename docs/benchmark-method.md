@@ -116,7 +116,7 @@ Optional symbol inventory (zombie-doc / coverage, not a timing workload):
 ### 4.2 Per-consumer structural check (same gate, isolated)
 
 ```bash
-export FABER_BIN="${FABER_BIN:-../faber/target/debug/faber}"
+export FABER_BIN="${FABER_BIN:-../radix/target/debug/faber}"
 "$FABER_BIN" check .
 "$FABER_BIN" check exempla/gradient-seam
 "$FABER_BIN" check exempla/training-loop-mlp
@@ -134,7 +134,7 @@ When an auditor later records a CPU-reference wall time for one of the
 ```bash
 # Example shape — substitute WORKLOAD and the exact command under test.
 # Warmups discarded; N measured samples retained.
-export FABER_BIN="${FABER_BIN:-../faber/target/debug/faber}"
+export FABER_BIN="${FABER_BIN:-../radix/target/debug/faber}"
 WARMUPS=3
 SAMPLES=10
 CMD=("$FABER_BIN" check exempla/token-generation)   # example only
@@ -164,7 +164,7 @@ above pin the method only.
 ```bash
 # Shape only — runs when the FMIR lever is open. Owner: auditor.
 # Never claimed green from a Hand delivery unit.
-"$FABER_BIN" test   # cargo-backed faber test harness; tree-wide residual today
+"$FABER_BIN" test   # Cranelift JIT faber test harness; tree-wide residual today
 ```
 
 Until that harness is unblocked, the structural corpus

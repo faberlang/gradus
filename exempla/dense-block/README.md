@@ -1,8 +1,8 @@
 # dense-block — generic dense transformer block executed proof (REF-01-U1.5)
 
 This package is the executed proof for the REF-01-U1.5 generic dense
-transformer block in `gradus:transformer`. It runs through package MIR
-(`faber run --target fmir exempla/dense-block`) and prints PASS for every
+transformer block in `gradus:transformer`. It runs via `faber run`
+(`faber run exempla/dense-block`) and prints PASS for every
 pinned value (0 FAIL, exit 0).
 
 ## What is proved
@@ -55,7 +55,7 @@ error contract).
 ## Run
 
 ```
-faber run --target fmir exempla/dense-block
+faber run exempla/dense-block
 ```
 
 No device handle, no performance claim; forward-only (no autograd import).

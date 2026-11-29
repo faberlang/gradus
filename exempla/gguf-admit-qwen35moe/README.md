@@ -110,9 +110,8 @@ From the Hand packet:
 
 ```bash
 cd /Users/ianzepp/work/faberlang/worktrees/hand-13/gradus
-env FABER_LIBRARY_HOME=/Users/ianzepp/work/faberlang/worktrees/hand-13 \
-  /Users/ianzepp/work/faberlang/worktrees/hand-13/radix/target/debug/faber \
-  run --target fmir exempla/gguf-admit-qwen35moe -- \
+/Users/ianzepp/work/faberlang/worktrees/hand-13/radix/target/debug/faber \
+  run --library-home /Users/ianzepp/work/faberlang/worktrees/hand-13 exempla/gguf-admit-qwen35moe -- \
   /Users/ianzepp/Ai/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
   10991392 \
   0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b

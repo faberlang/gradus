@@ -52,7 +52,7 @@ To run once the FMIR lever opens:
 
 ```bash
 faber check .
-faber run -t fmir .
+faber run .
 # compare printed loss / grad_w / FD diffs to the oracle table above
 ```
 

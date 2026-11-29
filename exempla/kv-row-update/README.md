@@ -8,7 +8,7 @@ the final full-cache block; no per-write cache-sized output buffer is introduced
 Run with a library home that contains the repository as `gradus`:
 
 ```sh
-faber run exempla/kv-row-update --library-home "$LIBHOME" --device reference
+faber run exempla/kv-row-update --library-home "$LIBHOME" --device interpreter
 faber run exempla/kv-row-update --library-home "$LIBHOME" --device metal --stats
 ```
 

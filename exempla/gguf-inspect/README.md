@@ -49,9 +49,8 @@ test -e /tmp/faber-gguf-library-home-a1b/norma || \
   ln -s /Users/ianzepp/work/faberlang/norma \
   /tmp/faber-gguf-library-home-a1b/norma
 cd /Users/ianzepp/work/faberlang/worktrees/hand-1/gradus
-env FABER_LIBRARY_HOME=/tmp/faber-gguf-library-home-a1b \
-  /Users/ianzepp/work/faberlang/worktrees/hand-2/radix/target/debug/faber \
-  run --target fmir exempla/gguf-inspect -- \
+/Users/ianzepp/work/faberlang/worktrees/hand-2/radix/target/debug/faber \
+  run --library-home /tmp/faber-gguf-library-home-a1b exempla/gguf-inspect -- \
   /Users/ianzepp/Ai/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
   5948480 \
   6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653
