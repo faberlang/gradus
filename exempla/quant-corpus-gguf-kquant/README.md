@@ -6,8 +6,10 @@ Device-resident Metal runner for the 5 Wave D GGUF K-quant variants of `SmolLM2-
 
 ```bash
 faber run --device metal exempla/quant-corpus-gguf-kquant -- \
-  /path/to/smollm2-1.7b-q4_k_m.gguf [format]
+  /path/to/smollm2-1.7b-q4_k_m.gguf [format] [--verify]
 ```
+
+Pass `--verify` to fail closed if `decoded_eos` does not match the pinned oracle string (`oracle_verify=PASS` on match).
 
 ## Pinned Metal Oracle Receipts
 
