@@ -1,8 +1,8 @@
 # dense-gqa — multi-head attention with GQA executed proof (REF-01-U1.4)
 
 This package is the executed proof for the REF-01-U1.4 multi-head attention
-row in `gradus:attention`. It runs through package MIR
-(`faber run --target fmir exempla/dense-gqa`) and prints PASS for every
+row in `gradus:attention`. It runs via `faber run`
+(`faber run exempla/dense-gqa`) and prints PASS for every
 pinned value (0 FAIL, exit 0).
 
 ## What is proved
@@ -51,7 +51,7 @@ subset of the executed pins), with the full typed-error contract.
 ## Run
 
 ```
-faber run --target fmir exempla/dense-gqa
+faber run exempla/dense-gqa
 ```
 
 No device handle, no performance claim; forward-only (no autograd import).

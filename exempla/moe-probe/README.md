@@ -21,8 +21,7 @@ Component tier only: no token, logit, full-model, or device claim.
 
 ```bash
 cd gradus
-env FABER_LIBRARY_HOME=<workspace-root> \
-  <workspace-root>/radix/target/debug/faber run --target fmir exempla/moe-probe -- \
+<workspace-root>/radix/target/debug/faber run --library-home <workspace-root> exempla/moe-probe -- \
   /Users/ianzepp/ai/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf 10991392 \
   0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b
 ```

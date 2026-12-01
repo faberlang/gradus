@@ -68,7 +68,7 @@ faber check .
 `loss.mse` is mean squared error over the 2×2 f32 fixture; these inputs yield
 `0.25`. `faber check` is the standing proof that the import and call
 type-check. The training-loop package proof runs its library-to-library calls
-on the FMIR stepper (radix `43c0102ba`, regression-locked by `2e8042ae7`).
+(`faber run`; radix `43c0102ba`, regression-locked by `2e8042ae7`).
 This quickstart does not claim every package run, GPU training, or executed
 model performance.
 

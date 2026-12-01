@@ -120,8 +120,8 @@ This workload is **compile-validated** by `faber check` on the package
 expected token sequences are pinned by the co-located proba
 (`src/decode.proba` PML5-U6). **Executed token generation is
 env-blocked today** on the **FMIR lever** (CTO8-1 named pre-release
-item): the FMIR execution lane does not build — `faber run --target
-fmir` fails with `invalid MIR: named aggregate is missing required
+item): the FMIR execution lane does not build — `faber run` fails with
+`invalid MIR: named aggregate is missing required
 field` / `fmir image build failed` on the existing PML4 exempla (the
 recorded FMIR stepper / library-import gap). PML5-U6 is therefore
 **PARTIAL** per the standing bar: the proof is structural (composition +
@@ -129,7 +129,7 @@ f64 oracle pins) and executed value-identity (the run's printed tokens
 vs the pins, the deterministic replay byte identity) is deferred to the
 auditor-owned runtime-evidence gate. **No executed token is claimed.**
 
-To run the gate once the lane opens: `faber run -t fmir .` (FMIR lane)
+To run the gate once the lane opens: `faber run .` (or `faber run --device interpreter .`)
 and compare the printed token sequences against the pins above with the
 first-token-divergence rule — divergence, if any, is recorded at the
 first divergent token.

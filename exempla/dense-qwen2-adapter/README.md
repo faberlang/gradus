@@ -41,9 +41,8 @@ Command, from the Hand packet:
 
 ```text
 cd /Users/ianzepp/work/faberlang/worktrees/hand-11/gradus
-env FABER_LIBRARY_HOME=/Users/ianzepp/work/faberlang/worktrees/hand-11 \
-  /Users/ianzepp/work/faberlang/worktrees/hand-16/radix/target/debug/faber \
-  run --target fmir exempla/dense-qwen2-adapter
+/Users/ianzepp/work/faberlang/worktrees/hand-16/radix/target/debug/faber \
+  run --library-home /Users/ianzepp/work/faberlang/worktrees/hand-11 exempla/dense-qwen2-adapter
 ```
 
 Observed result (2026-08-14): exit `0`; 23 PASS lines and 0 FAIL lines.

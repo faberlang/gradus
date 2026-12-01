@@ -29,9 +29,8 @@ Command, from the Hand packet:
 
 ```text
 cd /Users/ianzepp/work/faberlang/worktrees/hand-8/gradus
-env FABER_LIBRARY_HOME=/tmp/faber-library-hand8 \
-  /Users/ianzepp/work/faberlang/worktrees/merge/radix/target/debug/faber \
-  run --target fmir exempla/dense-llama-adapter
+/Users/ianzepp/work/faberlang/worktrees/merge/radix/target/debug/faber \
+  run --library-home /tmp/faber-library-hand8 exempla/dense-llama-adapter
 ```
 
 Observed result (2026-08-14): exit `0`; 19 PASS lines and 0 FAIL lines.

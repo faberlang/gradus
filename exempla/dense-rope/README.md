@@ -1,8 +1,8 @@
 # dense-rope — configurable RoPE executed proof (REF-01-U1.3)
 
 This package is the executed proof for the REF-01-U1.3 configurable RoPE
-row in `gradus:attention`. It runs through package MIR
-(`faber run --target fmir exempla/dense-rope`) and prints PASS for every
+row in `gradus:attention`. It runs via `faber run`
+(`faber run exempla/dense-rope`) and prints PASS for every
 pinned value (0 FAIL, exit 0).
 
 ## What is proved
@@ -43,7 +43,7 @@ this exempla run is the executed proof).
 ## Run
 
 ```
-faber run --target fmir exempla/dense-rope
+faber run exempla/dense-rope
 ```
 
 No device handle, no performance claim; forward-only (no autograd import).

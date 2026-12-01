@@ -19,8 +19,7 @@ From the Hand packet (substitute the lane worktree paths):
 
 ```bash
 cd <hand-worktree>/gradus
-env FABER_LIBRARY_HOME=<worktree-root> \
-  <worktree>/radix/target/debug/faber run --target fmir exempla/gguf-materialize -- \
+<worktree>/radix/target/debug/faber run --library-home <worktree-root> exempla/gguf-materialize -- \
   /Users/ianzepp/ai/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf 10991392 \
   0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b
 ```
@@ -28,8 +27,7 @@ env FABER_LIBRARY_HOME=<worktree-root> \
 Fixture mode (unchanged from C3-U1):
 
 ```bash
-env FABER_LIBRARY_HOME=<worktree-root> \
-  <worktree>/radix/target/debug/faber run --target fmir exempla/gguf-materialize -- \
+<worktree>/radix/target/debug/faber run --library-home <worktree-root> exempla/gguf-materialize -- \
   fixtures/gguf/smollm2-360m-scaled-row.gguf
 ```
 
