@@ -136,7 +136,7 @@ a numbered learning path and first-open demo per capability, see
 [package]
 name = "hello-gradus"
 version = "0.1.0"
-edition = "2026"
+edition = "balbus"
 
 [paths]
 source = "src"

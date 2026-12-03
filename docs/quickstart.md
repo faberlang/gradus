@@ -32,7 +32,7 @@ as in the README, and a current `faber` binary on `PATH`.
 [package]
 name = "hello-gradus"
 version = "0.1.0"
-edition = "2026"
+edition = "balbus"
 
 [paths]
 source = "src"
