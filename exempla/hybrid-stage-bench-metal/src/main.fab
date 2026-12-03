@@ -18,6 +18,7 @@ import from "norma:time" let time
 const int CALLS_PER_PASS = 64
 const int TILED_CALLS_PER_PASS = 16
 const int PASSES = 6
+const int COMBINED_STEPS = 4
 
 @ public
 kernel synth_f32_mat<size R, size C>(tensor<f32, [R, C]> dom, mut tensor<f32, [R, C]> out, i32 seed, f32 amp) → void {
@@ -78,6 +79,26 @@ fn oracle_deltanet_readout_row(tensor<f32, [4096, 128]> prev_state, tensor<f32, 
         acc ← acc + ns * q[[hbase + i]]
     }
     return acc / (√ (dim ↦ f32))
+}
+
+fn dn_combined_separate<size D, size ConvCh, size RecRows, size VH, size RecCols>(tensor<f32, [ConvCh, D]> wqkv, tensor<f32, [RecRows, D]> wgate, tensor<f32, [VH, D]> wbeta, tensor<f32, [VH, D]> walpha, tensor<f32, [D]> x, tensor<f32, [VH]> dt_bias, tensor<f32, [VH]> a_row, tensor<f32, [RecRows]> q, tensor<f32, [RecRows]> k, tensor<f32, [RecRows]> v, mut tensor<f32, [ConvCh]> qkv_mixed, mut tensor<f32, [RecRows]> z, mut tensor<f32, [VH]> beta_raw, mut tensor<f32, [VH]> alpha_raw, mut tensor<f32, [VH]> decay, mut tensor<f32, [VH]> beta, mut tensor<f32, [RecRows, RecCols]> prev, mut tensor<f32, [RecRows, RecCols]> next, mut tensor<f32, [RecRows]> out) → void {
+    do device {
+        ds.gemv(wqkv, x, mut qkv_mixed)
+        ds.gemv(wgate, x, mut z)
+        ds.gemv(wbeta, x, mut beta_raw)
+        ds.gemv(walpha, x, mut alpha_raw)
+        dhk.deltanet_gates(alpha_raw, dt_bias, a_row, beta_raw, mut decay, mut beta)
+        dhk.delta_net_update(prev, k, v, decay, beta, mut next)
+        dhk.delta_net_readout(next, q, mut out)
+    }
+}
+
+fn dn_combined_fused<size D, size ConvCh, size RecRows, size VH, size RecCols>(tensor<f32, [ConvCh, D]> wqkv, tensor<f32, [RecRows, D]> wgate, tensor<f32, [VH, D]> wbeta, tensor<f32, [VH, D]> walpha, tensor<f32, [D]> x, tensor<f32, [VH]> dt_bias, tensor<f32, [VH]> a_row, tensor<f32, [RecRows]> q, tensor<f32, [RecRows]> k, tensor<f32, [RecRows]> v, mut tensor<f32, [ConvCh]> qkv_mixed, mut tensor<f32, [RecRows]> z, mut tensor<f32, [VH]> beta_raw, mut tensor<f32, [VH]> alpha_raw, mut tensor<f32, [VH]> decay, mut tensor<f32, [VH]> beta, mut tensor<f32, [RecRows, RecCols]> prev, mut tensor<f32, [RecRows, RecCols]> next, mut tensor<f32, [RecRows]> out) → void {
+    do device {
+        dhk.deltanet_proj(wqkv, wgate, wbeta, walpha, x, mut qkv_mixed, mut z, mut beta_raw, mut alpha_raw)
+        dhk.deltanet_gates(alpha_raw, dt_bias, a_row, beta_raw, mut decay, mut beta)
+        dhk.delta_net_update_readout(prev, k, v, decay, beta, q, mut next, mut out)
+    }
 }
 
 fn oracle_rmsnorm_head_elem(tensor<f32, [4096]> x, tensor<f32, [128]> w, int j, f32 eps) → f32 {
@@ -286,6 +307,74 @@ main {
         }
         print "verify_deltanet_proj row0=§0"(sync_fused)
         print_bench("bench_deltanet_proj_fused", pass_no, CALLS_PER_PASS, fused_elapsed, bytes_proj)
+    }
+
+    # === 2c. Both fusions together across decode steps: separate vs fused path ===
+    mut tensor<f32, [4096, 128]> sep_a ← tf32[4096, 128] {}
+    mut tensor<f32, [4096, 128]> sep_b ← tf32[4096, 128] {}
+    mut tensor<f32, [4096, 128]> fus_a ← tf32[4096, 128] {}
+    mut tensor<f32, [4096, 128]> fus_b ← tf32[4096, 128] {}
+    mut tensor<f32, [8192]> sep_qkv ← tf32[8192] {}
+    mut tensor<f32, [4096]> sep_z ← tf32[4096] {}
+    mut tensor<f32, [32]> sep_beta_raw ← tf32[32] {}
+    mut tensor<f32, [32]> sep_alpha_raw ← tf32[32] {}
+    mut tensor<f32, [32]> sep_decay ← tf32[32] {}
+    mut tensor<f32, [32]> sep_beta ← tf32[32] {}
+    mut tensor<f32, [4096]> sep_step_out ← tf32[4096] {}
+    mut tensor<f32, [8192]> fus_qkv ← tf32[8192] {}
+    mut tensor<f32, [4096]> fus_z ← tf32[4096] {}
+    mut tensor<f32, [32]> fus_beta_raw ← tf32[32] {}
+    mut tensor<f32, [32]> fus_alpha_raw ← tf32[32] {}
+    mut tensor<f32, [32]> fus_decay ← tf32[32] {}
+    mut tensor<f32, [32]> fus_beta ← tf32[32] {}
+    mut tensor<f32, [4096]> fus_step_out ← tf32[4096] {}
+    synth_f32_mat(d_state, mut sep_a, 23 ∷ i32, 0.1 ∷ f32)
+    synth_f32_mat(d_state, mut fus_a, 23 ∷ i32, 0.1 ∷ f32)
+    ds.prime2(sep_a, mut sink)
+    ds.prime2(sep_b, mut sink)
+    ds.prime2(fus_a, mut sink)
+    ds.prime2(fus_b, mut sink)
+    ds.prime1(sep_step_out, mut sink)
+    ds.prime1(fus_step_out, mut sink)
+
+    let int bytes_combined ← bytes_proj + (4096 * 128 * 3 + 4096 * 4 + 32 * 8) * 4
+    for exclusive COMBINED_STEPS let step_no {
+        let int sep_started ← time.monotonic()
+        if step_no % 2 ≡ 0 {
+            dn_combined_separate(pw_a, pw_b, pw_c, pw_d, px, dn_dt_bias, dn_a_row, dn_q, dn_k, dn_v, mut sep_qkv, mut sep_z, mut sep_beta_raw, mut sep_alpha_raw, mut sep_decay, mut sep_beta, mut sep_a, mut sep_b, mut sep_step_out)
+        }
+        else {
+            dn_combined_separate(pw_a, pw_b, pw_c, pw_d, px, dn_dt_bias, dn_a_row, dn_q, dn_k, dn_v, mut sep_qkv, mut sep_z, mut sep_beta_raw, mut sep_alpha_raw, mut sep_decay, mut sep_beta, mut sep_b, mut sep_a, mut sep_step_out)
+        }
+        let f32 sync_sep ← sep_step_out[[0]]
+        let int sep_elapsed ← time.monotonic() - sep_started
+        print "combined_separate step=§0 row0=§1"(step_no, sync_sep)
+        print_bench("bench_deltanet_combined_separate", step_no, 1, sep_elapsed, bytes_combined)
+
+        let int fus_started ← time.monotonic()
+        if step_no % 2 ≡ 0 {
+            dn_combined_fused(pw_a, pw_b, pw_c, pw_d, px, dn_dt_bias, dn_a_row, dn_q, dn_k, dn_v, mut fus_qkv, mut fus_z, mut fus_beta_raw, mut fus_alpha_raw, mut fus_decay, mut fus_beta, mut fus_a, mut fus_b, mut fus_step_out)
+        }
+        else {
+            dn_combined_fused(pw_a, pw_b, pw_c, pw_d, px, dn_dt_bias, dn_a_row, dn_q, dn_k, dn_v, mut fus_qkv, mut fus_z, mut fus_beta_raw, mut fus_alpha_raw, mut fus_decay, mut fus_beta, mut fus_b, mut fus_a, mut fus_step_out)
+        }
+        let f32 sync_fus ← fus_step_out[[0]]
+        let int fus_elapsed ← time.monotonic() - fus_started
+        print_bench("bench_deltanet_combined_fused", step_no, 1, fus_elapsed, bytes_combined - 4096 * 128 * 4)
+
+        mut f32 drift ← 0.0
+        for range 0 ‥ 4096 let r {
+            let f32 oe ← (sep_step_out[[r]] - fus_step_out[[r]]).abs()
+            if oe ≻ drift { drift ← oe }
+            for range 0 ‥ 128 let c {
+                let f32 ea ← (sep_a[[r, c]] - fus_a[[r, c]]).abs()
+                let f32 eb ← (sep_b[[r, c]] - fus_b[[r, c]]).abs()
+                if ea ≻ drift { drift ← ea }
+                if eb ≻ drift { drift ← eb }
+            }
+        }
+        print "verify_deltanet_combined step=§0 fused_row0=§1 drift=§2"(step_no, sync_fus, drift)
+        assert drift ≺ 0.0005
     }
 
     # === 3. O(dh) two-pass head norm: H=32, DH=128, N=4096 ===
