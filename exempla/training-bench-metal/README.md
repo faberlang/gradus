@@ -31,10 +31,13 @@ checkpoint round-trip prints `FAIL <reason>` and exits 1.
 
 ## Metal dispatch
 
-`--stats-file` records `device.runtime.launch_count` (15425 for one run: 22
-launches per step across the forward, the backward companion, and the eight
-`math.mul` / `math.sub` update kernels, plus the step-0 parity calls). Without
-a kernel, `--device metal` stops with `E_DEVICE_NONE_ADMITTED`.
+`--stats-file` records `device.runtime.launch_count`. One step issues the
+forward, the backward companion, and four `optimize.axpy` update kernels (one
+dispatch per parameter — the former eight `math.mul` / `math.sub` dispatches
+are gone), plus the step-0 parity calls; a launch count quoted from an earlier
+run no longer applies, so read it back from a `--stats-file` on the build you
+are measuring. Without a kernel, `--device metal` stops with
+`E_DEVICE_NONE_ADMITTED`.
 
 ## Tolerance
 
@@ -48,9 +51,11 @@ runner and 3.7e-7 on Metal. The in-program tolerance is 1e-5 relative.
 no analyzed template`, and a kernel cannot call a non-kernel function
 (`lane kernel statement other than assign: Call`). So `main.fab` carries the
 same seven-line composition at the concrete 4×4 shape, and checks its step-0
-loss and gradients against the library on the host. A tensor-by-scalar lift
-(`g * lr`) does not lower to Metal (`TensorLift(Mul)`), so the learning rate is
-a tensor.
+loss and gradients against the library on the host. The SGD update calls the
+library's fused `optimize.axpy` kernel, which does the scalar multiply and the
+subtraction in one dispatch; a tensor-by-scalar lift (`g * lr`) in host code
+does not lower to Metal (`TensorLift(Mul)`), which is why the update goes
+through the kernel rather than as two host tensor ops.
 
 ## Large mode (`-- large`) — red on Metal
 
