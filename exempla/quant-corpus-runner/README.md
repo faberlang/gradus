@@ -9,6 +9,17 @@ faber run --device metal exempla/quant-corpus-runner -- \
   /path/to/SmolLM2-1.7B-Instruct/base-bf16 [--tokenizer-dir /path/to/base-bf16] [--format <fmt>] [--verify]
 ```
 
+### Opt-in `f16-widened` route
+
+`--format f16-widened` admits an `mlx/f16` checkpoint by widening the seven
+per-layer projection matrices to `f32` on the device at load time
+(`ds.widen_f16_f32`) and then running the tiled `f32` projections (`ds.gemv`)
+that `f32` uses, instead of the scalar per-row `ds.gemv_f16` reduction. The
+conversion is exact for every finite `f16` value. The embedding stays native
+`f16` (`ds.gather_wide_f16`), so the cost is roughly 2× the native `f16`
+projection memory; the route prints `resident_bytes=<n>` for the widened
+matrices and pins the same 32 `gen_ids` as `mlx/f16`.
+
 ## Pinned Metal Oracle Receipts
 
 Prompt: `"The capital of France is"` (greedy, `max_tokens = 32`, `0` host syncs per decode step), compared against `oracles.json`:
@@ -17,6 +28,7 @@ Prompt: `"The capital of France is"` (greedy, `max_tokens = 32`, `0` host syncs 
 | --- | ---: | ---: | --- |
 | `base-bf16` | `7042` | `19.1250` | `[7042, 30, 2, 198, 2, 1, 9690, 198, ...]` |
 | `mlx/f16` | `7042` | `19.1250` | `[7042, 30, 2, 198, 2, 1, 9690, 198, ...]` |
+| `mlx/f16-widened` | pending | pending | same 32 `gen_ids` as `mlx/f16` |
 | `mlx/f32` | `7042` | `19.1290` | `[7042, 30, 2, 198, 2, 1, 9690, 198, ...]` |
 | `mlx/affine-8bit` | `7042` | `19.2500` | `[7042, 30, 198, 504, 3575, 282, 4649, 314, ...]` |
 | `mlx/affine-6bit` | `7042` | `19.2500` | `[7042, 30, 198, 504, 3575, 282, 4649, 314, ...]` |
