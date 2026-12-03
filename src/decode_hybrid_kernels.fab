@@ -570,6 +570,18 @@ kernel deltanet_gates<size VH>(tensor<f32, [VH]> alpha, tensor<f32, [VH]> dt_bia
     }
 }
 
+# Fused DeltaNet projection sharing normalised input `xn` in one launch:
+#   qkv_mixed = wqkv ⋅ xn, z = wgate ⋅ xn, beta_raw = wbeta ⋅ xn, alpha_raw = walpha ⋅ xn.
+# The four outputs have heterogeneous widths (ConvCh, RecRows, VH, VH) over the
+# same D-wide input; one launch shares the `xn` stream across all four products.
+@ public
+kernel deltanet_proj<size ConvCh, size RecRows, size VH, size D>(tensor<f32, [ConvCh, D]> wqkv, tensor<f32, [RecRows, D]> wgate, tensor<f32, [VH, D]> wbeta, tensor<f32, [VH, D]> walpha, tensor<f32, [D]> xn, mut tensor<f32, [ConvCh]> qkv_mixed, mut tensor<f32, [RecRows]> z, mut tensor<f32, [VH]> beta_raw, mut tensor<f32, [VH]> alpha_raw) → void {
+    qkv_mixed ⇇ wqkv ⋅ xn
+    z ⇇ wgate ⋅ xn
+    beta_raw ⇇ wbeta ⋅ xn
+    alpha_raw ⇇ walpha ⋅ xn
+}
+
 # Gated DeltaNet state recurrence over RecurrentStateArena tensor [RecRows, RecCols],
 # where RecRows = VH * RecCols and RecCols = key_dim = value_dim:
 #   decayed = prev_state * decay[h]
@@ -620,6 +632,43 @@ kernel delta_net_readout<size RecRows, size RecCols>(tensor<f32, [RecRows, RecCo
 
                 for range 0 ‥ dim let i {
                     acc ← acc + state[[r, i]] * q[[hbase + i]]
+                }
+
+                let f32 scale ← 1.0 / √ (dim ↦ f32)
+                out[[r]] ← acc * scale
+            }
+        }
+    }
+}
+
+# Fused Gated DeltaNet update + readout: writes `next_state` and accumulates the
+# readout `out[r] = dot(next_state[r, :], q[h, :]) / sqrt(RecCols)` from the same
+# lane-local `cell`, removing one dispatch and one full state reload.
+@ public
+kernel delta_net_update_readout<size RecRows, size RecCols, size VH>(tensor<f32, [RecRows, RecCols]> prev_state, tensor<f32, [RecRows]> k, tensor<f32, [RecRows]> v, tensor<f32, [VH]> decay, tensor<f32, [VH]> beta, tensor<f32, [RecRows]> q, mut tensor<f32, [RecRows, RecCols]> next_state, mut tensor<f32, [RecRows]> out) → void {
+    let i32 dim ← RecCols ↦ i32 ⊥ 1
+
+    for from v at [r] thread lane let vr {
+        if dim ≽ 1 and dim ≼ 960 and r ∈ 0 … 16777215 {
+            let i32 h ← r / dim
+
+            if h ∈ 0 … 4095 {
+                let i32 hbase ← h * dim
+                let f32 dec_h ← decay[[h]]
+                let f32 beta_h ← beta[[h]]
+                mut f32 dot_k ← 0.0
+
+                for range 0 ‥ dim let kk {
+                    dot_k ← dot_k + prev_state[[r, kk]] * dec_h * k[[hbase + kk]]
+                }
+
+                let f32 delta_rj ← (vr - dot_k) * beta_h
+                mut f32 acc ← 0.0
+
+                for range 0 ‥ dim let i {
+                    let f32 cell ← prev_state[[r, i]] * dec_h + k[[hbase + i]] * delta_rj
+                    next_state[[r, i]] ← cell
+                    acc ← acc + cell * q[[hbase + i]]
                 }
 
                 let f32 scale ← 1.0 / √ (dim ↦ f32)
@@ -1191,6 +1240,39 @@ test "decode_hybrid_kernels conv_dot_silu computes causal 1D conv + SiLU" {
     assert close(out[[1]], 0.0)
 }
 
+test "decode_hybrid_kernels deltanet_proj matches four separate gemv products on heterogeneous widths" {
+    # D = 2, ConvCh = 3, RecRows = 2, VH = 1 -> heterogeneous output widths.
+    mut tensor<f32, [3, 2]> wqkv ← tf32[3, 2] {}
+    mut tensor<f32, [2, 2]> wgate ← tf32[2, 2] {}
+    mut tensor<f32, [1, 2]> wbeta ← tf32[1, 2] {}
+    mut tensor<f32, [1, 2]> walpha ← tf32[1, 2] {}
+    mut tensor<f32, [2]> xn ← tf32[2] {}
+    mut tensor<f32, [3]> qkv_mixed ← tf32[3] {}
+    mut tensor<f32, [2]> z ← tf32[2] {}
+    mut tensor<f32, [1]> beta_raw ← tf32[1] {}
+    mut tensor<f32, [1]> alpha_raw ← tf32[1] {}
+    xn[[0]] ← 2.0
+    xn[[1]] ← 3.0
+    wqkv[[0, 0]] ← 1.0
+    wqkv[[1, 1]] ← 1.0
+    wqkv[[2, 0]] ← 1.0
+    wqkv[[2, 1]] ← 1.0
+    wgate[[0, 0]] ← 1.0
+    wgate[[0, 1]] ← 1.0
+    wgate[[1, 0]] ← 2.0
+    wbeta[[0, 0]] ← 1.0
+    walpha[[0, 1]] ← 1.0
+    dhk.deltanet_proj(wqkv, wgate, wbeta, walpha, xn, mut qkv_mixed, mut z, mut beta_raw, mut alpha_raw)
+    # qkv_mixed = (2, 3, 5), z = (5, 4), beta_raw = 2, alpha_raw = 3
+    assert close(qkv_mixed[[0]], 2.0)
+    assert close(qkv_mixed[[1]], 3.0)
+    assert close(qkv_mixed[[2]], 5.0)
+    assert close(z[[0]], 5.0)
+    assert close(z[[1]], 4.0)
+    assert close(beta_raw[[0]], 2.0)
+    assert close(alpha_raw[[0]], 3.0)
+}
+
 test "decode_hybrid_kernels delta_net_update and readout match DeltaNet recurrence" {
     # 2 value heads, dim = 2 -> RecRows = 4, RecCols = 2
     mut tensor<f32, [4, 2]> st ← tf32[4, 2] {}
@@ -1214,6 +1296,40 @@ test "decode_hybrid_kernels delta_net_update and readout match DeltaNet recurren
     assert close(next_st[[0, 0]], 2.0)
     assert close(out[[0]], 1.4142136)
     assert close(out[[1]], 0.0)
+}
+
+test "decode_hybrid_kernels delta_net_update_readout matches separate update + readout" {
+    # 2 value heads, dim = 2 -> RecRows = 4, RecCols = 2. Non-trivial state so the
+    # decayed term, the delta term, and the readout accumulation are all exercised.
+    mut tensor<f32, [4, 2]> prev ← tf32[4, 2] {}
+    mut tensor<f32, [4, 2]> sep_next ← tf32[4, 2] {}
+    mut tensor<f32, [4, 2]> fused_next ← tf32[4, 2] {}
+    mut tensor<f32, [4]> q ← tf32[4] {}
+    mut tensor<f32, [4]> k ← tf32[4] {}
+    mut tensor<f32, [4]> v ← tf32[4] {}
+    mut tensor<f32, [2]> decay ← tf32[2] {}
+    mut tensor<f32, [2]> beta ← tf32[2] {}
+    mut tensor<f32, [4]> sep_out ← tf32[4] {}
+    mut tensor<f32, [4]> fused_out ← tf32[4] {}
+    for range 0‥4 let r {
+        prev[[r, 0]] ← 1.0 + (r ↦ f32) * 0.5
+        prev[[r, 1]] ← 0.25 + (r ↦ f32) * 0.75
+        k[[r]] ← 0.5 + (r ↦ f32) * 0.125
+        q[[r]] ← 1.0 - (r ↦ f32) * 0.25
+        v[[r]] ← 2.0 + (r ↦ f32) * 0.5
+    }
+    decay[[0]] ← 1.0
+    decay[[1]] ← 0.5
+    beta[[0]] ← 0.75
+    beta[[1]] ← 1.25
+    dhk.delta_net_update(prev, k, v, decay, beta, mut sep_next)
+    dhk.delta_net_readout(sep_next, q, mut sep_out)
+    dhk.delta_net_update_readout(prev, k, v, decay, beta, q, mut fused_next, mut fused_out)
+    for range 0‥4 let r {
+        assert close(fused_next[[r, 0]], sep_next[[r, 0]])
+        assert close(fused_next[[r, 1]], sep_next[[r, 1]])
+        assert close(fused_out[[r]], sep_out[[r]])
+    }
 }
 
 test "decode_hybrid_kernels moe_topk_indices and renorm_weights select top-K" {
