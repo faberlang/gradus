@@ -9,6 +9,8 @@ faber run --device metal exempla/quant-corpus-runner -- \
   /path/to/SmolLM2-1.7B-Instruct/base-bf16 [--tokenizer-dir /path/to/base-bf16] [--format <fmt>] [--verify]
 ```
 
+For an F16 model, opt in with `--format f16-widened` to widen the seven projection matrices per layer at admission and use tiled F32 projections. These matrices occupy twice their native F16 resident bytes; the embedding remains F16. `resident_bytes` reports projection bytes only, not total model or peak memory. Metal performance and oracle parity for this route remain to be measured.
+
 ## Pinned Metal Oracle Receipts
 
 Prompt: `"The capital of France is"` (greedy, `max_tokens = 32`, `0` host syncs per decode step), compared against `oracles.json`:
