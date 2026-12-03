@@ -23,11 +23,12 @@ math, import from Norma. Duplication between them is intentional isolation.
 GPU architecture follows the canonical public
 [GPU Execution Architecture](https://github.com/faberlang/faber/blob/main/docs/gpu-execution-architecture.md).
 Gradus owns device-neutral ML semantics, logical placement and sharding intent,
-and all ML kernel source in Faber. Radix validates, specializes, and lowers
-that source to target artifacts and explicit execution facts. Hosts owns
-physical discovery, virtual-partition admission, binding, residency, launch,
-synchronization, and readback. Do not put a permanent ML kernel body or a
-silent CPU fallback in Radix or Hosts.
+and all ML kernel source in Faber. The Radix compiler validates, specializes,
+and lowers that source to target artifacts and explicit execution facts. The
+host and device runtimes (inside Radix) own physical discovery,
+virtual-partition admission, binding, residency, launch, synchronization, and
+readback. Do not put a permanent ML kernel body or a silent CPU fallback in the
+Radix compiler or host/device runtimes.
 
 ## Module layout (Norma / Triga style)
 
