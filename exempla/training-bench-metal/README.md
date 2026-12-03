@@ -53,32 +53,21 @@ loss and gradients against the library on the host. A tensor-by-scalar lift
 through the library's `optimize.axpy`, whose kernel takes the f32 rate as a
 plain operand.
 
-## Large mode (`-- large`) — red on Metal
+## Large mode (`-- large`)
 
-The same composition at 512×512. It fails its step-0 parity gate on Metal
-today:
+The same composition at 512×512. It passes its step-0 parity gate on Metal on
+Faber 1.28.0: the 100-step loop reports first/final losses
+`0.3077865 → 0.25390896`, the first matching the host library's f64
+`0.30778653`. Median loop time on an M5 Max is 77.39 ms with the fused
+`optimize.axpy` updates (81.43 ms with the separate multiply and subtract
+updates), so its steps per second may be quoted.
+
+History: an earlier radix released a fused AIR forward that returned a wrong
+loss on Metal for matrix extents of 32 and above, which showed up here as
 
 ```text
 FAIL large step-0 loss device 0.3036192 library 0.30778652
 ```
 
-The f64 value is 0.30778653; the MIR runner and the unfused Metal kernels agree
-with it. The fused AIR forward on Metal is wrong for matrix extents of 32 and
-above. Minimal reproducer (integer data, so rounding is not a factor):
-
-```fab
-@ kernel
-@ radix { lane = "air" }
-@ radix backward "a_backward"
-@ public
-fn mean_lin(tensor<f32, [32, 32]> x, tensor<f32, [32, 32]> w, tensor<f32, [32, 32]> b) → f32 {
-    let _ h ← x · w
-    let _ hb ← h + b
-    return hb.mean()
-}
-```
-
-with `x[i,j] = (7i + 3j) % 11 - 5`, `w[i,j] = (5i + 2j + 1) % 13 - 6`, `b = 0`:
-`--device interpreter` gives 0.024414063, `--device metal` gives -0.16015625. At
-8×8 and 4×4 the two agree. Do not quote the large mode's steps per second until
-this passes.
+The f64 value is 0.30778653, and the MIR runner and the unfused Metal kernels
+agreed with it. That failure does not reproduce on Faber 1.28.0.
