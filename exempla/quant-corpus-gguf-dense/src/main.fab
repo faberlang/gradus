@@ -521,6 +521,134 @@ fn widened_projection_bytes() → int {
     return (NUM_LAYERS * per_layer) * 4
 }
 
+fn run_f16(string path, gguf_manifest.GgufManifest gm, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0, bool verify) → void ⇥ string {
+    let tensor<f16, [V, D]> emb ← load_f16_2d_dev<size V, size HALF_D, size D>(path, gm, "token_embd.weight")
+    let tensor<f32, [D]> onorm ← load_f32_1d<size D>(path, gm, "output_norm.weight")
+
+    mut list<F16Layer> layers ← empty
+    for exclusive NUM_LAYERS let l {
+        let string base ← "blk.§"(l ↦ string)
+        layers.append(F16Layer {
+            anorm = load_f32_1d<size D>(path, gm, "§.attn_norm.weight"(base)),
+            wq = load_f16_2d_dev<size QD, size HALF_D, size D>(path, gm, "§.attn_q.weight"(base)),
+            wk = load_f16_2d_dev<size KVD, size HALF_D, size D>(path, gm, "§.attn_k.weight"(base)),
+            wv = load_f16_2d_dev<size KVD, size HALF_D, size D>(path, gm, "§.attn_v.weight"(base)),
+            wo = load_f16_2d_dev<size D, size HALF_D, size QD>(path, gm, "§.attn_output.weight"(base)),
+            fnorm = load_f32_1d<size D>(path, gm, "§.ffn_norm.weight"(base)),
+            wg = load_f16_2d_dev<size F, size HALF_D, size D>(path, gm, "§.ffn_gate.weight"(base)),
+            wu = load_f16_2d_dev<size F, size HALF_D, size D>(path, gm, "§.ffn_up.weight"(base)),
+            wd = load_f16_2d_dev<size D, size HALF_F, size F>(path, gm, "§.ffn_down.weight"(base))
+        })
+    }
+
+    mut tensor<f32, [1]> sink ← tf32[1] {}
+    mut list<tensor<f32, [C, KVD]>> kcaches ← make_kv_caches(NUM_LAYERS, mut sink)
+    mut list<tensor<f32, [C, KVD]>> vcaches ← make_kv_caches(NUM_LAYERS, mut sink)
+    mut tensor<f32, [D]> h_cur ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> h_mid ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> h_next ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> xn ← prime1<size D>(mut sink)
+    mut tensor<f32, [QD]> q ← prime1<size QD>(mut sink)
+    mut tensor<f32, [KVD]> k ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [KVD]> v ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [QD]> qr ← prime1<size QD>(mut sink)
+    mut tensor<f32, [H, C]> sc ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [H, C]> pr ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [P, QD]> cp ← prime2<size P, size QD>(mut sink)
+    mut tensor<f32, [QD]> ctx ← prime1<size QD>(mut sink)
+    mut tensor<f32, [F]> gate ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> up ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> act ← prime1<size F>(mut sink)
+    mut tensor<f32, [V]> logits ← prime1<size V>(mut sink)
+    mut tensor<f32, [P]> rtcos ← prime1<size P>(mut sink)
+    mut tensor<f32, [P]> rtsin ← prime1<size P>(mut sink)
+    let WorkDom dom ← WorkDom {
+        hcdom = prime2<size H, size C>(mut sink),
+        hdom = prime1<size H>(mut sink),
+        qdom = prime1<size QD>(mut sink),
+        cpdom = prime2<size P, size QD>(mut sink)
+    }
+
+    let tensor<i32, [PROMPT_LEN]> prompt_t ← make_prompt_tensor(prompt_ids)
+    mut tensor<i32, [1]> cur_id ← ti32[1] {}
+    mut tensor<i32, [MAX_GEN_SZ]> gen_buf ← ti32[MAX_GEN_SZ] {}
+    mut tensor<f32, [1]> first_logit_buf ← tf32[1] {}
+    let int load_ms ← (time.monotonic() - t_load0) / 1000000
+    let int t0 ← time.monotonic()
+    let int n_prompt ← prompt_ids.length()
+    let int total_steps ← n_prompt + MAX_GEN - 1
+
+    for exclusive total_steps let step {
+        let i32 tpos ← step ↦ i32 ⊥ 0
+        if step ≺ n_prompt {
+            do device {
+                load_prompt_token(prompt_t, mut cur_id, tpos)
+            }
+        }
+        ds.gather_wide_f16(emb, cur_id, mut h_cur)
+        ds.rope_table(mut rtcos, mut rtsin, tpos, LN_THETA)
+
+        for exclusive NUM_LAYERS let l {
+            let F16Layer ly ← layers[l]
+            if l % 2 ≡ 0 {
+                do device {
+                    ds.rmsnorm(h_cur, ly.anorm, mut xn, RMS_EPS)
+                    ds.gemv_f16(ly.wq, xn, mut q)
+                    ds.gemv_f16(ly.wk, xn, mut k)
+                    ds.gemv_f16(ly.wv, xn, mut v)
+                }
+                attn_kv_step(dom, q, k, v, rtcos, rtsin, tpos, mut qr, mut kcaches[l], mut vcaches[l], mut sc, mut pr, mut cp, mut ctx)
+                do device {
+                    ds.gemv_f16(ly.wo, ctx, mut xn)
+                    ds.residual_add(h_cur, xn, mut h_mid)
+                    ds.rmsnorm(h_mid, ly.fnorm, mut xn, RMS_EPS)
+                    ds.gemv_f16(ly.wg, xn, mut gate)
+                    ds.gemv_f16(ly.wu, xn, mut up)
+                    ds.swiglu(gate, up, mut act)
+                    ds.gemv_f16(ly.wd, act, mut xn)
+                    ds.residual_add(h_mid, xn, mut h_next)
+                }
+            }
+            else {
+                do device {
+                    ds.rmsnorm(h_next, ly.anorm, mut xn, RMS_EPS)
+                    ds.gemv_f16(ly.wq, xn, mut q)
+                    ds.gemv_f16(ly.wk, xn, mut k)
+                    ds.gemv_f16(ly.wv, xn, mut v)
+                }
+                attn_kv_step(dom, q, k, v, rtcos, rtsin, tpos, mut qr, mut kcaches[l], mut vcaches[l], mut sc, mut pr, mut cp, mut ctx)
+                do device {
+                    ds.gemv_f16(ly.wo, ctx, mut xn)
+                    ds.residual_add(h_next, xn, mut h_mid)
+                    ds.rmsnorm(h_mid, ly.fnorm, mut xn, RMS_EPS)
+                    ds.gemv_f16(ly.wg, xn, mut gate)
+                    ds.gemv_f16(ly.wu, xn, mut up)
+                    ds.swiglu(gate, up, mut act)
+                    ds.gemv_f16(ly.wd, act, mut xn)
+                    ds.residual_add(h_mid, xn, mut h_cur)
+                }
+            }
+        }
+
+        if step ≽ n_prompt - 1 {
+            let tensor<f32, [D]> h_final ← (NUM_LAYERS % 2 ≡ 0) ✓ h_cur ✗ h_next
+            let int gen_idx ← step - (n_prompt - 1)
+            do device {
+                ds.rmsnorm(h_final, onorm, mut xn, RMS_EPS)
+                ds.gemv_f16(emb, xn, mut logits)
+                ds.argmax_token(logits, mut cur_id)
+                record_gen_token(cur_id, mut gen_buf, gen_idx ↦ i32 ⊥ 0)
+                if gen_idx ≡ 0 {
+                    capture_first_logit(cur_id, logits, mut first_logit_buf)
+                }
+            }
+        }
+    }
+
+    let list<int> gen_ids ← read_gen_ids(gen_buf)
+    report_result("gguf/f16", load_ms, t0, total_steps, gen_ids[0], first_logit_buf[[0]], gen_ids, tok, verify)
+}
+
 fn run_f16_widened(string path, gguf_manifest.GgufManifest gm, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0, bool verify) → void ⇥ string {
     let tensor<f16, [V, D]> emb ← load_f16_2d_dev<size V, size HALF_D, size D>(path, gm, "token_embd.weight")
     let tensor<f32, [D]> onorm ← load_f32_1d<size D>(path, gm, "output_norm.weight")
