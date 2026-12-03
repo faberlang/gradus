@@ -190,6 +190,53 @@ kernel gather<size V, size Blocks, size D>(tensor<Q8_0, [V, Blocks]> blocks, ten
     }
 }
 
+# Split-K Q8_0 matvec, partial pass: lane `(row, part)` sums the blocks
+# `part, part + KParts, ...` of row `row`, so neighbouring lanes read
+# neighbouring blocks of the row (coalesced) while the block scale `d` is
+# hoisted once per block. Idle tail lanes (part ≥ Blocks) write 0.
+@ public
+kernel linear_matvec_part<size Out, size Blocks, size In, size KParts>(tensor<Q8_0, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) → void {
+    assert (Blocks ↦ int) * 32 ≡ (In ↦ int)
+    assert Blocks ∈ 1 … 524288 and KParts ∈ 1 … 256 panic "linear_matvec_part: invalid geometry"
+
+    for from partials at [row, part] thread lane {
+        let i32 n_blocks ← Blocks ↦ i32
+        let i32 n_parts ← KParts ↦ i32
+        let i32 start ← part ↦ i32
+        mut f32 acc ← 0.0 ∷ f32
+
+        if start ≺ n_blocks {
+            let i32 n_steps ← (n_blocks - 1 - start) / n_parts + 1
+            for exclusive n_steps let step_i {
+                let i32 b ← start + step_i * n_parts
+                let i32 base ← b * 32
+                let Q8_0 blk ← blocks[[row, b]]
+                let f32 d ← blk.d ↦ f32
+
+                for exclusive 32 let k {
+                    let i32 jj ← base + k
+                    acc ← acc + (blk.qs[k] ↦ f32) * d * x[[jj]]
+                }
+            }
+        }
+
+        partials[[row, part]] ← acc
+    }
+}
+
+# Split-K Q8_0 matvec, combine pass: y[row] = Σ partials[row, *].
+@ public
+kernel linear_matvec_combine<size Out, size KParts>(tensor<f32, [Out, KParts]> partials, mut tensor<f32, [Out]> y) → void {
+    assert KParts ∈ 1 … 256 panic "linear_matvec_combine: invalid geometry"
+
+    for from y at [row] thread lane {
+        let i32 n_parts ← KParts ↦ i32
+        y[[row]] ← reduce via sum exclusive n_parts let p {
+            return partials[[row, p]]
+        }
+    }
+}
+
 +++ faber test
 # Co-located package test for q8_0.fab (plan U1, need 579e8f2e byte half).
 # Not importable; discovered only by the faber test path.
@@ -325,6 +372,54 @@ fn host_mismatches(int i) → int {
         if h[j] ≢ GOLDEN_BITS[i][j] then bad ← bad + 1
     }
     return bad
+}
+
+# -- split-K helpers --------------------------------------------------------
+
+# Relative tolerance: a split-K reduction adds the same terms in another
+# order, so only the low bits of the F32 sum may differ.
+fn close(f32 a, f32 b) → bool {
+    let f32 diff ← (a - b).abs()
+    let f32 tol ← (1.0e-5 ∷ f32) + (1.0e-4 ∷ f32) * b.abs()
+    return diff ≼ tol
+}
+
+# Nonuniform activations, so a wrong row, block offset or activation offset
+# cannot cancel out of the total.
+fn split_x(int n) → list<f32> {
+    mut list<f32> xs ← empty
+    for range 0‥n let j {
+        let int iv ← (j % 7) - 3
+        xs.append((iv ↦ f32) * (0.25 ∷ f32))
+    }
+    return xs
+}
+
+# Two rows of three golden blocks: row 0 is the real `attn_v` blocks, row 1 the
+# adversarial max-scale block, so the two rows' sums differ by orders of
+# magnitude and a transposed or aliased row index cannot pass.
+fn split_raw() → list<u8> {
+    mut list<u8> raw ← copy bytes_of(GOLDEN_BLOCKS[0])
+    raw.extend(bytes_of(GOLDEN_BLOCKS[1]))
+    raw.extend(bytes_of(GOLDEN_BLOCKS[2]))
+    raw.extend(bytes_of(GOLDEN_BLOCKS[4]))
+    raw.extend(bytes_of(GOLDEN_BLOCKS[5]))
+    raw.extend(bytes_of(GOLDEN_BLOCKS[6]))
+    return raw
+}
+
+# Host reference: the dot of blocks `first_block … first_block+n_blocks` with
+# the activations, using the golden-decoded weights (never the kernel under
+# test) and `linear_matvec`'s offset convention.
+fn ref_dot(int first_block, int n_blocks, int x_block, list<f32> xs) → f32 {
+    mut f32 acc ← 0.0 ∷ f32
+    for range 0‥n_blocks let b {
+        let list<f32> w ← weights(bytes_of(GOLDEN_BLOCKS[first_block + b]))
+        for range 0‥32 let k {
+            acc ← acc + w[k] * xs[(x_block + b) * 32 + k]
+        }
+    }
+    return acc
 }
 
 # -- layout facts -----------------------------------------------------------
@@ -511,6 +606,112 @@ test "decode_tensor preserves signed extremes, subnormal half scale, and IEEE-75
         assert out[[0, 31]] ≡ (-128.0 * 65504.0) ↦ f32
         assert bits_of(out[[1, 0]]) ≡ 0x36fe0000
         assert bits_of(out[[2, 0]]) ≡ 0x80000000
+    }
+    catch err {
+        assert false
+    }
+}
+
+# Split-K vs. the 1-lane kernel vs. the golden-decoded host dot. The totals are
+# compared with a relative tolerance, not bit-for-bit: averaging over parts
+# reorders the F32 sum.
+test "Q8_0 split K matches the golden dot on both rows" {
+    let list<u8> raw ← split_raw()
+    let list<b8> buf ↤ raw
+    let list<f32> xs ← split_x(96)
+    let f32 ref0 ← ref_dot(0, 3, 0, xs)
+    let f32 ref1 ← ref_dot(4, 3, 0, xs)
+
+    do {
+        let tensor<q8_0.Q8_0, [2, 3]> blocks ← buf ↦ tensor<q8_0.Q8_0, [2, 3]> via le
+        mut tensor<f32, [96]> x ← tf32[96] {}
+        for exclusive 96 let j {
+            x[[j]] ← xs[j]
+        }
+
+        mut tensor<f32, [2]> base ← tf32[2] {}
+        q8_0.linear_matvec(blocks, x, mut base)
+        assert close(base[[0]], ref0)
+        assert close(base[[1]], ref1)
+
+        mut tensor<f32, [2, 1]> p1 ← tf32[2, 1] {}
+        mut tensor<f32, [2]> y1 ← tf32[2] {}
+        q8_0.linear_matvec_part(blocks, x, mut p1)
+        q8_0.linear_matvec_combine(p1, mut y1)
+        assert close(y1[[0]], ref0)
+        assert close(y1[[1]], ref1)
+        assert close(y1[[0]], base[[0]])
+        assert close(y1[[1]], base[[1]])
+    }
+    catch err {
+        assert false
+    }
+}
+
+# Blocks=3 with KParts 3 strides by exactly one block, so every partial is a
+# single block's dot; KParts 5 leaves two idle lanes and KParts 16 (≻ Blocks)
+# thirteen. Idle lanes must write 0, never a stale or garbage accumulator.
+test "Q8_0 split K strides blocks and zeroes idle lanes" {
+    let list<u8> raw ← split_raw()
+    let list<b8> buf ↤ raw
+    let list<f32> xs ← split_x(96)
+
+    do {
+        let tensor<q8_0.Q8_0, [2, 3]> blocks ← buf ↦ tensor<q8_0.Q8_0, [2, 3]> via le
+        mut tensor<f32, [96]> x ← tf32[96] {}
+        for exclusive 96 let j {
+            x[[j]] ← xs[j]
+        }
+
+        mut tensor<f32, [2, 3]> p3 ← tf32[2, 3] {}
+        mut tensor<f32, [2]> y3 ← tf32[2] {}
+        q8_0.linear_matvec_part(blocks, x, mut p3)
+        q8_0.linear_matvec_combine(p3, mut y3)
+        assert close(p3[[0, 0]], ref_dot(0, 1, 0, xs))
+        assert close(p3[[0, 1]], ref_dot(1, 1, 1, xs))
+        assert close(p3[[0, 2]], ref_dot(2, 1, 2, xs))
+        assert close(p3[[1, 0]], ref_dot(4, 1, 0, xs))
+        assert close(p3[[1, 1]], ref_dot(5, 1, 1, xs))
+        assert close(p3[[1, 2]], ref_dot(6, 1, 2, xs))
+        assert close(y3[[0]], ref_dot(0, 3, 0, xs))
+        assert close(y3[[1]], ref_dot(4, 3, 0, xs))
+
+        # Sentinel, not zeros: a lane that skipped its write, or one that kept a
+        # stale accumulator, must show up against 1.0.
+        mut tensor<f32, [2, 5]> p5 ← tf32[2, 5] {}
+        for range 0‥5 let slot5 {
+            p5[[0, slot5]] ← 1.0 ∷ f32
+            p5[[1, slot5]] ← 1.0 ∷ f32
+        }
+        mut tensor<f32, [2]> y5 ← tf32[2] {}
+        q8_0.linear_matvec_part(blocks, x, mut p5)
+        q8_0.linear_matvec_combine(p5, mut y5)
+        # 3 blocks over 5 parts: parts 0..2 take one block each, 3 and 4 idle.
+        assert close(p5[[0, 0]], ref_dot(0, 1, 0, xs))
+        assert close(p5[[0, 1]], ref_dot(1, 1, 1, xs))
+        assert close(p5[[0, 2]], ref_dot(2, 1, 2, xs))
+        assert p5[[0, 3]] ≡ (0.0 ∷ f32)
+        assert p5[[0, 4]] ≡ (0.0 ∷ f32)
+        assert p5[[1, 3]] ≡ (0.0 ∷ f32)
+        assert close(y5[[0]], ref_dot(0, 3, 0, xs))
+        assert close(y5[[1]], ref_dot(4, 3, 0, xs))
+
+        mut tensor<f32, [2, 16]> p16 ← tf32[2, 16] {}
+        for range 0‥16 let slot16 {
+            p16[[0, slot16]] ← 1.0 ∷ f32
+            p16[[1, slot16]] ← 1.0 ∷ f32
+        }
+        mut tensor<f32, [2]> y16 ← tf32[2] {}
+        q8_0.linear_matvec_part(blocks, x, mut p16)
+        q8_0.linear_matvec_combine(p16, mut y16)
+        assert close(p16[[0, 0]], ref_dot(0, 1, 0, xs))
+        assert close(p16[[1, 2]], ref_dot(6, 1, 2, xs))
+        for range 3‥16 let idle {
+            assert p16[[0, idle]] ≡ (0.0 ∷ f32)
+            assert p16[[1, idle]] ≡ (0.0 ∷ f32)
+        }
+        assert close(y16[[0]], ref_dot(0, 3, 0, xs))
+        assert close(y16[[1]], ref_dot(4, 3, 0, xs))
     }
     catch err {
         assert false
