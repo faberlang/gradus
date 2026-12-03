@@ -31,9 +31,9 @@ checkpoint round-trip prints `FAIL <reason>` and exits 1.
 
 ## Metal dispatch
 
-`--stats-file` records `device.runtime.launch_count` (15425 for one run: 22
-launches per step across the forward, the backward companion, and the eight
-`math.mul` / `math.sub` update kernels, plus the step-0 parity calls). Without
+`--stats-file` records `device.runtime.launch_count` (15025 for one run: 18
+launches per step across the forward, the backward companion, and the four
+`optimize.axpy` update kernels, plus the step-0 parity calls). Without
 a kernel, `--device metal` stops with `E_DEVICE_NONE_ADMITTED`.
 
 ## Tolerance
@@ -49,8 +49,9 @@ no analyzed template`, and a kernel cannot call a non-kernel function
 (`lane kernel statement other than assign: Call`). So `main.fab` carries the
 same seven-line composition at the concrete 4×4 shape, and checks its step-0
 loss and gradients against the library on the host. A tensor-by-scalar lift
-(`g * lr`) does not lower to Metal (`TensorLift(Mul)`), so the learning rate is
-a tensor.
+(`g * lr`) does not lower to Metal (`TensorLift(Mul)`), so the update goes
+through the library's `optimize.axpy`, whose kernel takes the f32 rate as a
+plain operand.
 
 ## Large mode (`-- large`) — red on Metal
 
