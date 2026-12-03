@@ -29,6 +29,28 @@ train_ok true
 A wrong loss trajectory, a step-0 mismatch against the library, or a failed
 checkpoint round-trip prints `FAIL <reason>` and exits 1.
 
+## Package test cases (no Metal needed)
+
+The manifest pins the CPU device route, so the two `+++ faber test` cases in
+`src/main.fab` run without hardware flags. They drive `train_small_trace` — the
+same fused-step loop the timed run times — and assert the six loss pins and the
+checkpoint round-trip:
+
+```bash
+faber test --library-home "$(cd .. && pwd)" exempla/training-bench-metal
+```
+
+They run only through an explicit `faber test` (CI tests the root package), and
+they are structural coverage of the shared step, not a numerical fusion
+detector: the fused and unfused update forms report the same f32 losses.
+
+Because the pin exists, a bare `faber run exempla/training-bench-metal`
+executes on the CPU route and reports CPU timings under the same `train_*`
+labels. Quote a throughput only from a `--device metal` run — the CLI overrides
+the pin. The numbers below were measured on Metal before the shared-step
+extraction; the per-step dispatch count (four fused update kernels, not eight)
+is unchanged.
+
 ## Metal dispatch
 
 `--stats-file` records `device.runtime.launch_count` (15025 for one run: 18
