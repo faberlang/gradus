@@ -31,10 +31,10 @@ checkpoint round-trip prints `FAIL <reason>` and exits 1.
 
 ## Package test cases (no Metal needed)
 
-The manifest pins the CPU device route, so the two `+++ faber test` cases in
-`src/main.fab` run without hardware flags. They drive `train_small_trace` — the
+The manifest pins the CPU device route, so the three `+++ faber test` cases in
+`src/main.fab` run without hardware flags. Two drive `train_small_trace` — the
 same fused-step loop the timed run times — and assert the six loss pins and the
-checkpoint round-trip:
+checkpoint round-trip; the third checks the pin scan against NaN and large errors:
 
 ```bash
 faber test --library-home "$(cd .. && pwd)" exempla/training-bench-metal
