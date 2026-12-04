@@ -557,6 +557,17 @@ kernel l2norm_repeat_apply<size ConvCh, size VQD, size GroupH>(tensor<f32, [Conv
     }
 }
 
+# Fused Gated DeltaNet input projections sharing input `xn` in one launch:
+#   qkv_mixed = wqkv ⋅ xn, z = wgate ⋅ xn, beta_raw = wbeta ⋅ xn, alpha_raw = walpha ⋅ xn.
+# One launch streams `xn` once for four heterogeneous output widths.
+@ public
+kernel deltanet_proj<size D, size ConvCh, size RecRows, size VH>(tensor<f32, [ConvCh, D]> wqkv, tensor<f32, [RecRows, D]> wgate, tensor<f32, [VH, D]> wbeta, tensor<f32, [VH, D]> walpha, tensor<f32, [D]> xn, mut tensor<f32, [ConvCh]> qkv_mixed, mut tensor<f32, [RecRows]> z, mut tensor<f32, [VH]> beta_raw, mut tensor<f32, [VH]> alpha_raw) → void {
+    qkv_mixed ⇇ wqkv ⋅ xn
+    z ⇇ wgate ⋅ xn
+    beta_raw ⇇ wbeta ⋅ xn
+    alpha_raw ⇇ walpha ⋅ xn
+}
+
 # Compute Gated DeltaNet decay = exp(softplus(alpha + dt_bias) * a_row) and
 # beta = sigmoid(beta_raw) per value head [VH].
 @ public
@@ -623,6 +634,42 @@ kernel delta_net_readout<size RecRows, size RecCols>(tensor<f32, [RecRows, RecCo
                 }
 
                 let f32 scale ← 1.0 / √ (dim ↦ f32)
+                out[[r]] ← acc * scale
+            }
+        }
+    }
+}
+
+# Fused DeltaNet recurrence + readout over RecurrentStateArena tensor [RecRows, RecCols]:
+# identical arithmetic to `delta_net_update` followed by `delta_net_readout`, but each lane
+# reuses the updated cell it already holds instead of re-streaming `next_state`:
+#   next_state[r, i] = cell = prev_state[r, i] * decay[h] + k[h, i] * delta[h, j]
+#   out[r] = (Σ_i cell * q[h, i]) / sqrt(RecCols)
+@ public
+kernel delta_net_update_readout<size RecRows, size RecCols, size VH>(tensor<f32, [RecRows, RecCols]> prev_state, tensor<f32, [RecRows]> k, tensor<f32, [RecRows]> v, tensor<f32, [VH]> decay, tensor<f32, [VH]> beta, tensor<f32, [RecRows]> q, mut tensor<f32, [RecRows, RecCols]> next_state, mut tensor<f32, [RecRows]> out) → void {
+    let i32 dim ← RecCols ↦ i32 ⊥ 1
+
+    for from v at [r] thread lane let vr {
+        if dim ≽ 1 and dim ≼ 960 and r ∈ 0 … 16777215 {
+            let i32 h ← r / dim
+
+            if h ∈ 0 … 4095 {
+                let i32 hbase ← h * dim
+                let f32 dec_h ← decay[[h]]
+                let f32 beta_h ← beta[[h]]
+                let f32 dot_k ← reduce via sum exclusive dim let kk {
+                    return prev_state[[r, kk]] * dec_h * k[[hbase + kk]]
+                }
+                let f32 delta_rj ← (vr - dot_k) * beta_h
+                let f32 scale ← 1.0 / √ (dim ↦ f32)
+                mut f32 acc ← 0.0
+
+                for exclusive dim let i {
+                    let f32 cell ← prev_state[[r, i]] * dec_h + k[[hbase + i]] * delta_rj
+                    next_state[[r, i]] ← cell
+                    acc ← acc + cell * q[[hbase + i]]
+                }
+
                 out[[r]] ← acc * scale
             }
         }
@@ -1214,6 +1261,99 @@ test "decode_hybrid_kernels delta_net_update and readout match DeltaNet recurren
     assert close(next_st[[0, 0]], 2.0)
     assert close(out[[0]], 1.4142136)
     assert close(out[[1]], 0.0)
+}
+
+test "decode_hybrid_kernels deltanet_proj matches four GEMVs on heterogeneous widths" {
+    # ConvCh = 6, RecRows = 3, VH = 2, D = 4: four distinct output widths over one shared input.
+    let int d_count ← 4
+    mut tensor<f32, [6, 4]> wqkv ← tf32[6, 4] {}
+    mut tensor<f32, [3, 4]> wgate ← tf32[3, 4] {}
+    mut tensor<f32, [2, 4]> wbeta ← tf32[2, 4] {}
+    mut tensor<f32, [2, 4]> walpha ← tf32[2, 4] {}
+    mut tensor<f32, [4]> xn ← tf32[4] {}
+    mut tensor<f32, [6]> qkv_f ← tf32[6] {}
+    mut tensor<f32, [3]> z_f ← tf32[3] {}
+    mut tensor<f32, [2]> beta_f ← tf32[2] {}
+    mut tensor<f32, [2]> alpha_f ← tf32[2] {}
+    for exclusive d_count let d {
+        let f32 xv ← ((d + 1) ↦ f32) * 0.25 - 0.6
+        xn[[d]] ← xv
+        for exclusive 6 let r {
+            wqkv[[r, d]] ← ((r + 1) ↦ f32) * 0.1 + xv * 0.3 - 0.2
+        }
+        for exclusive 3 let r {
+            wgate[[r, d]] ← ((r + 1) ↦ f32) * -0.2 + xv * 0.4 + 0.15
+        }
+        for exclusive 2 let r {
+            wbeta[[r, d]] ← ((r + 1) ↦ f32) * 0.5 - xv * 0.25
+            walpha[[r, d]] ← ((r + 1) ↦ f32) * -0.35 + xv * 0.2 + 0.05
+        }
+    }
+    dhk.deltanet_proj(wqkv, wgate, wbeta, walpha, xn, mut qkv_f, mut z_f, mut beta_f, mut alpha_f)
+    # Reference: one dot product per output row, in GEMV order (Σ_k w[row, k] * x[k]).
+    for exclusive 6 let r {
+        mut f32 ref ← 0.0
+        for exclusive d_count let d {
+            ref ← ref + wqkv[[r, d]] * xn[[d]]
+        }
+        assert close(qkv_f[[r]], ref)
+    }
+    for exclusive 3 let r {
+        mut f32 ref ← 0.0
+        for exclusive d_count let d {
+            ref ← ref + wgate[[r, d]] * xn[[d]]
+        }
+        assert close(z_f[[r]], ref)
+    }
+    for exclusive 2 let r {
+        mut f32 beta_ref ← 0.0
+        mut f32 alpha_ref ← 0.0
+        for exclusive d_count let d {
+            beta_ref ← beta_ref + wbeta[[r, d]] * xn[[d]]
+            alpha_ref ← alpha_ref + walpha[[r, d]] * xn[[d]]
+        }
+        assert close(beta_f[[r]], beta_ref)
+        assert close(alpha_f[[r]], alpha_ref)
+    }
+}
+
+test "decode_hybrid_kernels delta_net_update_readout matches separate update and readout" {
+    # 2 value heads, dim = 3 -> RecRows = 6, RecCols = 3; every cell and row is non-trivial.
+    let int rows ← 6
+    let int cols ← 3
+    mut tensor<f32, [6, 3]> prev_state ← tf32[6, 3] {}
+    mut tensor<f32, [6, 3]> sep_state ← tf32[6, 3] {}
+    mut tensor<f32, [6, 3]> fused_state ← tf32[6, 3] {}
+    mut tensor<f32, [6]> q ← tf32[6] {}
+    mut tensor<f32, [6]> k ← tf32[6] {}
+    mut tensor<f32, [6]> v ← tf32[6] {}
+    mut tensor<f32, [2]> decay ← tf32[2] {}
+    mut tensor<f32, [2]> beta ← tf32[2] {}
+    mut tensor<f32, [6]> sep_out ← tf32[6] {}
+    mut tensor<f32, [6]> fused_out ← tf32[6] {}
+    for exclusive rows let r {
+        for exclusive cols let c {
+            prev_state[[r, c]] ← ((r * cols + c) ↦ f32) * 0.125 - 0.5
+        }
+        q[[r]] ← ((r + 1) ↦ f32) * 0.2 - 0.3
+        k[[r]] ← ((rows - r) ↦ f32) * 0.15 - 0.1
+        v[[r]] ← ((r + 2) ↦ f32) * -0.35 + 0.4
+    }
+    decay[[0]] ← 0.9
+    decay[[1]] ← 0.4
+    beta[[0]] ← 0.75
+    beta[[1]] ← 0.3
+    dhk.delta_net_update(prev_state, k, v, decay, beta, mut sep_state)
+    dhk.delta_net_readout(sep_state, q, mut sep_out)
+    dhk.delta_net_update_readout(prev_state, k, v, decay, beta, q, mut fused_state, mut fused_out)
+    for exclusive rows let r {
+        for exclusive cols let c {
+            assert close(fused_state[[r, c]], sep_state[[r, c]])
+        }
+        assert close(fused_out[[r]], sep_out[[r]])
+    }
+    # Non-zero state: the fused path must actually move the cells it writes.
+    assert prev_state[[0, 0]] ≢ fused_state[[0, 0]]
 }
 
 test "decode_hybrid_kernels moe_topk_indices and renorm_weights select top-K" {
