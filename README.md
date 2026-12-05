@@ -109,7 +109,7 @@ Create a minimal package with `faber.toml` and `src/main.fab`, then verify it
 with `faber check`:
 
 ```fab
-import from "gradus:loss" loss
+import from "gradus:loss" let loss
 
 main {
     let tensor<f32, [2, 2]> prediction ← [[1.0, 2.0], [3.0, 4.0]]
@@ -150,13 +150,13 @@ kind = "bin"
 locale = "en"
 ```
 
-**Common leaf imports** (same form as `exempla/*/src/main.fab`)
+**Common leaf imports**
 ```fab
-import from "gradus:math" math
-import from "gradus:tensor" tensor
-import from "gradus:gradient" gradient
-import from "gradus:optimize" optimize
-import from "gradus:loss" loss
+import from "gradus:math" let math
+import from "gradus:tensor" let tensor
+import from "gradus:gradient" let gradient
+import from "gradus:optimize" let optimize
+import from "gradus:loss" let loss
 ```
 
 </details>
