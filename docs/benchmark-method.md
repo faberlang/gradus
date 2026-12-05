@@ -1,6 +1,6 @@
 # Gradus Benchmark Method
 
-**Version**: `gradus-benchmark-method v1.1.0` (2026-08-27, bench-harness GB-U6)
+**Version**: `gradus-benchmark-method v1.2.0` (2026-12-05, workload-membership correction)
 **Repo**: gradus. **Tier**: structural only.
 **Delivery**: `docs/factory/production-ml-library/pml6-delivery.md` §PML6-U4;
 v1.1.0: `docs/factory/bench-harness/delivery.md` §GB-U6.
@@ -20,6 +20,14 @@ under `bench/baselines/` (operator order 2026-08-27,
 that order. Operative bench law: [`AGENTS.md`](../AGENTS.md) §Benchmarks.
 The §1 claim-tier law and §5 hardware-discipline are unchanged and carry
 into the harness unchanged.
+
+**v1.2.0 delta (2026-12-05)**: workload membership corrected. The
+`exempla/token-generation` consumer was deleted, together with its
+`./scripta/check-compile` entry, so the §2 row and the §4.2/§4.3 commands
+now name `exempla/gguf-manifest` — a consumer `./scripta/check-compile`
+actually checks. The surviving bounded-generation evidence is the
+co-located `src/decode.fab` suite in the library package (§2 row 1), not
+a consumer exemplum. No warmup, sample-count, or claim rule changed.
 
 Benchmarks follow the same law as unit tests: they time the **current
 tree**. `./scripta/bench run` uses live HEAD. A leftover isolated snapshot
@@ -60,7 +68,7 @@ later admitted. Each is already a structural consumer of the public
 | Gradient seam (library) | `exempla/gradient-seam` | compile of the library-import FD seam | `./scripta/check-compile` |
 | Gradient seam (nolib) | `exempla/gradient-seam-nolib` | compile of the self-contained FD seam | structural consumer (README) |
 | Training loop MLP | `exempla/training-loop-mlp` | compile of the accepted MLP 4×4 loop | `./scripta/check-compile` |
-| Token generation | `exempla/token-generation` | compile of the bounded generation aggregate | `./scripta/check-compile` |
+| GGUF manifest parser | `exempla/gguf-manifest` | compile of the synthetic manifest parser proof | `./scripta/check-compile` |
 | Admission conformance | `tests/admission_conformance.fab` | compile of the capsule admission conformance | package consumer |
 
 **Out of scope for Gradus speed claims**: GPU kernel launch, device
@@ -117,10 +125,12 @@ Optional symbol inventory (zombie-doc / coverage, not a timing workload):
 
 ```bash
 export FABER_BIN="${FABER_BIN:-../radix/target/debug/faber}"
+# The directory holding the gradus checkout; exempla resolve gradus partitions there.
+LIBRARY_HOME="${LIBRARY_HOME:-$(cd .. && pwd)}"
 "$FABER_BIN" check .
-"$FABER_BIN" check exempla/gradient-seam
-"$FABER_BIN" check exempla/training-loop-mlp
-"$FABER_BIN" check exempla/token-generation
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/gradient-seam
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/training-loop-mlp
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/gguf-manifest
 ```
 
 `exempla/gradient-seam-nolib` is a structural consumer documented in its
@@ -135,9 +145,10 @@ When an auditor later records a CPU-reference wall time for one of the
 # Example shape — substitute WORKLOAD and the exact command under test.
 # Warmups discarded; N measured samples retained.
 export FABER_BIN="${FABER_BIN:-../radix/target/debug/faber}"
+LIBRARY_HOME="${LIBRARY_HOME:-$(cd .. && pwd)}"
 WARMUPS=3
 SAMPLES=10
-CMD=("$FABER_BIN" check exempla/token-generation)   # example only
+CMD=("$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/gguf-manifest)   # example only
 
 for i in $(seq 1 "$WARMUPS"); do
   "${CMD[@]}" >/dev/null
@@ -154,7 +165,7 @@ done
 | **Measured samples** | **10** | Report min / median / max of wall time (`real` from `time -p`). |
 | **Timer** | `/usr/bin/time -p` (or equivalent portable wall clock) | Wall time only; no GPU clocks. |
 | **Stdout** | discarded during sampling | Avoid I/O-dominated false floors. |
-| **Seed / input** | fixed per workload | Token-generation seed `8742514861359412281` and greedy path stay pinned (regression-corpus); do not retune for a better time. |
+| **Seed / input** | fixed per workload | A compile-only workload has no seed. The bounded-generation replay pins stay fixed where they live — `src/decode.fab` seed `8742514861359412281` and greedy path (regression-corpus §4.1/§4.2); do not retune for a better time. |
 
 **No sample from this protocol is published in this unit.** The numbers
 above pin the method only.
@@ -211,13 +222,19 @@ Missing any required field voids the claim.
 
 ## 7. Versioning
 
-`gradus-benchmark-method v1.1.0`. Pre-1.0 clean-break posture
+`gradus-benchmark-method v1.2.0`. Pre-1.0 clean-break posture
 (`docs/compatibility-policy.md`). A method change that alters warmups,
 sample counts, claim rules, or workload membership bumps this version
 and records the delta in the commit message.
 
 Version history:
 
+- **v1.2.0** (2026-12-05) — workload-membership correction: the deleted
+  `exempla/token-generation` workload leaves §2, and its §4.2 check line
+  and §4.3 example are replaced by the existing, compile-checked
+  `exempla/gguf-manifest` consumer. Bounded-generation evidence now points
+  at the co-located `src/decode.fab` suite. Warmups, sample counts, claim
+  rules, and hardware disclosure unchanged.
 - **v1.1.0** (2026-08-27, bench-harness GB-U6) — harness delta: committed
   `scripta/bench` driver (materialize/build/run/capture/gate/clean), the
   `bench/` 7-label case package, the stage ladder (smoke/dev/rough/full;
