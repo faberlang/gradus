@@ -307,8 +307,8 @@ rejection row).
 ```bash
 cd /path/to/faberlang/gradus
 
-# Named token pins still in decode (its co-located suite is the only
-# token-generation surface left — no consumer exemplum remains)
+# Named token pins still in decode (co-located cases are the surviving
+# evidence for these pins; no consumer exemplum remains)
 rg -n 'draws the f64-oracle tokens \[0\]|draws the f64-oracle tokens \[1, 2\]' \
   src/decode.fab
 rg -n '`\[0\]`|`\[1, 2\]`|8742514861359412281' src/decode.fab
