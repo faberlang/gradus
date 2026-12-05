@@ -34,7 +34,7 @@
 > [`docs/compatibility-policy.md`](docs/compatibility-policy.md).
 
 **Gradus** *(Latin: "step, pace, degree" — the root of gradient)* wraps the
-compiler's reverse-mode autograd transform (`radix-air`) into clean Faber source
+compiler's reverse-mode autograd transform into clean Faber source
 contracts.
 
 <table>
@@ -164,14 +164,14 @@ import from "gradus:loss" loss
 ## Architecture
 
 Gradus separates decoded `f32` compute carriers (`gradus:tensor`) from opaque
-encoded bytes (`gradus:storage`), keeps `@ radix backward` isolated inside
-`gradus:gradient`, and draws a hard boundary between device-neutral ML source
-and compiler/host execution:
+encoded bytes (`gradus:storage`), keeps the compiler-generated backward seam
+isolated inside `gradus:gradient`, and draws a hard boundary between
+device-neutral ML source and compiler/host execution:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/stack-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/stack-light.svg" />
-  <img alt="Gradus Module Architecture: Foundations, Autograd & Training, Neural & Quantization, Admission & Inference separated from Radix Compiler & Host Runtimes" src="assets/stack-light.svg" width="100%" />
+  <img alt="Gradus Module Architecture: Foundations, Autograd & Training, Neural & Quantization, Admission & Inference separated from Compiler & Host Runtimes" src="assets/stack-light.svg" width="100%" />
 </picture>
 
 - **Static-shape surface:** raw `tensor<f32, [shape]>` values, explicit
@@ -196,7 +196,7 @@ claim-specific and backed by committed receipts under `exempla/`.
 | Layer / Capability | Status | Notes & Receipts |
 | --- | --- | --- |
 | **Foundations** (`dtype`, `shape`, `tensor`, `storage`, `math`, `random`, `serialize`) | Shipped | Decoded F32 carriers + opaque encoded storage metadata |
-| **Autograd & Training** (`gradient`, `loss`, `optimize`, `schedule`, `metrics`, `checkpoint`) | Shipped + executed CPU proof | `@ radix backward` seam (`exempla/gradient-seam`), gradient-record lifecycle, masked next-token CE, and executed 100-step MLP training loop matching the f64 oracle (`0.017928625511508454`) |
+| **Autograd & Training** (`gradient`, `loss`, `optimize`, `schedule`, `metrics`, `checkpoint`) | Shipped + executed CPU proof | compiler-generated backward seam (`exempla/gradient-seam`), gradient-record lifecycle, masked next-token CE, and executed 100-step MLP training loop matching the f64 oracle (`0.017928625511508454`) |
 | **NN Primitives** (`nn`, `mlp`, `attention`, `transformer`) | Shipped + in-memory proofs | GQA, RoPE, RMSNorm, SwiGLU; several `exempla/dense-*` packages carry executed in-memory proofs |
 | **Quantization** (`gradus:quant/*`) | Shipped + Metal/GGUF corpus | 39 formats across Waves A–F: MLX/Safetensors `GroupAffine` (native f16 scales/biases) + GGUF dense, legacy block, K-quants (`q2_k`–`q6_k`), IQ* (`iq1`–`iq4`), and ternary (`tq1_0`, `tq2_0`) |
 | **Model Admission** (`model/capsule`, `gguf`, `safetensors`, `config`) | Shipped + real-file receipts | Bounded capsules; `tensor_view.links` binds payloads to manifests |
@@ -210,8 +210,9 @@ claim-specific and backed by committed receipts under `exempla/`.
 **Good fit today:**
 - **Faber model authors** building differentiable pure-function models,
   quantized kernels, or inference pipelines over `gradus:*` contracts.
-- **Compiler & runtime integrators** validating Radix AIR autograd, Metal/CUDA
-  kernel lowering, and bounded model admission through a clean library surface.
+- **Compiler & runtime integrators** validating compiler-generated
+  gradients, Metal/CUDA kernel lowering, and bounded model admission through a
+  clean library surface.
 - **Early adopters** comfortable with an experimental pre-2.0 library where
   compile-validated contracts lead executed end-to-end training.
 
@@ -267,7 +268,7 @@ python3 scripta/check-corpus                        # speculative-decode corpus 
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these on every
 push to `main`, every same-repo pull request, and nightly against the latest
-`faber` built from `radix` `main`.
+`faber` compiler.
 
 ## License
 
