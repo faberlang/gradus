@@ -56,12 +56,15 @@ later admitted. Each is already a structural consumer of the public
 
 | Workload | Path | What is timed (when allowed) | Structural gate today |
 | --- | --- | --- | --- |
-| Library package | repo root (`faber check .`) | compile / typecheck latency of the library + co-located `.proba` surface | `./scripta/check-compile` |
+| Library package | repo root (`faber check .`) | compile / typecheck latency of the library source | `./scripta/check-compile` |
 | Gradient seam (library) | `exempla/gradient-seam` | compile of the library-import FD seam | `./scripta/check-compile` |
 | Gradient seam (nolib) | `exempla/gradient-seam-nolib` | compile of the self-contained FD seam | structural consumer (README) |
 | Training loop MLP | `exempla/training-loop-mlp` | compile of the accepted MLP 4×4 loop | `./scripta/check-compile` |
-| Token generation | `exempla/token-generation` | compile of the bounded generation aggregate | `./scripta/check-compile` |
 | Admission conformance | `tests/admission_conformance.fab` | compile of the capsule admission conformance | package consumer |
+
+The deleted token-generation consumer is not checked; this gate does not establish
+bounded-generation consumer compile coverage. The MLP example measures a training
+loop, not generation.
 
 **Out of scope for Gradus speed claims**: GPU kernel launch, device
 staging, WebGPU/CUDA/Metal throughput, multi-GPU, server batching, HTTP.
@@ -78,7 +81,7 @@ Before any wall-time sample is published as a claim:
    (`faber check` on the library + admitted exempla consumers).
 3. **Regression corpus inventory** — pins in
    `docs/regression-corpus.md` still resolve to live
-   `src/**/*.proba` / fixtures (pin greps, §6).
+   test source / fixtures (pin greps in the inventory).
 4. **Numeric policy citation** — any numeric comparison in a timed path
    cites `numeric-policy v1.0.0` and
    `docs/numeric-tolerances.md` (no invented tolerances).
@@ -116,11 +119,11 @@ Optional symbol inventory (zombie-doc / coverage, not a timing workload):
 ### 4.2 Per-consumer structural check (same gate, isolated)
 
 ```bash
-export FABER_BIN="${FABER_BIN:-../radix/target/debug/faber}"
-"$FABER_BIN" check .
-"$FABER_BIN" check exempla/gradient-seam
-"$FABER_BIN" check exempla/training-loop-mlp
-"$FABER_BIN" check exempla/token-generation
+export FABER_BIN="${FABER_BIN:-faber}"
+export LIBRARY_HOME="${LIBRARY_HOME:-$(cd .. && pwd)}"
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" .
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/gradient-seam
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/training-loop-mlp
 ```
 
 `exempla/gradient-seam-nolib` is a structural consumer documented in its
@@ -134,10 +137,11 @@ When an auditor later records a CPU-reference wall time for one of the
 ```bash
 # Example shape — substitute WORKLOAD and the exact command under test.
 # Warmups discarded; N measured samples retained.
-export FABER_BIN="${FABER_BIN:-../radix/target/debug/faber}"
+export FABER_BIN="${FABER_BIN:-faber}"
+export LIBRARY_HOME="${LIBRARY_HOME:-$(cd .. && pwd)}"
 WARMUPS=3
 SAMPLES=10
-CMD=("$FABER_BIN" check exempla/token-generation)   # example only
+CMD=("$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/training-loop-mlp)   # example only
 
 for i in $(seq 1 "$WARMUPS"); do
   "${CMD[@]}" >/dev/null
