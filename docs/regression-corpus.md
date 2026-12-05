@@ -135,7 +135,7 @@ PML6-U4 / the correctness wave. Loss of any pin is a corpus defect.
 | **Pin** | Seeded run emits **`[1, 2]`** (length 2) |
 | **Seed** | `8742514861359412281` |
 | **Config** | `temperatura 1.0`, neutral top-k / top-p / min-p / penalty; `maxima_verborum 2` |
-| **Why** | No EOG token in the draw — runs to the cursor ceiling |
+| **Why** | The second draw, `2`, is an admitted EOG token; it reaches the cursor ceiling and triggers EOG-stop |
 | **Live** | `src/decode.fab` — `"the seeded stochastic bounded run (temp 1, seed 8742514861359412281) draws the f64-oracle tokens [1, 2]"` |
 | **Surviving evidence** | `src/decode.fab` co-located `faber test` cases only (the two-token pin, the cursor-limit pin, and the reset/replay pair). The deleted `exempla/token-generation` consumer was this pin's only exemplum; none remains. |
 | **Limitation** | Structural: the re-derived f64 oracle (`u` = 0.7771, 0.6675 over the pinned xorshift64 stream) is the reference; no executed token value is claimed. The deleted consumer's `[1, 1]` transcription is retired — `src/decode.fab` is the sole pin. |
