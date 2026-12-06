@@ -45,9 +45,10 @@ One `.fab` file → one import path. Nested dirs for packages.
 | `gradus:storage` | Open-world encoded numeric storage |
 | **Training surface** | |
 | `gradus:gradient` | `@ radix backward` wrapper ergonomics; forward + companion gradient calls |
-| `gradus:loss` | Loss functions (MSE, cross-entropy) |
+| `gradus:loss` | Loss functions (MSE, cross-entropy, prompt-masked cross-entropy forward/backward) |
 | `gradus:metrics` | Defined metrics over the tensor value surface |
-| `gradus:optimize` | Optimizers (SGD) |
+| `gradus:optimize` | Optimizers (SGD, decoupled AdamW, global L2 gradient clipping) |
+| `gradus:lora` | Frozen-base rank-R LoRA adapters, forward/backward kernels, merge/unmerge, wire serialization |
 | `gradus:schedule` | Warmup and cosine learning-rate schedules |
 | `gradus:parameter` | Parameter identity and traversal |
 | `gradus:nn` | Differentiable primitives, train/eval mode, and dropout |
