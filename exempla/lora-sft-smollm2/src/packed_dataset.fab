@@ -1,0 +1,276 @@
++++ toml
+locale = "en"
+
++++ faber
+# Streaming packed binary dataset reader for SmolLM2 LoRA SFT.
+#
+# Binary layout:
+#   <u32 num_records><u32 seq_len>
+#   followed by num_records records of:
+#     i32[seq_len] input_ids, i32[seq_len] targets, f32[seq_len] loss_mask
+#
+# Records are decoded on demand via fs.read_range so datasets are never
+# materialized in full ahead of training or bounded evaluation.
+
+import from "gradus:dtype"
+import from "norma:fs"
+
+@ public
+class PackedDatasetMeta {
+    let string path
+    let int num_records
+    let int seq_len
+    let int vec_bytes
+    let int rec_bytes
+}
+
+@ public
+class PackedRecord<size T> {
+    let tensor<i32, [T]> input_ids
+    let tensor<i32, [T]> targets
+    let tensor<f32, [T]> loss_mask
+    let int valid_tokens
+}
+
+fn le_u32(list<b8> raw, int off) → int {
+    let int b0 ← (raw[off] ↦ u8) ↦ int
+    let int b1 ← (raw[off + 1] ↦ u8) ↦ int
+    let int b2 ← (raw[off + 2] ↦ u8) ↦ int
+    let int b3 ← (raw[off + 3] ↦ u8) ↦ int
+    return b0 + (b1 ⇐ 8) + (b2 ⇐ 16) + (b3 ⇐ 24)
+}
+
+@ public
+fn open_packed_dataset(string path) → PackedDatasetMeta ⇥ string {
+    mut int total_len ← 0
+    mut list<b8> hdr ← empty
+    do {
+        total_len ← fs.byte_length(path)
+        hdr ← fs.read_range(path, 0, 8)
+    }
+    catch err {
+        throw "lora_sft_smollm2: cannot open packed dataset §"(path)
+    }
+    if hdr.length() ≢ 8 then throw "lora_sft_smollm2: truncated header in §"(path)
+    let int n_rec ← le_u32(hdr, 0)
+    let int seq_len ← le_u32(hdr, 4)
+    if n_rec ≺ 1 then throw "lora_sft_smollm2: dataset § has 0 records"(path)
+    if seq_len ≢ 64 and seq_len ≢ 512 and seq_len ≢ 1024 then throw "lora_sft_smollm2: unsupported seq_len=§ in § (expected 64, 512, or 1024)"(seq_len ↦ string, path)
+
+    let int vec_bytes ← seq_len * 4
+    let int rec_bytes ← vec_bytes * 3
+    let int expected_len ← 8 + n_rec * rec_bytes
+    if total_len ≢ expected_len then throw "lora_sft_smollm2: dataset § byte length § != expected §"(path, total_len ↦ string, expected_len ↦ string)
+    return PackedDatasetMeta { path = path, num_records = n_rec, seq_len = seq_len, vec_bytes = vec_bytes, rec_bytes = rec_bytes }
+}
+
+fn validate_record_mask(list<f32> mask, int rec_idx, string path) → int ⇥ string {
+    mut int valid ← 0
+    for from mask let w {
+        if not dtype.finite(w) or (w ≢ 0.0 ∷ f32 and w ≢ 1.0 ∷ f32) {
+            throw "lora_sft_smollm2: record § in § has non-binary or non-finite loss_mask"(rec_idx ↦ string, path)
+        }
+        if w ≡ 1.0 ∷ f32 {
+            valid ← valid + 1
+        }
+    }
+    if valid ≺ 1 then throw "lora_sft_smollm2: record § in § has 0 active mask tokens"(rec_idx ↦ string, path)
+    return valid
+}
+
+@ public
+fn read_record<size T>(PackedDatasetMeta meta, int rec_idx) → PackedRecord<size T> ⇥ string {
+    let int expected_t ← T ↦ int
+    if meta.seq_len ≢ expected_t then throw "lora_sft_smollm2: dataset seq_len=§ != T=§"(meta.seq_len ↦ string, expected_t ↦ string)
+    if rec_idx ≺ 0 or rec_idx ≽ meta.num_records then throw "lora_sft_smollm2: record index out of bounds"
+    let int base_off ← 8 + rec_idx * meta.rec_bytes
+    mut list<b8> raw_ids ← empty
+    mut list<b8> raw_tgt ← empty
+    mut list<b8> raw_msk ← empty
+    do {
+        raw_ids ← fs.read_range(meta.path, base_off, meta.vec_bytes)
+        raw_tgt ← fs.read_range(meta.path, base_off + meta.vec_bytes, meta.vec_bytes)
+        raw_msk ← fs.read_range(meta.path, base_off + meta.vec_bytes * 2, meta.vec_bytes)
+    }
+    catch err {
+        throw "lora_sft_smollm2: failed reading record § from §"(rec_idx ↦ string, meta.path)
+    }
+    mut tensor<i32, [T]> t_ids ← tensor<i32, [T]> {}
+    mut tensor<i32, [T]> t_tgt ← tensor<i32, [T]> {}
+    mut tensor<f32, [T]> t_msk ← tf32[T] {}
+    do {
+        t_ids ← raw_ids ↦ tensor<i32, [T]> via le
+        t_tgt ← raw_tgt ↦ tensor<i32, [T]> via le
+        t_msk ← raw_msk ↦ tensor<f32, [T]> via le
+    }
+    catch err {
+        throw "lora_sft_smollm2: failed decoding record § from §"(rec_idx ↦ string, meta.path)
+    }
+    let list<f32> msk_flat ↤ t_msk
+    let int valid ← validate_record_mask(msk_flat, rec_idx, meta.path)
+    return PackedRecord<size T> { input_ids = t_ids, targets = t_tgt, loss_mask = t_msk, valid_tokens = valid }
+}
+
++++ faber test
+import from "./packed_dataset" let pd
+import from "gradus:lora_block"
+import from "gradus:lora_sft"
+import from "gradus:random"
+import from "norma:fs"
+
+fn push_u32_le(mut list<b8> dst, int v) → void {
+    dst.append(((v ∧ 255) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((v ⇒ 8) ∧ 255) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((v ⇒ 16) ∧ 255) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((v ⇒ 24) ∧ 255) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+}
+
+fn push_f32_le(mut list<b8> dst, f32 x) → void {
+    let u32 bits ← (x ↦ b32) ↦ u32
+    let u32 m ← 255 ∷ u32
+    dst.append(((bits ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (8 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (16 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (24 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+}
+
+fn append_packed_rec(mut list<b8> buf, int active_tokens, int seed_offset) → void {
+    for exclusive 64 let i {
+        push_u32_le(mut buf, (i + seed_offset) % 6)
+    }
+    for exclusive 64 let i {
+        push_u32_le(mut buf, (i + seed_offset + 1) % 6)
+    }
+    for exclusive 64 let i {
+        let f32 w ← i ≽ (64 - active_tokens) ✓ (1.0 ∷ f32) ✗ (0.0 ∷ f32)
+        push_f32_le(mut buf, w)
+    }
+}
+
+test "packed_dataset streamed unequal-mask batch matches token-weighted grad norm and adapter update" {
+    let string tmp_path ← "/tmp/gradus_lora_sft_stream_opt_64.bin"
+    mut list<b8> wire ← empty
+    push_u32_le(mut wire, 2)
+    push_u32_le(mut wire, 64)
+    append_packed_rec(mut wire, 16, 0)
+    append_packed_rec(mut wire, 40, 2)
+
+    mut tf32[64, 1] cos_t ← tf32[64, 1] {}
+    mut tf32[64, 1] sin_t ← tf32[64, 1] {}
+    lora_block.rope_tables_2d(mut cos_t, mut sin_t, 9.2103404 ∷ f32, 1.0 ∷ f32)
+
+    let _ out ← trap {
+        fs.write_bytes(tmp_path, wire)
+        let _ meta ← pd.open_packed_dataset(tmp_path)
+        assert meta.num_records ≡ 2
+        assert meta.seq_len ≡ 64
+
+        let _ r0 ← pd.read_record<size 64>(meta, 0)
+        let _ r1 ← pd.read_record<size 64>(meta, 1)
+        assert r0.valid_tokens ≡ 16
+        assert r1.valid_tokens ≡ 40
+
+        let tf32[6, 4] embed ← [[0.6, -0.4, 0.2, 0.5], [-0.5, 0.7, -0.3, 0.2], [0.3, 0.5, -0.6, -0.2], [-0.4, -0.3, 0.7, 0.4], [0.5, -0.2, -0.4, -0.6], [-0.2, 0.6, 0.4, -0.5]] ↦ tf32[6, 4]
+        let tf32[4] onorm ← [1.0, 1.0, 1.0, 1.0] ↦ tf32[4]
+        let _ head ← lora_sft.LoraHeadBase<size 6, size 4> { embed = embed, onorm = onorm }
+        let tf32[4] n0 ← [1.0, 0.95, 1.05, 0.9] ↦ tf32[4]
+        let tf32[4, 4] wq0 ← [[0.2, -0.1, 0.15, 0.05], [-0.15, 0.2, -0.05, 0.1], [0.1, 0.05, -0.2, 0.15], [-0.05, 0.15, 0.1, -0.2]] ↦ tf32[4, 4]
+        let tf32[4, 2] wk0 ← [[0.15, -0.1], [-0.2, 0.15], [0.1, 0.2], [-0.15, -0.05]] ↦ tf32[4, 2]
+        let tf32[4, 2] wv0 ← [[-0.1, 0.2], [0.15, -0.15], [0.2, 0.05], [-0.05, 0.15]] ↦ tf32[4, 2]
+        let tf32[4, 4] wo0 ← [[0.2, 0.05, -0.1, 0.15], [-0.1, 0.2, 0.15, -0.05], [0.15, -0.15, 0.2, 0.1], [-0.05, 0.1, -0.15, 0.2]] ↦ tf32[4, 4]
+        let tf32[4, 6] wg0 ← [[0.15, -0.1, 0.2, -0.05, 0.1, 0.05], [-0.1, 0.15, -0.05, 0.2, -0.15, 0.1], [0.05, 0.2, -0.15, 0.1, 0.15, -0.1], [-0.2, 0.05, 0.1, -0.15, 0.05, 0.2]] ↦ tf32[4, 6]
+        let tf32[4, 6] wu0 ← [[-0.1, 0.2, -0.05, 0.15, -0.1, 0.15], [0.15, -0.05, 0.2, -0.1, 0.05, -0.15], [0.2, -0.15, 0.1, 0.05, -0.2, 0.1], [-0.05, 0.1, -0.15, 0.2, 0.15, -0.05]] ↦ tf32[4, 6]
+        let tf32[6, 4] wd0 ← [[0.15, -0.1, 0.05, 0.2], [-0.1, 0.2, -0.15, 0.05], [0.2, -0.05, 0.15, -0.1], [-0.05, 0.15, -0.2, 0.1], [0.1, -0.15, 0.2, -0.05], [-0.15, 0.1, 0.05, 0.15]] ↦ tf32[6, 4]
+        let _ b0 ← lora_block.LoraBlockBase<size 4, size 4, size 2, size 6> { anorm = n0, wq = wq0, wk = wk0, wv = wv0, wo = wo0, fnorm = n0, wg = wg0, wu = wu0, wd = wd0 }
+        let _ base ← lora_sft.LoraBaseBank<size 4, size 4, size 2, size 6> { layers = [b0] }
+
+        let random.Seed s0 ← random.construct_seed(42)
+        let _ init_a ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, s0)
+        let _ init_b ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, s0)
+        mut _ adp_stream ← init_a.bank
+        mut _ adp_ref ← init_b.bank
+        mut _ g_stream ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ g_ref ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ m_s ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ v_s ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ m_r ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ v_r ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        lora_sft.zero_grad_bank(mut g_stream, 1)
+        lora_sft.zero_grad_bank(mut g_ref, 1)
+        lora_sft.zero_grad_bank(mut m_s, 1)
+        lora_sft.zero_grad_bank(mut v_s, 1)
+        lora_sft.zero_grad_bank(mut m_r, 1)
+        lora_sft.zero_grad_bank(mut v_r, 1)
+        mut _ saved ← lora_sft.alloc_saved_bank<size 64, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>(1)
+        mut _ sc ← lora_sft.alloc_model_scratch<size 64, size 6, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
+
+        # Independent unscaled per-record gradients (inv = 1.0) to prove exact 1/56 token-weighting
+        mut _ g_u0 ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ g_u1 ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        lora_sft.zero_grad_bank(mut g_u0, 1)
+        lora_sft.zero_grad_bank(mut g_u1, 1)
+        let _ u0 ← lora_sft.model_forward_masked_ce(1, r0.input_ids, r0.targets, r0.loss_mask, head, base, adp_ref, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        lora_sft.model_backward_accum(1, r0.targets, r0.loss_mask, 1.0 ∷ f32, head, base, adp_ref, cos_t, sin_t, lora_block.rope_half_layout(), 0.70710678 ∷ f32, saved, mut sc, mut g_u0)
+        let _ u1 ← lora_sft.model_forward_masked_ce(1, r1.input_ids, r1.targets, r1.loss_mask, head, base, adp_ref, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        lora_sft.model_backward_accum(1, r1.targets, r1.loss_mask, 1.0 ∷ f32, head, base, adp_ref, cos_t, sin_t, lora_block.rope_half_layout(), 0.70710678 ∷ f32, saved, mut sc, mut g_u1)
+
+        # Independent token-weighted reference (accumulate in reverse order r1 then r0 with 1/56)
+        let f32 inv56 ← 1.0 ∷ f32 / ((r0.valid_tokens + r1.valid_tokens) ↦ f32)
+        let _ ref1 ← lora_sft.model_forward_masked_ce(1, r1.input_ids, r1.targets, r1.loss_mask, head, base, adp_ref, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        lora_sft.model_backward_accum(1, r1.targets, r1.loss_mask, inv56, head, base, adp_ref, cos_t, sin_t, lora_block.rope_half_layout(), 0.70710678 ∷ f32, saved, mut sc, mut g_ref)
+        let _ ref0 ← lora_sft.model_forward_masked_ce(1, r0.input_ids, r0.targets, r0.loss_mask, head, base, adp_ref, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        lora_sft.model_backward_accum(1, r0.targets, r0.loss_mask, inv56, head, base, adp_ref, cos_t, sin_t, lora_block.rope_half_layout(), 0.70710678 ∷ f32, saved, mut sc, mut g_ref)
+        let f64 ref_norm ← lora_sft.model_grad_sq_norm(g_ref, 1, mut sc).sqrt()
+        mut f32 ref_gs ← 1.0 ∷ f32
+        if ref_norm ≻ 1.0 {
+            ref_gs ← 1.0 / ref_norm ↦ f32
+        }
+        lora_sft.step_adapter_bank_adamw(mut adp_ref, g_ref, mut m_r, mut v_r, 1, ref_gs, 0.05 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+
+        # Streamed forward + backward accumulation in order r0 then r1 + clipped AdamW
+        let _ mb0 ← lora_sft.model_forward_masked_ce(1, r0.input_ids, r0.targets, r0.loss_mask, head, base, adp_stream, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        lora_sft.model_backward_accum(1, r0.targets, r0.loss_mask, inv56, head, base, adp_stream, cos_t, sin_t, lora_block.rope_half_layout(), 0.70710678 ∷ f32, saved, mut sc, mut g_stream)
+        let _ mb1 ← lora_sft.model_forward_masked_ce(1, r1.input_ids, r1.targets, r1.loss_mask, head, base, adp_stream, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        lora_sft.model_backward_accum(1, r1.targets, r1.loss_mask, inv56, head, base, adp_stream, cos_t, sin_t, lora_block.rope_half_layout(), 0.70710678 ∷ f32, saved, mut sc, mut g_stream)
+
+        # Verify streamed accumulated gradient matches (g_u0 + g_u1) / 56 elementwise
+        let list<f32> s_dbq ↤ g_stream.layers[0].dbq
+        let list<f32> u0_dbq ↤ g_u0.layers[0].dbq
+        let list<f32> u1_dbq ↤ g_u1.layers[0].dbq
+        for exclusive s_dbq.length() let i {
+            let f32 expected ← (u0_dbq[i] + u1_dbq[i]) * inv56
+            assert (s_dbq[i] - expected).abs() ≺ 0.0001 ∷ f32
+        }
+        assert ((mb0.loss_sum + mb1.loss_sum) - (u0.loss_sum + u1.loss_sum)).abs() ≺ 0.00001
+
+        let f64 stream_norm ← lora_sft.model_grad_sq_norm(g_stream, 1, mut sc).sqrt()
+        assert stream_norm ≻ 0.0
+        assert (stream_norm - ref_norm).abs() ≺ 0.00001
+
+        mut f32 stream_gs ← 1.0 ∷ f32
+        if stream_norm ≻ 1.0 {
+            stream_gs ← 1.0 / stream_norm ↦ f32
+        }
+        lora_sft.step_adapter_bank_adamw(mut adp_stream, g_stream, mut m_s, mut v_s, 1, stream_gs, 0.05 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+
+        # Verify updated adapters match reference elementwise and strictly reduce token-weighted loss
+        let list<f32> s_bq ↤ adp_stream.layers[0].bq
+        let list<f32> r_bq ↤ adp_ref.layers[0].bq
+        for exclusive s_bq.length() let i {
+            assert (s_bq[i] - r_bq[i]).abs() ≺ 0.00001 ∷ f32
+        }
+        let f64 loss_before ← (mb0.loss_sum + mb1.loss_sum) / 56.0
+        let _ p0 ← lora_sft.model_forward_masked_ce(1, r0.input_ids, r0.targets, r0.loss_mask, head, base, adp_stream, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        let _ p1 ← lora_sft.model_forward_masked_ce(1, r1.input_ids, r1.targets, r1.loss_mask, head, base, adp_stream, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        let f64 loss_after ← (p0.loss_sum + p1.loss_sum) / 56.0
+        assert loss_after ≺ loss_before
+    }
+    do {
+        fs.delete(tmp_path)
+    }
+    catch err { }
+    match out {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
