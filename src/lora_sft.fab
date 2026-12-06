@@ -43,6 +43,8 @@ union LoraSftError {
     BankLengthMismatch,
     InvalidTokenId,
     InvalidTarget,
+    InvalidMask,
+    NonFiniteGradient,
     LoraFailure {
         lora.LoraError inner
     }
@@ -185,6 +187,13 @@ class LoraModelScratch<size T, size V, size D, size QD, size KVD, size F, size H
 @ public
 class MicrobatchLoss {
     let f64 loss_sum
+    let int valid_tokens
+}
+
+@ public
+class StepOutcome {
+    let f64 train_loss
+    let f64 grad_norm
     let int valid_tokens
 }
 
@@ -380,11 +389,13 @@ fn sum_f32_list(list<f32> xs) → f64 {
     return acc
 }
 
-fn count_active_mask(list<f32> mask) → int {
+fn validate_binary_mask(list<f32> mask) → int ⇥ LoraSftError {
     mut int n ← 0
 
     for from mask let w {
-        if w ≢ 0.0 ∷ f32 {
+        require dtype.finite(w) and (w ≡ 0.0 ∷ f32 or w ≡ 1.0 ∷ f32) throw variant InvalidMask { message = "loss_mask values must be finite and in {0.0, 1.0}" }
+
+        if w ≡ 1.0 ∷ f32 {
             n ← n + 1
         }
     }
@@ -410,6 +421,9 @@ fn model_forward_masked_ce<size T, size V, size D, size QD, size KVD, size F, si
     require adp.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "adapter bank length mismatch" }
 
     require saved.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "saved bank length mismatch" }
+
+    let list<f32> mask_f ↤ loss_mask
+    let int valid_tokens ← validate_binary_mask(mask_f)
 
     mut _ h_a ← sc.h_a
     mut _ h_b ← sc.h_b
@@ -445,8 +459,7 @@ fn model_forward_masked_ce<size T, size V, size D, size QD, size KVD, size F, si
     reject any_nonzero_i32(ce_inv_f) throw variant InvalidTarget { message = "active target class out of vocab range" }
 
     let list<f32> rl_f ↤ sc.ce_rloss
-    let list<f32> mask_f ↤ loss_mask
-    return MicrobatchLoss { loss_sum = sum_f32_list(rl_f), valid_tokens = count_active_mask(mask_f) }
+    return MicrobatchLoss { loss_sum = sum_f32_list(rl_f), valid_tokens = valid_tokens }
 }
 
 # Whole-model backward accumulating LoRA gradients for one microbatch scaled by inv_total_valid.
@@ -463,6 +476,9 @@ fn model_backward_accum<size T, size V, size D, size QD, size KVD, size F, size 
     require saved.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "saved bank length mismatch" }
 
     require grads.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "grad bank length mismatch" }
+
+    let list<f32> mask_f ↤ loss_mask
+    let int ? ← validate_binary_mask(mask_f)
 
     mut _ dh_a ← sc.dh_a
     mut _ dh_b ← sc.dh_b
@@ -547,6 +563,34 @@ fn validate_adamw_hparams(f32 gscale, f32 lr, f32 weight_decay, f32 beta1, f32 b
     require_pos_f32(bc2, "bc2 must be finite and positive")
 }
 
+fn require_finite_2d<size Rows, size Cols>(tensor<f32, [Rows, Cols]> t) → void ⇥ LoraSftError {
+    let list<f32> xs ↤ t
+
+    for from xs let x {
+        require dtype.finite(x) throw variant NonFiniteGradient { message = "gradient bank contains non-finite value" }
+    }
+}
+
+fn validate_finite_grad_bank<size D, size QD, size KVD, size F, size R>(LoraGradBank<size D, size QD, size KVD, size F, size R> g, int num_layers) → void ⇥ LoraSftError {
+    for exclusive num_layers let l {
+        let _ lg ← g.layers[l]
+        require_finite_2d(lg.daq)
+        require_finite_2d(lg.dbq)
+        require_finite_2d(lg.dak)
+        require_finite_2d(lg.dbk)
+        require_finite_2d(lg.dav)
+        require_finite_2d(lg.dbv)
+        require_finite_2d(lg.dao)
+        require_finite_2d(lg.dbo)
+        require_finite_2d(lg.dag)
+        require_finite_2d(lg.dbg)
+        require_finite_2d(lg.dau)
+        require_finite_2d(lg.dbu)
+        require_finite_2d(lg.dad)
+        require_finite_2d(lg.dbd)
+    }
+}
+
 @ public
 fn step_adapter_bank_adamw<size D, size QD, size KVD, size F, size R>(mut LoraAdapterBank<size D, size QD, size KVD, size F, size R> adp, LoraGradBank<size D, size QD, size KVD, size F, size R> g, mut LoraGradBank<size D, size QD, size KVD, size F, size R> m, mut LoraGradBank<size D, size QD, size KVD, size F, size R> v, int num_layers, f32 gscale, f32 lr, f32 weight_decay, f32 beta1, f32 beta2, f32 eps, f32 bc1, f32 bc2) → void ⇥ LoraSftError {
     require num_layers ≽ 1 throw variant InvalidConfig { message = "num_layers must be >= 1" }
@@ -560,6 +604,8 @@ fn step_adapter_bank_adamw<size D, size QD, size KVD, size F, size R>(mut LoraAd
     require m.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "first-moment bank length mismatch" }
 
     require v.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "second-moment bank length mismatch" }
+
+    validate_finite_grad_bank(g, num_layers)
 
     for exclusive num_layers let l {
         optimize.adamw_update_clipped(g.layers[l].daq, mut adp.layers[l].aq, mut m.layers[l].daq, mut v.layers[l].daq, gscale, lr, weight_decay, beta1, beta2, eps, bc1, bc2)
@@ -577,6 +623,55 @@ fn step_adapter_bank_adamw<size D, size QD, size KVD, size F, size R>(mut LoraAd
         optimize.adamw_update_clipped(g.layers[l].dad, mut adp.layers[l].ad, mut m.layers[l].dad, mut v.layers[l].dad, gscale, lr, weight_decay, beta1, beta2, eps, bc1, bc2)
         optimize.adamw_update_clipped(g.layers[l].dbd, mut adp.layers[l].bd, mut m.layers[l].dbd, mut v.layers[l].dbd, gscale, lr, weight_decay, beta1, beta2, eps, bc1, bc2)
     }
+}
+
+# Execute one token-weighted microbatch step across a batch of sequences:
+# validates binary masks and batch sizes, accumulates loss and gradients scaled
+# by 1 / total_valid_tokens, checks gradient norm finiteness, clips globally by
+# L2 norm, and applies one decoupled AdamW update.
+@ public
+fn run_microbatch_step<size T, size V, size D, size QD, size KVD, size F, size H, size HKV, size DH, size P, size R>(int num_layers, list<tensor<i32, [T]>> batch_input_ids, list<tensor<i32, [T]>> batch_targets, list<tensor<f32, [T]>> batch_loss_masks, lora_block.RopeLayout rope_layout, f32 rms_eps, f32 attn_scale, f32 clip_norm, f32 lr, f32 weight_decay, f32 beta1, f32 beta2, f32 eps, f32 bc1, f32 bc2, LoraHeadBase<size V, size D> head, LoraBaseBank<size D, size QD, size KVD, size F> base, tensor<f32, [T, P]> cos_tab, tensor<f32, [T, P]> sin_tab, mut LoraAdapterBank<size D, size QD, size KVD, size F, size R> adp, mut LoraGradBank<size D, size QD, size KVD, size F, size R> grads, mut LoraGradBank<size D, size QD, size KVD, size F, size R> m, mut LoraGradBank<size D, size QD, size KVD, size F, size R> v, mut LoraSavedBank<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> saved, mut LoraModelScratch<size T, size V, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> sc) → StepOutcome ⇥ LoraSftError {
+    let int n_mb ← batch_input_ids.length()
+
+    require n_mb ≽ 1 throw variant InvalidConfig { message = "microbatch must contain at least one sequence" }
+
+    require batch_targets.length() ≡ n_mb and batch_loss_masks.length() ≡ n_mb throw variant InvalidConfig { message = "microbatch list lengths must match" }
+
+    require_nonneg_f32(clip_norm, "clip_norm must be finite and non-negative")
+
+    mut int total_valid ← 0
+
+    for exclusive n_mb let i {
+        let list<f32> mf ↤ batch_loss_masks[i]
+        total_valid ← total_valid + validate_binary_mask(mf)
+    }
+
+    require total_valid ≽ 1 throw variant InvalidMask { message = "microbatch has zero active mask tokens" }
+
+    let f32 inv_total_valid ← 1.0 ∷ f32 / (total_valid ↦ f32)
+    zero_grad_bank(mut grads, num_layers)
+    mut f64 loss_sum ← 0.0
+
+    for exclusive n_mb let i {
+        let _ mb ← model_forward_masked_ce(num_layers, batch_input_ids[i], batch_targets[i], batch_loss_masks[i], head, base, adp, cos_tab, sin_tab, rope_layout, rms_eps, attn_scale, mut saved, mut sc)
+        loss_sum ← loss_sum + mb.loss_sum
+        model_backward_accum(num_layers, batch_targets[i], batch_loss_masks[i], inv_total_valid, head, base, adp, cos_tab, sin_tab, rope_layout, attn_scale, saved, mut sc, mut grads)
+    }
+
+    let f64 sq ← model_grad_sq_norm(grads, num_layers, mut sc)
+    let f64 grad_norm ← sq.sqrt()
+
+    require dtype.finite(grad_norm ↦ f32) throw variant NonFiniteGradient { message = "non-finite global gradient norm" }
+
+    mut f32 gscale ← 1.0 ∷ f32
+    let f64 clip64 ← clip_norm ↦ f64
+
+    if clip64 ≻ 0.0 and grad_norm ≻ clip64 {
+        gscale ← clip64 / grad_norm ↦ f32
+    }
+
+    step_adapter_bank_adamw(mut adp, grads, mut m, mut v, num_layers, gscale, lr, weight_decay, beta1, beta2, eps, bc1, bc2)
+    return StepOutcome { train_loss = loss_sum / (total_valid ↦ f64), grad_norm = grad_norm, valid_tokens = total_valid }
 }
 
 +++ faber test
@@ -715,8 +810,105 @@ test "lora_sft step-0 base preservation and fail-closed guards" {
                 }
             }
         }
+
+        let tf32[4] neg_mask ← [0.0, -1.0, 1.0, 0.0] ↦ tf32[4]
+        let _ bad_m1 ← trap {
+            lora_sft.model_forward_masked_ce(1, ids, tgt, neg_mask, head, base, r.bank, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        }
+        match bad_m1 {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidMask let ? { }
+                    default { assert false }
+                }
+            }
+        }
+
+        let tf32[4] frac_mask ← [0.0, 0.5, 1.0, 0.0] ↦ tf32[4]
+        let _ bad_m2 ← trap {
+            lora_sft.model_forward_masked_ce(1, ids, tgt, frac_mask, head, base, r.bank, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        }
+        match bad_m2 {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidMask let ? { }
+                    default { assert false }
+                }
+            }
+        }
+
+        mut tf32[4] nan_mask ← [0.0, 0.0, 1.0, 1.0] ↦ tf32[4]
+        nan_mask[[2]] ← (0.0 ∷ f32) / (0.0 ∷ f32)
+        mut _ g_bad ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        let _ bad_m3 ← trap {
+            lora_sft.model_backward_accum(1, tgt, nan_mask, 0.5 ∷ f32, head, base, r.bank, cos_t, sin_t, lora_block.rope_half_layout(), 0.70710678 ∷ f32, saved, mut sc, mut g_bad)
+        }
+        match bad_m3 {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidMask let ? { }
+                    default { assert false }
+                }
+            }
+        }
     }
     match ok_out {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
+
+test "lora_sft non-finite gradient rejection leaves adapters and moments unchanged" {
+    let _ outcome ← trap {
+        let random.Seed s0 ← random.construct_seed(99)
+        let _ r ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(2, 1.0 ∷ f32, s0)
+        mut _ adp ← r.bank
+        mut _ g ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(2)
+        mut _ m ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(2)
+        mut _ v ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(2)
+        lora_sft.zero_grad_bank(mut g, 2)
+        lora_sft.zero_grad_bank(mut m, 2)
+        lora_sft.zero_grad_bank(mut v, 2)
+
+        # Valid non-zero gradient in layer 0, NaN in layer 1
+        g.layers[0].daq[[0, 0]] ← 0.5 ∷ f32
+        g.layers[1].dbd[[0, 0]] ← (0.0 ∷ f32) / (0.0 ∷ f32)
+
+        let list<f32> aq0_before ↤ adp.layers[0].aq
+        let list<f32> bd1_before ↤ adp.layers[1].bd
+
+        let _ bad_step ← trap {
+            lora_sft.step_adapter_bank_adamw(mut adp, g, mut m, mut v, 2, 1.0 ∷ f32, 0.05 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+        }
+        match bad_step {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.NonFiniteGradient let ? { }
+                    default { assert false }
+                }
+            }
+        }
+
+        let list<f32> aq0_after ↤ adp.layers[0].aq
+        let list<f32> bd1_after ↤ adp.layers[1].bd
+        let list<f32> m0_after ↤ m.layers[0].daq
+        let list<f32> v0_after ↤ v.layers[0].daq
+
+        for exclusive aq0_before.length() let i {
+            assert aq0_after[i] ≡ aq0_before[i]
+            assert m0_after[i] ≡ 0.0 ∷ f32
+            assert v0_after[i] ≡ 0.0 ∷ f32
+        }
+
+        for exclusive bd1_before.length() let i {
+            assert bd1_after[i] ≡ bd1_before[i]
+        }
+    }
+    match outcome {
         case returned let ? { }
         case thrown let ? { assert false }
     }
