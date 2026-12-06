@@ -191,6 +191,13 @@ class MicrobatchLoss {
 }
 
 @ public
+class StepOutcome {
+    let f64 train_loss
+    let f64 grad_norm
+    let int valid_tokens
+}
+
+@ public
 class InitBankResult<size D, size QD, size KVD, size F, size R> {
     mut LoraAdapterBank<size D, size QD, size KVD, size F, size R> bank
     let random.Seed seed
@@ -616,6 +623,55 @@ fn step_adapter_bank_adamw<size D, size QD, size KVD, size F, size R>(mut LoraAd
         optimize.adamw_update_clipped(g.layers[l].dad, mut adp.layers[l].ad, mut m.layers[l].dad, mut v.layers[l].dad, gscale, lr, weight_decay, beta1, beta2, eps, bc1, bc2)
         optimize.adamw_update_clipped(g.layers[l].dbd, mut adp.layers[l].bd, mut m.layers[l].dbd, mut v.layers[l].dbd, gscale, lr, weight_decay, beta1, beta2, eps, bc1, bc2)
     }
+}
+
+# Execute one token-weighted microbatch step across a batch of sequences:
+# validates binary masks and batch sizes, accumulates loss and gradients scaled
+# by 1 / total_valid_tokens, checks gradient norm finiteness, clips globally by
+# L2 norm, and applies one decoupled AdamW update.
+@ public
+fn run_microbatch_step<size T, size V, size D, size QD, size KVD, size F, size H, size HKV, size DH, size P, size R>(int num_layers, list<tensor<i32, [T]>> batch_input_ids, list<tensor<i32, [T]>> batch_targets, list<tensor<f32, [T]>> batch_loss_masks, lora_block.RopeLayout rope_layout, f32 rms_eps, f32 attn_scale, f32 clip_norm, f32 lr, f32 weight_decay, f32 beta1, f32 beta2, f32 eps, f32 bc1, f32 bc2, LoraHeadBase<size V, size D> head, LoraBaseBank<size D, size QD, size KVD, size F> base, tensor<f32, [T, P]> cos_tab, tensor<f32, [T, P]> sin_tab, mut LoraAdapterBank<size D, size QD, size KVD, size F, size R> adp, mut LoraGradBank<size D, size QD, size KVD, size F, size R> grads, mut LoraGradBank<size D, size QD, size KVD, size F, size R> m, mut LoraGradBank<size D, size QD, size KVD, size F, size R> v, mut LoraSavedBank<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> saved, mut LoraModelScratch<size T, size V, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> sc) → StepOutcome ⇥ LoraSftError {
+    let int n_mb ← batch_input_ids.length()
+
+    require n_mb ≽ 1 throw variant InvalidConfig { message = "microbatch must contain at least one sequence" }
+
+    require batch_targets.length() ≡ n_mb and batch_loss_masks.length() ≡ n_mb throw variant InvalidConfig { message = "microbatch list lengths must match" }
+
+    require_nonneg_f32(clip_norm, "clip_norm must be finite and non-negative")
+
+    mut int total_valid ← 0
+
+    for exclusive n_mb let i {
+        let list<f32> mf ↤ batch_loss_masks[i]
+        total_valid ← total_valid + validate_binary_mask(mf)
+    }
+
+    require total_valid ≽ 1 throw variant InvalidMask { message = "microbatch has zero active mask tokens" }
+
+    let f32 inv_total_valid ← 1.0 ∷ f32 / (total_valid ↦ f32)
+    zero_grad_bank(mut grads, num_layers)
+    mut f64 loss_sum ← 0.0
+
+    for exclusive n_mb let i {
+        let _ mb ← model_forward_masked_ce(num_layers, batch_input_ids[i], batch_targets[i], batch_loss_masks[i], head, base, adp, cos_tab, sin_tab, rope_layout, rms_eps, attn_scale, mut saved, mut sc)
+        loss_sum ← loss_sum + mb.loss_sum
+        model_backward_accum(num_layers, batch_targets[i], batch_loss_masks[i], inv_total_valid, head, base, adp, cos_tab, sin_tab, rope_layout, attn_scale, saved, mut sc, mut grads)
+    }
+
+    let f64 sq ← model_grad_sq_norm(grads, num_layers, mut sc)
+    let f64 grad_norm ← sq.sqrt()
+
+    require dtype.finite(grad_norm ↦ f32) throw variant NonFiniteGradient { message = "non-finite global gradient norm" }
+
+    mut f32 gscale ← 1.0 ∷ f32
+    let f64 clip64 ← clip_norm ↦ f64
+
+    if clip64 ≻ 0.0 and grad_norm ≻ clip64 {
+        gscale ← clip64 / grad_norm ↦ f32
+    }
+
+    step_adapter_bank_adamw(mut adp, grads, mut m, mut v, num_layers, gscale, lr, weight_decay, beta1, beta2, eps, bc1, bc2)
+    return StepOutcome { train_loss = loss_sum / (total_valid ↦ f64), grad_norm = grad_norm, valid_tokens = total_valid }
 }
 
 +++ faber test

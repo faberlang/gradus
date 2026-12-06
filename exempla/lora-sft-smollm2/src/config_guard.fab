@@ -1,0 +1,194 @@
++++ toml
+locale = "en"
+
++++ faber
+# Fail-closed SmolLM2-360M-Instruct config.json admission guard.
+#
+# Validates both raw JSON fields (which shared config parsers may drop or default,
+# such as explicit tie_word_embeddings=true, hidden_act="silu", mlp_bias,
+# rope_scaling, and rope_interleaved) and parsed gradus:model/config semantics.
+
+import from "gradus:dtype"
+import from "gradus:model/config" let cfg
+import from "norma:fs"
+import from "norma:json"
+
+const int SMOL_LAYERS = 32
+
+@ public
+class ModelHyper {
+    let f32 rms_eps
+    let f32 rope_log_theta
+}
+
+fn check_optional_false_flag(map<string, value> root, string key) → void ⇥ string {
+    let value ∪ none maybe_v ← root.get(key)
+    if maybe_v is none then return
+    let value v ← maybe_v
+    if v is none then return
+    if v is bool {
+        let bool b ← v ↦ bool ⊥ true
+        if b then throw "lora_sft_smollm2: config field §=true is not supported"(key)
+        return
+    }
+    throw "lora_sft_smollm2: config field § must be false or null"(key)
+}
+
+fn require_explicit_true_flag(map<string, value> root, string key) → void ⇥ string {
+    let value ∪ none maybe_v ← root.get(key)
+    if maybe_v is none then throw "lora_sft_smollm2: config.json must explicitly set §=true"(key)
+    let value v ← maybe_v
+    if not (v is bool) then throw "lora_sft_smollm2: config.json must explicitly set §=true"(key)
+    let bool b ← v ↦ bool ⊥ false
+    if not b then throw "lora_sft_smollm2: config field § must be true"(key)
+}
+
+fn require_string_field(map<string, value> root, string key, string expected) → void ⇥ string {
+    let value ∪ none maybe_v ← root.get(key)
+    if maybe_v is none then throw "lora_sft_smollm2: config.json must explicitly set §=§"(key, expected)
+    let value v ← maybe_v
+    if not (v is string) then throw "lora_sft_smollm2: config.json must explicitly set §=§"(key, expected)
+    let string s ← v ↦ string ⊥ ""
+    if s ≢ expected then throw "lora_sft_smollm2: unsupported §=§ (expected §)"(key, s, expected)
+}
+
+@ public
+fn validate_raw_config_json(string cfg_text) → void ⇥ string {
+    let json doc ← json.parse(cfg_text)
+    let value tree ← doc ↦ value
+    mut map<string, value> root ← empty
+    do {
+        let map<string, value> m ↤ tree
+        root ← m
+    }
+    catch err {
+        throw "lora_sft_smollm2: config.json root must be a JSON object"
+    }
+
+    require_explicit_true_flag(root, "tie_word_embeddings")
+    require_string_field(root, "hidden_act", "silu")
+
+    let value ∪ none maybe_rs ← root.get("rope_scaling")
+    if maybe_rs not is none {
+        let value rs_v ← maybe_rs
+        if not (rs_v is none) then throw "lora_sft_smollm2: non-null rope_scaling is not supported"
+    }
+
+    check_optional_false_flag(root, "mlp_bias")
+    check_optional_false_flag(root, "rope_interleaved")
+}
+
+fn reject_unsupported_features(cfg.ModelConfig mc) → void ⇥ string {
+    if mc.quantization not is none or mc.hf_quantization not is none then throw "lora_sft_smollm2: quantized configs are not supported by BF16 LoRA SFT"
+    if mc.sliding_window not is none or mc.layer_types.length() ≢ 0 or mc.rope_dimension_sections.length() ≢ 0 then throw "lora_sft_smollm2: sliding-window or hybrid/sectioned RoPE models are not supported"
+    if (mc.attention_bias coalesce false) or (mc.qkv_bias coalesce false) then throw "lora_sft_smollm2: attention/qkv bias is not supported"
+    for from mc.rope_pattern let use_rope {
+        if not use_rope then throw "lora_sft_smollm2: partial or disabled rope_pattern is not supported"
+    }
+}
+
+fn validate_smollm2_semantics(cfg.ModelConfig mc) → ModelHyper ⇥ string {
+    if mc.model_type ≢ "llama" then throw "lora_sft_smollm2: unsupported model_type=§ (expected llama)"(mc.model_type)
+    if not mc.tie_word_embeddings then throw "lora_sft_smollm2: untied word embeddings are not supported"
+    reject_unsupported_features(mc)
+    if not dtype.finite(mc.rms_norm_eps) or mc.rms_norm_eps ≼ 0.0 ∷ f32 then throw "lora_sft_smollm2: rms_norm_eps must be finite and positive"
+    if not dtype.finite(mc.rope_theta) or mc.rope_theta ≼ 1.0 ∷ f32 then throw "lora_sft_smollm2: rope_theta must be finite and > 1"
+    let f32 rope_log_theta ← (mc.rope_theta ↦ f64).ln() ↦ f32
+    return ModelHyper { rms_eps = mc.rms_norm_eps, rope_log_theta = rope_log_theta }
+}
+
+fn parse_and_validate_config_bytes(list<b8> cfg_bytes) → ModelHyper ⇥ string {
+    mut string cfg_text ← ""
+    do {
+        cfg_text ← cfg_bytes ↦ string
+    }
+    catch err {
+        throw "lora_sft_smollm2: config.json is not valid UTF-8"
+    }
+    validate_raw_config_json(cfg_text)
+
+    mut cfg.ModelConfig ∪ none maybe_mc ← null
+    do {
+        maybe_mc ← cfg.parse_bytes(cfg_bytes)
+    }
+    catch err {
+        throw "lora_sft_smollm2: config.json parse failed: §"(err.message)
+    }
+    if maybe_mc is none then throw "lora_sft_smollm2: config.json parse failed"
+    let cfg.ModelConfig mc ← maybe_mc
+    if mc.num_hidden_layers ≢ SMOL_LAYERS or mc.hidden_size ≢ 960 or mc.num_attention_heads ≢ 15 or mc.num_key_value_heads ≢ 5 or mc.head_dim ≢ 64 or mc.intermediate_size ≢ 2560 or mc.vocab_size ≢ 49152 {
+        throw "lora_sft_smollm2: config.json geometry does not match SmolLM2-360M-Instruct"
+    }
+    return validate_smollm2_semantics(mc)
+}
+
+@ public
+fn validate_config_text(string cfg_text) → void ⇥ string {
+    let ModelHyper ? ← parse_and_validate_config_bytes(cfg_text ↦ list<b8>)
+}
+
+@ public
+fn verify_smollm2_config(string cfg_path) → ModelHyper ⇥ string {
+    mut list<b8> cfg_bytes ← empty
+    do {
+        cfg_bytes ← fs.read_bytes(cfg_path)
+    }
+    catch err {
+        throw "lora_sft_smollm2: cannot open config §"(cfg_path)
+    }
+    return parse_and_validate_config_bytes(cfg_bytes)
+}
+
++++ faber test
+import from "./config_guard" let cg
+
+fn expects_reject_raw(string raw_json) → bool {
+    let _ r ← trap {
+        cg.validate_raw_config_json(raw_json)
+    }
+    match r {
+        case returned let ? { return false }
+        case thrown let ? { return true }
+    }
+}
+
+fn expects_reject_full(string raw_json) → bool {
+    let _ r ← trap {
+        cg.validate_config_text(raw_json)
+    }
+    match r {
+        case returned let ? { return false }
+        case thrown let ? { return true }
+    }
+}
+
+test "config_guard enforces explicit tie_word_embeddings and rejects unsupported Llama variants" {
+    let string valid_cfg ← «{"model_type":"llama","num_hidden_layers":32,"hidden_size":960,"num_attention_heads":15,"num_key_value_heads":5,"head_dim":64,"intermediate_size":2560,"vocab_size":49152,"max_position_embeddings":8192,"rms_norm_eps":1e-5,"rope_theta":100000,"hidden_act":"silu","tie_word_embeddings":true,"mlp_bias":false,"rope_interleaved":false,"rope_scaling":null}»
+    do {
+        cg.validate_raw_config_json(valid_cfg)
+    }
+    catch err {
+        panic "valid_cfg raw failed: §"(err)
+    }
+    do {
+        cg.validate_config_text(valid_cfg)
+    }
+    catch err {
+        panic "valid_cfg full failed: §"(err)
+    }
+
+    # Omitted, null, and false tie_word_embeddings must all fail closed
+    assert expects_reject_raw(«{"model_type":"llama","hidden_act":"silu","mlp_bias":false,"rope_scaling":null}»)
+    assert expects_reject_raw(«{"model_type":"llama","hidden_act":"silu","tie_word_embeddings":null,"mlp_bias":false,"rope_scaling":null}»)
+    assert expects_reject_raw(«{"model_type":"llama","hidden_act":"silu","tie_word_embeddings":false,"mlp_bias":false,"rope_scaling":null}»)
+
+    # Unsupported MLP bias, activation, RoPE scaling, and interleaved RoPE must fail closed
+    assert expects_reject_raw(«{"model_type":"llama","hidden_act":"silu","tie_word_embeddings":true,"mlp_bias":true,"rope_scaling":null}»)
+    assert expects_reject_raw(«{"model_type":"llama","hidden_act":"gelu","tie_word_embeddings":true,"mlp_bias":false,"rope_scaling":null}»)
+    assert expects_reject_raw(«{"model_type":"llama","hidden_act":"silu","tie_word_embeddings":true,"mlp_bias":false,"rope_scaling":{"type":"linear","factor":2.0}}»)
+    assert expects_reject_raw(«{"model_type":"llama","hidden_act":"silu","tie_word_embeddings":true,"mlp_bias":false,"rope_interleaved":true,"rope_scaling":null}»)
+
+    # Partial/disabled rope_pattern must fail closed in semantic validation
+    let string rp_json ← «{"model_type":"llama","num_hidden_layers":32,"hidden_size":960,"num_attention_heads":15,"num_key_value_heads":5,"head_dim":64,"intermediate_size":2560,"vocab_size":49152,"max_position_embeddings":8192,"rms_norm_eps":1e-5,"rope_theta":100000,"hidden_act":"silu","tie_word_embeddings":true,"mlp_bias":false,"rope_interleaved":false,"rope_scaling":null,"rope_pattern":[true,false]}»
+    assert expects_reject_full(rp_json)
+}
