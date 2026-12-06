@@ -6,7 +6,18 @@ a 4×4 two-layer MLP (linear → GELU → linear → MSE), 100 steps, lr 0.1 —
 the accepted MLP training-proof shape (`examples/training/mlp`, the pinned
 CPU/FMIR oracle).
 
-**Tier**: executed (FMIR stepper). The live executable oracle in `src/main.fab` checks six loss pins at steps 0, 10, 25, 50, 75 and 99 (relative tolerance 0.00001), with final loss `0.000734957421819`. These are distinct from the historical PML4-U6 `src/mlp.proba` trajectory documented below. The 100-step loop runs through the generic list-driven optimizer step (`optimize.sgd_step`) over the 4×4 fixture.
+**Tier**: executed (FMIR stepper). The live executable oracle in `src/main.fab` checks the following six loss pins with relative tolerance `0.00001`:
+
+| Step | Expected loss |
+| --- | ---: |
+| 0 | 0.964529723454993 |
+| 10 | 0.485255903580949 |
+| 25 | 0.188347344550551 |
+| 50 | 0.029067925935341 |
+| 75 | 0.003946774009502 |
+| 99 | 0.000734957421819 |
+
+These live pins are distinct from the historical PML4-U6 `src/mlp.proba` trajectory documented below. The 100-step loop runs through the generic list-driven optimizer step (`optimize.sgd_step`) over the 4×4 fixture.
 
 ## What the loop composes (the U6 residual from PML4-U5)
 
