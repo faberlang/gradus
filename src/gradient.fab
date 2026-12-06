@@ -433,8 +433,18 @@ fn validate_slots_match_model(GradientSet gs, parameter.Registry model) → void
 
     require gs.slots.length() ≡ trainables.length() throw variant MissingSlot { message = "gradient set slot count does not match model trainable parameters" }
 
+    mut set<string> seen_canon ← empty
+
     for from gs.slots let s {
         let parameter.Parameter p ← resolve_registry_param(model, s.owner, s.name)
+
+        require p.owner() ≡ s.owner and p.name() ≡ s.name throw variant ExtraSlot { message = "gradient slot identity must be canonical: §/§"(s.owner, s.name) }
+
+        let string canon_key ← slot_key(p.owner(), p.name())
+
+        reject canon_key ∈ seen_canon throw variant ExtraSlot { message = "duplicate gradient slot identity: §"(canon_key) }
+
+        seen_canon.add(canon_key)
 
         reject parameter.is_frozen(p) throw variant FrozenSlot { message = "frozen parameter cannot hold a gradient slot" }
 
@@ -542,6 +552,10 @@ fn accumulate(GradientSet acc, parameter.Registry model, Gradients batch, int va
 
         require g.payload.shape ≡ slot.shape and g.payload.data.length() ≡ slot.data.length() throw variant ShapeMismatch { message = "gradient shape does not match parameter slot" }
 
+        for from g.payload.data let gv {
+            require dtype.finite(gv) throw variant InvalidValidCount { message = "gradient payload contains non-finite value" }
+        }
+
         target_slots.append(pos)
         covered_slots.add(pos)
     }
@@ -647,6 +661,10 @@ fn normalise(GradientSet g, int valid) → GradientSet ⇥ GradientError {
 
     require valid ≻ 0 throw variant InvalidValidCount { message = "normalisation valid count must be positive" }
 
+    if g.total_valid_count ≻ 0 {
+        require valid ≡ g.total_valid_count throw variant InvalidValidCount { message = "normalisation valid count must match accumulated valid count" }
+    }
+
     for from g.slots let s {
         reject status_is_missing(s.status) throw variant MissingSlot { message = "missing gradient for trainable parameter: §/§"(s.owner, s.name) }
     }
@@ -674,9 +692,10 @@ fn normalise(GradientSet g, int valid) → GradientSet ⇥ GradientError {
     return GradientSet { step_id = g.step_id, phase = variant Normalised, total_valid_count = valid, slots = next_slots }
 }
 
-# Consume a normalised GradientSet once, returning the Consumed set and the
-# normalised Gradients bundle. Fails closed if already consumed, reset, or
-# unnormalised, or if `model` mutated before consumption.
+# Consume a normalised GradientSet, returning a Consumed marker set and the
+# normalised Gradients bundle. Because GradientSet values are passed by value,
+# callers must thread the returned Consumed set forward; passing a Consumed,
+# Reset, or unnormalised set fails closed, as does a mutated model.
 @ public
 fn consume(GradientSet g, parameter.Registry model) → tuple<GradientSet, Gradients> ⇥ GradientError {
     require g.is_normalised() throw variant LifecycleError { message = "gradient set must be normalised and unconsumed before consume" }
@@ -812,9 +831,9 @@ fn gradients_simple_loss<size R, size C>(tensor<f32, [R, C]> x, tensor<f32, [R, 
 #   x: padded values,  mask: caller-built 0/1 operand (outside the region)
 #   Shape param N binds implicitly at the call site (D1). Depth-2 static
 #   body — no runtime shape reads, no in-region mask construction.
-#   Admit conditions (§8.2): mask-as-operand, NaN-safe Mul+Mean body,
-#   masked reduction exit. Padded lanes get exactly zero gradient via
-#   the Mul VJP product rule (d(x⋅m)/dx = m). Companion ABI:
+#   Note: divides by padded extent N (not sum(mask)) and follows IEEE-754
+#   multiplication semantics (finite inputs required; `0.0 * NaN = NaN`).
+#   Padded lanes get zero gradient for finite inputs via Mul VJP. Companion ABI:
 #     masked_mean_backward(x, mask, nil(), upstream) → (grad_x, grad_mask)
 #   Generic-N unroll stays fail-closed this wave (OQ1); the library
 #   surface is the already-admitted mask-as-operand form.
@@ -868,49 +887,194 @@ fn cross_entropy_logits_gradient<size N, size C>(tensor<f32, [N, C]> logits, ten
     return grads.grad_logits
 }
 
-# Return both the scalar forward value and logits gradient for a single
-# reverse-mode invocation contract, sharing one forward `softmax(logits)`
-# pass between the objective and the VJP (issue #80).
-#
-# Matches CruxEntropia forward (`-sum(targets * ln(probs + 1e-7)) / N`) and
-# CruxEntropia VJP (`upstream * (probs - targets) / N`) while evaluating
-# `logits.softmax()` once instead of twice.
+# Return both the scalar forward value and logits gradient using stabilized
+# per-row log-softmax (`-(targets ⊙ log_softmax(logits)).sum() / N` and
+# `upstream * (softmax(logits) - targets) / N`), matching CruxEntropia without
+# an epsilon floor that clips large losses.
 @ public
 fn cross_entropy_logits_value_gradient<size N, size C>(tensor<f32, [N, C]> logits, tensor<f32, [N, C]> one_hot_targets, f32 upstream) → tuple<f32, tensor<f32, [N, C]>> {
-    let tensor<f32, [N, C]> probs ← logits.softmax()
-    let f32 inv_n ← 1.0 / (N ↦ f32)
-    let f32 eps ← 0.0000001 ∷ f32
-    let f32 value ← -(one_hot_targets ⊙ (probs + eps).ln()).sum() * inv_n
-    let tensor<f32, [N, C]> grad ← (probs - one_hot_targets) * (upstream * inv_n)
-    return tuple<f32, tensor<f32, [N, C]>> [value, grad]
+    let int rows ← N ↦ int
+    let int cols ← C ↦ int
+    let list<f32> z ← logits ↦ list<f32>
+    let list<f32> t ← one_hot_targets ↦ list<f32>
+    let f32 inv_n ← 1.0 ∷ f32 / (N ↦ f32)
+    let f32 grad_scale ← upstream * inv_n
+    mut f32 loss_sum ← 0.0 ∷ f32
+    mut list<f32> grad_flat ← empty
+
+    for exclusive rows let r {
+        let int base ← r * cols
+        mut f32 row_max ← z[base]
+
+        for range 1 ‥ cols let j {
+            let f32 v ← z[base + j]
+
+            if v ≻ row_max {
+                row_max ← v
+            }
+        }
+
+        mut f32 sum_exp ← 0.0 ∷ f32
+
+        for exclusive cols let j {
+            sum_exp ← sum_exp + (z[base + j] - row_max).exp()
+        }
+
+        let f32 lse ← sum_exp.ln()
+        let f32 inv_sum ← 1.0 ∷ f32 / sum_exp
+
+        for exclusive cols let j {
+            let f32 shifted ← z[base + j] - row_max
+            let f32 log_prob ← shifted - lse
+            let f32 prob ← shifted.exp() * inv_sum
+            let f32 tj ← t[base + j]
+            loss_sum ← loss_sum - tj * log_prob
+            grad_flat.append((prob - tj) * grad_scale)
+        }
+    }
+
+    let tensor<f32, [N, C]> grad ← grad_flat ↦ tensor<f32, [N, C]> ⊥ tf32[N, C] {}
+    return tuple<f32, tensor<f32, [N, C]>> [loss_sum * inv_n, grad]
 }
 
 # Masked next-token cross entropy forward + logits gradient (issue #21 / GT20).
-# Uses `valid_count` (count of included rows) as the mean denominator rather than
-# padded row count N, and zeroes ignored rows in both loss and logits gradient
-# via `row_mask`.
+# Uses stabilized log-softmax over active rows only (skipping ignored rows so
+# non-finite values in padded lanes cannot poison the batch), validates binary
+# row-uniform masks and finite matching `valid_count`, and scales by `valid_count`.
 @ public
 fn cross_entropy_masked_logits_value_gradient<size N, size C>(tensor<f32, [N, C]> logits, tensor<f32, [N, C]> masked_one_hot, tensor<f32, [N, C]> row_mask, f32 valid_count, f32 upstream) → tuple<f32, tensor<f32, [N, C]>> ⇥ GradientError {
-    require valid_count ≻ 0.0 ∷ f32 throw variant InvalidMask { message = "masked cross entropy requires at least one valid target" }
+    require dtype.finite(valid_count) and valid_count ≻ 0.0 ∷ f32 throw variant InvalidMask { message = "masked cross entropy requires at least one valid target" }
 
-    let tensor<f32, [N, C]> probs ← logits.softmax()
-    let tensor<f32, [N, C]> active_targets ← masked_one_hot ⊙ row_mask
+    require dtype.finite(upstream) throw variant InvalidMask { message = "masked cross entropy upstream must be finite" }
+
+    let int rows ← N ↦ int
+    let int cols ← C ↦ int
+    let list<f32> z ← logits ↦ list<f32>
+    let list<f32> t ← masked_one_hot ↦ list<f32>
+    let list<f32> m ← row_mask ↦ list<f32>
+    mut int active_rows ← 0
+
+    for exclusive rows let r {
+        let int base ← r * cols
+        let f32 row_flag ← m[base]
+
+        require dtype.finite(row_flag) and (row_flag ≡ 0.0 ∷ f32 or row_flag ≡ 1.0 ∷ f32) throw variant InvalidMask { message = "row mask values must be 0 or 1" }
+
+        for range 1 ‥ cols let j {
+            let f32 mj ← m[base + j]
+
+            require dtype.finite(mj) and mj ≡ row_flag throw variant InvalidMask { message = "row mask must be uniform across classes" }
+        }
+
+        if row_flag ≡ 1.0 ∷ f32 {
+            active_rows ← active_rows + 1
+        }
+    }
+
+    require active_rows ≻ 0 throw variant InvalidMask { message = "masked cross entropy requires at least one valid target" }
+
+    require (active_rows ↦ f32) ≡ valid_count throw variant InvalidMask { message = "valid_count does not match active row mask count" }
+
     let f32 inv_valid ← 1.0 ∷ f32 / valid_count
-    let f32 eps ← 0.0000001 ∷ f32
-    let f32 value ← -(active_targets ⊙ (probs + eps).ln()).sum() * inv_valid
-    let tensor<f32, [N, C]> grad ← ((probs - active_targets) ⊙ row_mask) * (upstream * inv_valid)
-    return tuple<f32, tensor<f32, [N, C]>> [value, grad]
+    let f32 grad_scale ← upstream * inv_valid
+    mut f32 loss_sum ← 0.0 ∷ f32
+    mut list<f32> grad_flat ← empty
+
+    for exclusive rows let r {
+        let int base ← r * cols
+
+        if m[base] ≡ 0.0 ∷ f32 {
+            for exclusive cols let ? {
+                grad_flat.append(0.0 ∷ f32)
+            }
+        }
+        else {
+            mut f32 row_max ← z[base]
+
+            for range 1 ‥ cols let j {
+                let f32 v ← z[base + j]
+
+                if v ≻ row_max {
+                    row_max ← v
+                }
+            }
+
+            mut f32 sum_exp ← 0.0 ∷ f32
+
+            for exclusive cols let j {
+                sum_exp ← sum_exp + (z[base + j] - row_max).exp()
+            }
+
+            let f32 lse ← sum_exp.ln()
+            let f32 inv_sum ← 1.0 ∷ f32 / sum_exp
+
+            for exclusive cols let j {
+                let f32 shifted ← z[base + j] - row_max
+                let f32 log_prob ← shifted - lse
+                let f32 prob ← shifted.exp() * inv_sum
+                let f32 tj ← t[base + j]
+                loss_sum ← loss_sum - tj * log_prob
+                grad_flat.append((prob - tj) * grad_scale)
+            }
+        }
+    }
+
+    let tensor<f32, [N, C]> grad ← grad_flat ↦ tensor<f32, [N, C]> ⊥ tf32[N, C] {}
+    return tuple<f32, tensor<f32, [N, C]>> [loss_sum * inv_valid, grad]
 }
 
 # Unnormalized masked next-token cross entropy sum + gradient sum for microbatch
 # accumulation weighted by valid-token count (issue #21 / GT20).
 @ public
 fn cross_entropy_masked_logits_sum_gradient<size N, size C>(tensor<f32, [N, C]> logits, tensor<f32, [N, C]> masked_one_hot, tensor<f32, [N, C]> row_mask, f32 upstream) → tuple<f32, tensor<f32, [N, C]>> {
-    let tensor<f32, [N, C]> probs ← logits.softmax()
-    let tensor<f32, [N, C]> active_targets ← masked_one_hot ⊙ row_mask
-    let f32 eps ← 0.0000001 ∷ f32
-    let f32 loss_sum ← -(active_targets ⊙ (probs + eps).ln()).sum()
-    let tensor<f32, [N, C]> grad_sum ← ((probs - active_targets) ⊙ row_mask) * upstream
+    let int rows ← N ↦ int
+    let int cols ← C ↦ int
+    let list<f32> z ← logits ↦ list<f32>
+    let list<f32> t ← masked_one_hot ↦ list<f32>
+    let list<f32> m ← row_mask ↦ list<f32>
+    mut f32 loss_sum ← 0.0 ∷ f32
+    mut list<f32> grad_flat ← empty
+
+    for exclusive rows let r {
+        let int base ← r * cols
+
+        if m[base] ≡ 0.0 ∷ f32 {
+            for exclusive cols let ? {
+                grad_flat.append(0.0 ∷ f32)
+            }
+        }
+        else {
+            mut f32 row_max ← z[base]
+
+            for range 1 ‥ cols let j {
+                let f32 v ← z[base + j]
+
+                if v ≻ row_max {
+                    row_max ← v
+                }
+            }
+
+            mut f32 sum_exp ← 0.0 ∷ f32
+
+            for exclusive cols let j {
+                sum_exp ← sum_exp + (z[base + j] - row_max).exp()
+            }
+
+            let f32 lse ← sum_exp.ln()
+            let f32 inv_sum ← 1.0 ∷ f32 / sum_exp
+
+            for exclusive cols let j {
+                let f32 shifted ← z[base + j] - row_max
+                let f32 log_prob ← shifted - lse
+                let f32 prob ← shifted.exp() * inv_sum
+                let f32 tj ← t[base + j]
+                loss_sum ← loss_sum - tj * log_prob
+                grad_flat.append((prob - tj) * upstream)
+            }
+        }
+    }
+
+    let tensor<f32, [N, C]> grad_sum ← grad_flat ↦ tensor<f32, [N, C]> ⊥ tf32[N, C] {}
     return tuple<f32, tensor<f32, [N, C]>> [loss_sum, grad_sum]
 }
 
@@ -1123,22 +1287,13 @@ test "generation readback equals the recorded version at computation" {
 const f32 CROSS_ENTROPY_GRAD_TOLERANCE = 0.0005 ∷ f32
 
 const f32 CE_GRAD_0 = 0.045015 ∷ f32
-const f32 CE_GRAD_1_MAGNITUDE = 0.377635 ∷ f32
+const f32 CE_GRAD_1_MAGNITUDE = 0.377636 ∷ f32
 const f32 CE_GRAD_2 = 0.332620 ∷ f32
 const f32 CE_GRAD_3 = 0.332620 ∷ f32
-const f32 CE_GRAD_4 = 0.045015 ∷ f32
-const f32 CE_GRAD_5_MAGNITUDE = 0.377635 ∷ f32
+const f32 CE_GRAD_4_MAGNITUDE = 0.377636 ∷ f32
+const f32 CE_GRAD_5 = 0.045015 ∷ f32
 
-test "CruxEntropia logits-gradient oracle pins match the analytic VJP magnitudes" {
-    assert CE_GRAD_0.approx(0.045015, CROSS_ENTROPY_GRAD_TOLERANCE)
-    assert CE_GRAD_1_MAGNITUDE.approx(0.377635, CROSS_ENTROPY_GRAD_TOLERANCE)
-    assert CE_GRAD_2.approx(0.332620, CROSS_ENTROPY_GRAD_TOLERANCE)
-    assert CE_GRAD_3.approx(0.332620, CROSS_ENTROPY_GRAD_TOLERANCE)
-    assert CE_GRAD_4.approx(0.045015, CROSS_ENTROPY_GRAD_TOLERANCE)
-    assert CE_GRAD_5_MAGNITUDE.approx(0.377635, CROSS_ENTROPY_GRAD_TOLERANCE)
-}
-
-test "cross_entropy_logits_value_gradient shares softmax and matches CE loss and VJP pins" {
+test "cross_entropy_logits_value_gradient matches stabilized CE loss, VJP pins, and upstream scaling" {
     let _ logits ← [[0.5, 1.5, 2.5], [2.5, 1.5, 0.5]] ↦ tf32[2, 3]
     let _ targets ← [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]] ↦ tf32[2, 3]
     let _ vg ← gradient.cross_entropy_logits_value_gradient<size 2, size 3>(logits, targets, 1.0 ∷ f32)
@@ -1149,15 +1304,16 @@ test "cross_entropy_logits_value_gradient shares softmax and matches CE loss and
     assert flat[1].approx(0.0 - CE_GRAD_1_MAGNITUDE, CROSS_ENTROPY_GRAD_TOLERANCE)
     assert flat[2].approx(CE_GRAD_2, CROSS_ENTROPY_GRAD_TOLERANCE)
     assert flat[3].approx(CE_GRAD_3, CROSS_ENTROPY_GRAD_TOLERANCE)
-    assert flat[4].approx(0.0 - CE_GRAD_5_MAGNITUDE, CROSS_ENTROPY_GRAD_TOLERANCE)
-    assert flat[5].approx(CE_GRAD_4, CROSS_ENTROPY_GRAD_TOLERANCE)
-}
+    assert flat[4].approx(0.0 - CE_GRAD_4_MAGNITUDE, CROSS_ENTROPY_GRAD_TOLERANCE)
+    assert flat[5].approx(CE_GRAD_5, CROSS_ENTROPY_GRAD_TOLERANCE)
 
-test "extreme finite-logit gradient oracle is finite" {
-    let list<f32> extreme_gradient_magnitudes ← [0.5, 0.5, 0.5, 0.5]
-    for from extreme_gradient_magnitudes let component {
-        assert dtype.finite(component)
-        assert component ≡ 0.5 ∷ f32
+    # Non-unit upstream scales gradients linearly without changing forward loss.
+    let _ vg2 ← gradient.cross_entropy_logits_value_gradient<size 2, size 3>(logits, targets, 2.5 ∷ f32)
+    let [value2, grad2] ← vg2
+    assert value2.approx(value, 0.00001 ∷ f32)
+    let list<f32> flat2 ↤ grad2
+    for exclusive 6 let i {
+        assert flat2[i].approx(flat[i] * (2.5 ∷ f32), 0.0001 ∷ f32)
     }
 }
 
@@ -1192,18 +1348,24 @@ test "cross_entropy_masked_logits_value_gradient matches unpadded loss and zeroe
     }
 }
 
-test "cross_entropy_masked_logits_value_gradient stays finite on extreme logits and weights microbatches" {
+test "cross_entropy_masked_logits_value_gradient is exact on extreme logits, ignores NaN padded rows, and sums microbatch grads" {
     do {
-        let _ extreme_logits ← [[1000.0, 0.0], [0.0, 1000.0]] ↦ tf32[2, 2]
-        let _ extreme_targets ← [[0.0, 1.0], [0.0, 0.0]] ↦ tf32[2, 2]
+        # Active row [1000.0, 0.0] target [0.0, 1.0]: true log-softmax loss is
+        # 1000.0 (not clipped at ln(1e7) ≈ 16.118), gradient is [1.0, -1.0].
+        # Ignored row has NaN/Inf logits and must NOT poison active loss or grad.
+        let f32 nan_v ← (0.0 ∷ f32) / (0.0 ∷ f32)
+        let f32 inf_v ← (1.0 ∷ f32) / (0.0 ∷ f32)
+        let list<f32> extreme_logits_data ← [1000.0, 0.0, nan_v, inf_v]
+        let list<f32> extreme_targets_data ← [0.0, 1.0, nan_v, 0.0]
+        let tensor<f32, [2, 2]> extreme_logits ← extreme_logits_data ↦ tf32[2, 2] ⊥ tf32[2, 2] {}
+        let tensor<f32, [2, 2]> extreme_targets ← extreme_targets_data ↦ tf32[2, 2] ⊥ tf32[2, 2] {}
         let _ extreme_mask ← [[1.0, 1.0], [0.0, 0.0]] ↦ tf32[2, 2]
         let _ ex_vg ← gradient.cross_entropy_masked_logits_value_gradient<size 2, size 2>(extreme_logits, extreme_targets, extreme_mask, 1.0 ∷ f32, 1.0 ∷ f32)
         let [ex_val, ex_grad] ← ex_vg
-        assert dtype.finite(ex_val)
+        assert ex_val.approx(1000.0 ∷ f32, 0.01 ∷ f32)
         let list<f32> ex_flat ↤ ex_grad
-        for from ex_flat let g {
-            assert dtype.finite(g)
-        }
+        assert ex_flat[0].approx(1.0 ∷ f32, 0.0001 ∷ f32)
+        assert ex_flat[1].approx(0.0 - 1.0 ∷ f32, 0.0001 ∷ f32)
         assert ex_flat[2] ≡ 0.0 ∷ f32
         assert ex_flat[3] ≡ 0.0 ∷ f32
     }
@@ -1213,10 +1375,47 @@ test "cross_entropy_masked_logits_value_gradient stays finite on extreme logits 
 
     let _ mb_a ← gradient.cross_entropy_masked_logits_sum_gradient<size 3, size 3>([[0.5, 1.5, 2.5], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]] ↦ tf32[3, 3], [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]] ↦ tf32[3, 3], [[1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]] ↦ tf32[3, 3], 1.0 ∷ f32)
     let _ mb_b ← gradient.cross_entropy_masked_logits_sum_gradient<size 3, size 3>([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.5, 1.5, 0.5]] ↦ tf32[3, 3], [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]] ↦ tf32[3, 3], [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]] ↦ tf32[3, 3], 1.0 ∷ f32)
-    let [sum_a, ?] ← mb_a
-    let [sum_b, ?] ← mb_b
+    let [sum_a, grad_a] ← mb_a
+    let [sum_b, grad_b] ← mb_b
     let f32 combined_mean ← (sum_a + sum_b) / 2.0 ∷ f32
     assert combined_mean.approx(1.407606 ∷ f32, CROSS_ENTROPY_GRAD_TOLERANCE)
+    let list<f32> ga ↤ grad_a
+    let list<f32> gb ↤ grad_b
+    assert ((ga[0] + gb[0]) / 2.0 ∷ f32).approx(CE_GRAD_0, CROSS_ENTROPY_GRAD_TOLERANCE)
+    assert ((ga[1] + gb[1]) / 2.0 ∷ f32).approx(0.0 - CE_GRAD_1_MAGNITUDE, CROSS_ENTROPY_GRAD_TOLERANCE)
+    assert ((ga[2] + gb[2]) / 2.0 ∷ f32).approx(CE_GRAD_2, CROSS_ENTROPY_GRAD_TOLERANCE)
+    assert ga[3] ≡ 0.0 ∷ f32 and gb[3] ≡ 0.0 ∷ f32
+    assert ((ga[6] + gb[6]) / 2.0 ∷ f32).approx(CE_GRAD_3, CROSS_ENTROPY_GRAD_TOLERANCE)
+    assert ((ga[7] + gb[7]) / 2.0 ∷ f32).approx(0.0 - CE_GRAD_4_MAGNITUDE, CROSS_ENTROPY_GRAD_TOLERANCE)
+    assert ((ga[8] + gb[8]) / 2.0 ∷ f32).approx(CE_GRAD_5, CROSS_ENTROPY_GRAD_TOLERANCE)
+}
+
+test "cross_entropy_masked_logits_value_gradient rejects Inf valid_count, mismatched valid_count, and invalid row_mask" {
+    let _ logits ← [[0.5, 1.5]] ↦ tf32[1, 2]
+    let _ targets ← [[0.0, 1.0]] ↦ tf32[1, 2]
+    let _ ones ← [[1.0, 1.0]] ↦ tf32[1, 2]
+    let _ zeros ← [[0.0, 0.0]] ↦ tf32[1, 2]
+    let _ bad_mask ← [[1.0, 0.0]] ↦ tf32[1, 2]
+
+    mut string inf_msg ← ""
+    do { let _ ? ← gradient.cross_entropy_masked_logits_value_gradient<size 1, size 2>(logits, targets, ones, (1.0 ∷ f32) / (0.0 ∷ f32), 1.0 ∷ f32) }
+    catch err { inf_msg ← err.message }
+    assert inf_msg ≡ "masked cross entropy requires at least one valid target"
+
+    mut string zero_mask_msg ← ""
+    do { let _ ? ← gradient.cross_entropy_masked_logits_value_gradient<size 1, size 2>(logits, targets, zeros, 1.0 ∷ f32, 1.0 ∷ f32) }
+    catch err { zero_mask_msg ← err.message }
+    assert zero_mask_msg ≡ "masked cross entropy requires at least one valid target"
+
+    mut string mismatch_msg ← ""
+    do { let _ ? ← gradient.cross_entropy_masked_logits_value_gradient<size 1, size 2>(logits, targets, ones, 2.0 ∷ f32, 1.0 ∷ f32) }
+    catch err { mismatch_msg ← err.message }
+    assert mismatch_msg ≡ "valid_count does not match active row mask count"
+
+    mut string nonuniform_msg ← ""
+    do { let _ ? ← gradient.cross_entropy_masked_logits_value_gradient<size 1, size 2>(logits, targets, bad_mask, 1.0 ∷ f32, 1.0 ∷ f32) }
+    catch err { nonuniform_msg ← err.message }
+    assert nonuniform_msg ≡ "row mask must be uniform across classes"
 }
 
 test "cross_entropy_masked_logits_value_gradient masks non-zero ignored targets and rejects zero valid count" {
@@ -1254,47 +1453,14 @@ test "cross_entropy_masked_logits_value_gradient masks non-zero ignored targets 
 # valid_count and return exact zero for ignored rows before padded/unpadded
 # gradient parity can be proven.
 
+test "simple_loss and masked_mean forward formulas match exact expectations" {
+    let tensor<f32, [2, 2]> x ← [[1.0, 2.0], [3.0, 4.0]] ↦ tf32[2, 2]
+    let tensor<f32, [2, 2]> w ← [[0.5, -0.25], [1.0, 1.5]] ↦ tf32[2, 2]
+    assert gradient.simple_loss(x, w).approx(2.25 ∷ f32, 0.0001 ∷ f32)
 
-
-test "grad_w oracle pins equal ∂simple_loss/∂w_ij = x_ij/4 for x = [1, 2, 3, 4]" {
-    # Documented formula: simple_loss(x, w) = mean(x∘w) over 4
-    # elements; ∂loss/∂w_ij = x_ij/4. f64 evaluations: [1/4, 2/4,
-    # 3/4, 4/4] = [0.25, 0.5, 0.75, 1.0] — exact.
-    assert GRAD_W_ORACLE_0 ≡ 1.0 / 4.0 ∷ f32
-    assert GRAD_W_ORACLE_1 ≡ 2.0 / 4.0 ∷ f32
-    assert GRAD_W_ORACLE_2 ≡ 3.0 / 4.0 ∷ f32
-    assert GRAD_W_ORACLE_3 ≡ 4.0 / 4.0 ∷ f32
-
-}
-
-# ---- masked_mean oracle (unit-3G / K2): mean(x∘mask) over N=4
-# ∂loss/∂x_i = mask_i / N. Fixture mask = [1, 1, 0, 0] (two live lanes,
-# two pads). Live lanes sit inside the 1e-4/1e-4 gradient row; padded
-# lanes are exactly zero. No executed companion value is claimed here
-# (CTO Q2) — the file-interface cannot call typed-tensor signatures.
-
-const f32 MASKED_GRAD_X_0 = 0.25 ∷ f32
-
-const f32 MASKED_GRAD_X_1 = 0.25 ∷ f32
-
-const f32 MASKED_GRAD_X_2 = 0.0 ∷ f32
-
-const f32 MASKED_GRAD_X_3 = 0.0 ∷ f32
-
-const f32 MASKED_GRAD_TOL = 0.0001 ∷ f32
-
-test "masked live-lane pins equal mask_i/N and sit inside the 1e-4/1e-4 row" {
-    assert MASKED_GRAD_X_0 ≡ 1.0 / 4.0 ∷ f32
-    assert MASKED_GRAD_X_1 ≡ 1.0 / 4.0 ∷ f32
-    assert MASKED_GRAD_X_0.approx(0.25, MASKED_GRAD_TOL)
-    assert MASKED_GRAD_X_1.approx(0.25, MASKED_GRAD_TOL)
-
-}
-
-test "masked padded-lane pins are exactly zero" {
-    assert MASKED_GRAD_X_2 ≡ 0.0 ∷ f32
-    assert MASKED_GRAD_X_3 ≡ 0.0 ∷ f32
-
+    let tensor<f32, [4]> xm ← [2.0, 6.0, 100.0, 200.0] ↦ tf32[4]
+    let tensor<f32, [4]> mask ← [1.0, 1.0, 0.0, 0.0] ↦ tf32[4]
+    assert gradient.masked_mean<size 4>(xm, mask).approx(2.0 ∷ f32, 0.0001 ∷ f32)
 }
 
 test "masked oracle payload packages as a rank-1 gradient record" {
@@ -1593,6 +1759,56 @@ test "GT05 typed-tensor zero, accumulate, normalise helpers match full-batch mea
         let list<f32> flat ↤ out
         assert close_f32(flat[0], 2.0 ∷ f32)
         assert close_f32(flat[1], 4.0 ∷ f32)
+
+        let tensor<f32, [2, 2]> m1 ← [[1.0, 3.0], [5.0, 7.0]] ↦ tf32[2, 2]
+        let tensor<f32, [2, 2]> m2 ← [[3.0, 5.0], [7.0, 9.0]] ↦ tf32[2, 2]
+        mut tensor<f32, [2, 2]> acc2 ← gradient.zero_tensor_2d<size 2, size 2>()
+        acc2 ← gradient.accumulate_tensor_2d<size 2, size 2>(acc2, m1)
+        acc2 ← gradient.accumulate_tensor_2d<size 2, size 2>(acc2, m2)
+        let tensor<f32, [2, 2]> out2 ← gradient.normalise_tensor_2d<size 2, size 2>(acc2, 2)
+        let list<f32> flat2 ↤ out2
+        assert close_f32(flat2[0], 2.0 ∷ f32)
+        assert close_f32(flat2[1], 4.0 ∷ f32)
+        assert close_f32(flat2[2], 6.0 ∷ f32)
+        assert close_f32(flat2[3], 8.0 ∷ f32)
+    }
+    match r {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
+
+test "GT05 normalise rejects missing slot and mismatched valid count, and validate rejects non-canonical/duplicate slots" {
+    let _ r ← trap {
+        let parameter.Parameter a ← make_param("model", "a", [2], [1.0, 2.0])
+        let parameter.Parameter b ← make_param("model", "b", [2], [3.0, 4.0])
+        let parameter.Registry reg ← build_reg([a, b])
+
+        # Missing slot rejected by normalise
+        let gradient.GradientSet empty_gs ← gradient.zero(reg)
+        mut string miss_msg ← ""
+        do { let gradient.GradientSet ? ← gradient.normalise(empty_gs, 1) }
+        catch err { miss_msg ← err.message }
+        assert miss_msg ≡ "missing gradient for trainable parameter: model/a"
+
+        # Mismatched valid count rejected by normalise
+        let gradient.Gradients batch ← gradient.construct_gradients([
+            make_grad("model", "a", 1, [2], [2.0, 4.0]),
+            make_grad("model", "b", 1, [2], [6.0, 8.0])
+        ])
+        let gradient.GradientSet acc ← gradient.accumulate(empty_gs, reg, batch, 2)
+        mut string mismatch_msg ← ""
+        do { let gradient.GradientSet ? ← gradient.normalise(acc, 5) }
+        catch err { mismatch_msg ← err.message }
+        assert mismatch_msg ≡ "normalisation valid count must match accumulated valid count"
+
+        # Tied-alias model change cannot bypass slot validation
+        let parameter.Parameter c ← make_param("model", "c", [2], [5.0, 6.0])
+        let parameter.Registry reg_tied ← build_reg([a, b, c]).tie("model", "a", "model", "b")
+        mut string alias_msg ← ""
+        do { let gradient.GradientSet ? ← gradient.accumulate(acc, reg_tied, batch, 1) }
+        catch err { alias_msg ← err.message }
+        assert alias_msg ≡ "gradient slot identity must be canonical: model/b"
     }
     match r {
         case returned let ? { }

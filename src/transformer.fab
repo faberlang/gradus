@@ -620,13 +620,14 @@ kernel dense_qkv<size T, size D, size Q, size K>(tensor<f32, [T, D]> ln1, tensor
 # widths, the positions, and the rope dim (the gqa multi-head contract,
 # thrown through the same TransformerError variants the staged path maps
 # to). Returns the head width.
-fn validate_static_geometry<size T, size R, size Q, size K, size H>(DenseAttentionConfig attention_config, list<int> positions) → int ⇥ TransformerError {
+fn validate_static_geometry<size T, size R, size Q, size K, size H>(DenseAttentionConfig attention_config, list<int> positions, f32 epsilon) → int ⇥ TransformerError {
     let int num_heads ← attention_config.num_heads
     let int num_kv_heads ← attention_config.num_kv_heads
-    require num_heads ≽ 1 throw variant ShapeMismatch { message = "num_heads must be positive" }
+    require num_heads ≽ 1 and num_heads ≼ 4096 throw variant ShapeMismatch { message = "num_heads must be in [1, 4096]" }
     require num_kv_heads ≽ 1 throw variant ShapeMismatch { message = "num_kv_heads must be positive" }
     require num_kv_heads ≼ num_heads throw variant ShapeMismatch { message = "num_kv_heads must not exceed num_heads" }
     require num_heads % num_kv_heads ≡ 0 throw variant ShapeMismatch { message = "num_heads must be a multiple of num_kv_heads" }
+    require num_heads / num_kv_heads ≼ 128 throw variant ShapeMismatch { message = "head ratio exceeds kernel limit" }
     let int rows ← T ↦ int
     require rows ≢ 0 throw variant ElementMismatch { message = "empty attention input" }
     require positions.length() ≡ rows throw variant ShapeMismatch { message = "positions must match the token count" }
@@ -637,13 +638,17 @@ fn validate_static_geometry<size T, size R, size Q, size K, size H>(DenseAttenti
     let int query_width ← Q ↦ int
     require query_width % num_heads ≡ 0 throw variant ShapeMismatch { message = "query width must be a multiple of num_heads" }
     let int head_width ← query_width / num_heads
-    require head_width ≢ 0 throw variant ShapeMismatch { message = "head dim must be positive" }
+    require head_width ≽ 1 and head_width ≼ 960 throw variant ShapeMismatch { message = "head dim must be in [1, 960]" }
     require (K ↦ int) ≡ num_kv_heads * head_width throw variant ShapeMismatch { message = "key width must equal num_kv_heads * head dim" }
     require num_heads ≡ H ↦ int throw variant Incompatible { message = "static head count must match the attention config" }
-    require (R ↦ int) ≡ rows * num_heads throw variant Incompatible { message = "static score rows must equal rows times heads" }
+    require (R ↦ int) ≡ rows * num_heads and (R ↦ int) ≼ 16777216 throw variant Incompatible { message = "static score rows must equal rows times heads" }
     require attention_config.rope_dim ≽ 2 throw variant InvalidDimension { message = "rope dim must be at least 2" }
     require attention_config.rope_dim % 2 ≡ 0 throw variant InvalidDimension { message = "rope dim must be even" }
     require attention_config.rope_dim ≼ head_width throw variant InvalidDimension { message = "rope dim exceeds head width" }
+    require attention_config.rope_config.base.finite() and attention_config.rope_config.base ≻ 0.0 ∷ f32 throw variant Incompatible { message = "rope base must be finite and positive" }
+    require attention_config.rope_config.scale.finite() throw variant Incompatible { message = "rope scale must be finite" }
+    require attention_config.scale.finite() throw variant Incompatible { message = "attention scale must be finite" }
+    require epsilon.finite() and epsilon ≽ 0.0 ∷ f32 throw variant InvalidEpsilon { message = "epsilon must be finite and non-negative" }
     return head_width
 }
 
@@ -656,45 +661,44 @@ fn validate_static_geometry<size T, size R, size Q, size K, size H>(DenseAttenti
 # row (validated against it in the co-located tests).
 @ public
 kernel dense_rope<size T, size N>(tensor<f32, [T, N]> input, tensor<i32, [T]> positions, mut tensor<f32, [T, N]> output, i32 head_width, i32 rot_width, i32 policy, f32 ln_theta, f32 pos_scale) → void {
+    assert head_width ∈ 1 … 960 and rot_width ∈ 2 … head_width and rot_width % 2 ≡ 0 and policy ∈ 0 … 1 panic "dense_rope: invalid geometry"
     for from output at [t, j] thread lane let e {
-        if head_width ≽ 1 and head_width ≼ 960 and rot_width ≽ 2 and rot_width ≼ head_width and policy ≽ 0 and policy ≼ 1 {
-            let i32 hw ← head_width
-            let i32 rw ← rot_width
-            let i32 half ← rw / 2
-            let i32 jj ← j % hw
-            let i32 base ← j - jj
-            let f32 p ← (positions[[t]] ↦ f32) * pos_scale
-            if jj ≺ rw {
-                if policy ≡ 0 {
-                    let i32 k ← jj / 2
-                    let f32 freq ← (-(2.0 * (k ↦ f32)) / (rw ↦ f32) * ln_theta).exp()
-                    let f32 ang ← p * freq
-                    let f32 c ← ang.cos()
-                    let f32 s ← ang.sin()
-                    if jj % 2 ≡ 0 {
-                        output[[t, j]] ← input[[t, j]] * c - input[[t, j + 1]] * s
-                    }
-                    else {
-                        output[[t, j]] ← input[[t, j - 1]] * s + input[[t, j]] * c
-                    }
+        let i32 hw ← head_width
+        let i32 rw ← rot_width
+        let i32 half ← rw / 2
+        let i32 jj ← j % hw
+        let i32 base ← j - jj
+        let f32 p ← (positions[[t]] ↦ f32) * pos_scale
+        if jj ≺ rw {
+            if policy ≡ 0 {
+                let i32 k ← jj / 2
+                let f32 freq ← (-(2.0 * (k ↦ f32)) / (rw ↦ f32) * ln_theta).exp()
+                let f32 ang ← p * freq
+                let f32 c ← ang.cos()
+                let f32 s ← ang.sin()
+                if jj % 2 ≡ 0 {
+                    output[[t, j]] ← input[[t, j]] * c - input[[t, j + 1]] * s
                 }
                 else {
-                    let i32 k ← jj % half
-                    let f32 freq ← (-(2.0 * (k ↦ f32)) / (rw ↦ f32) * ln_theta).exp()
-                    let f32 ang ← p * freq
-                    let f32 c ← ang.cos()
-                    let f32 s ← ang.sin()
-                    if jj ≺ half {
-                        output[[t, j]] ← input[[t, j]] * c - input[[t, base + k + half]] * s
-                    }
-                    else {
-                        output[[t, j]] ← input[[t, base + k]] * s + input[[t, j]] * c
-                    }
+                    output[[t, j]] ← input[[t, j - 1]] * s + input[[t, j]] * c
                 }
             }
             else {
-                output[[t, j]] ← input[[t, j]]
+                let i32 k ← jj % half
+                let f32 freq ← (-(2.0 * (k ↦ f32)) / (rw ↦ f32) * ln_theta).exp()
+                let f32 ang ← p * freq
+                let f32 c ← ang.cos()
+                let f32 s ← ang.sin()
+                if jj ≺ half {
+                    output[[t, j]] ← input[[t, j]] * c - input[[t, base + k + half]] * s
+                }
+                else {
+                    output[[t, j]] ← input[[t, base + k]] * s + input[[t, j]] * c
+                }
             }
+        }
+        else {
+            output[[t, j]] ← input[[t, j]]
         }
     }
 }
@@ -706,7 +710,7 @@ kernel dense_rope<size T, size N>(tensor<f32, [T, N]> input, tensor<i32, [T]> po
 # beyond the causal window prefix + i so the softmax zeroes it.
 @ public
 kernel dense_scores<size T, size R, size C, size Q, size K>(tensor<f32, [R, C]> domain, tensor<f32, [T, Q]> q, tensor<f32, [C, K]> k, mut tensor<f32, [R, C]> scores, i32 heads, i32 prefix, i32 ratio, i32 head_width, f32 scale) → void {
-    assert heads ∈ 1 … 4096 and ratio ∈ 1 … 128 and head_width ∈ 1 … 960 and R ∈ 1 … 16777216 and C ∈ 1 … 16777216 panic "dense_scores: invalid geometry"
+    assert heads ∈ 1 … 4096 and ratio ∈ 1 … 128 and head_width ∈ 1 … 960 and prefix ≽ 0 and R ∈ 1 … 16777216 and C ∈ 1 … 16777216 panic "dense_scores: invalid geometry"
     for from domain at [r, j] thread lane let e {
         let i32 ii ← r / heads
         let i32 hh ← r % heads
@@ -739,7 +743,7 @@ kernel dense_softmax<size R, size C>(tensor<f32, [R, C]> scores, mut tensor<f32,
 # head h / ratio).
 @ public
 kernel dense_context<size T, size R, size C, size Q, size K>(tensor<f32, [T, Q]> domain, tensor<f32, [R, C]> weights, tensor<f32, [C, K]> v, mut tensor<f32, [T, Q]> context, i32 heads, i32 prefix, i32 ratio, i32 head_width) → void {
-    assert heads ∈ 1 … 4096 and ratio ∈ 1 … 128 and head_width ∈ 1 … 960 and prefix ≽ 0 and prefix ≺ C panic "dense_context: invalid geometry"
+    assert heads ∈ 1 … 4096 and ratio ∈ 1 … 128 and head_width ∈ 1 … 960 and prefix ≽ 0 and prefix + T ≼ C panic "dense_context: invalid geometry"
     for from domain at [i, col] thread lane let e {
         let i32 h ← col / head_width
         let i32 d ← col % head_width
@@ -777,15 +781,16 @@ kernel dense_add_norm<size T, size D>(tensor<f32, [T, D]> left, tensor<f32, [T, 
 @ public
 fn dense_block_static<size T, size D, size Q, size K, size F, size H, size R>(tensor<f32, [T, D]> x, list<int> positions, TypedDenseLayer<size D, size Q, size K, size F> layer, DenseAttentionConfig attention_config, f32 epsilon) → tensor<f32, [T, D]> ⇥ TransformerError {
     # --- geometry validation (fail closed) ---------------------------------
-    let int head_width ← validate_static_geometry<size T, size R, size Q, size K, size H>(attention_config, positions)
+    let int head_width ← validate_static_geometry<size T, size R, size Q, size K, size H>(attention_config, positions, epsilon)
     let int num_heads ← attention_config.num_heads
     let int ratio ← num_heads / attention_config.num_kv_heads
     let int policy ← rope_policy_flag(attention_config.rope_config)
     let f32 ln_theta ← attention_config.rope_config.base.ln()
+    let TypedDenseLayer<size D, size Q, size K, size F> safe_layer ← (layer.has_bq and layer.has_bk and layer.has_bv) ✓ layer ✗ zeroed_biases<size D, size Q, size K, size F>(layer)
 
-    # --- input RMSNorm + QKV region (always-add bias; zeros at load time) --
-    let tensor<f32, [T, D]> ln1 ← nn.rmsnorm(x, layer.ln1, epsilon)
-    let tuple<tensor<f32, [T, Q]>, tensor<f32, [T, K]>, tensor<f32, [T, K]>> qkv ← dense_qkv(ln1, layer.wq, layer.bq, layer.wk, layer.bk, layer.wv, layer.bv)
+    # --- input RMSNorm + QKV region (always-add bias; absent biases zeroed) --
+    let tensor<f32, [T, D]> ln1 ← nn.rmsnorm(x, safe_layer.ln1, epsilon)
+    let tuple<tensor<f32, [T, Q]>, tensor<f32, [T, K]>, tensor<f32, [T, K]>> qkv ← dense_qkv(ln1, safe_layer.wq, safe_layer.bq, safe_layer.wk, safe_layer.bk, safe_layer.wv, safe_layer.bv)
     let tensor<f32, [T, Q]> qb ← qkv[0]
     let tensor<f32, [T, K]> kb ← qkv[1]
     let tensor<f32, [T, K]> vb ← qkv[2]
@@ -843,11 +848,12 @@ fn valid_rows(tensor.NumericBlock view) → list<f32> {
 @ public
 fn dense_block_cached_static<size T, size D, size Q, size K, size F, size H, size R, size C>(tensor<f32, [T, D]> x, list<int> positions, mut kv.KVCache cache, list<int> tokens, TypedDenseLayer<size D, size Q, size K, size F> layer, DenseAttentionConfig attention_config, f32 epsilon) → TypedCachedBlock<size T, size D> ⇥ TransformerError {
     # --- geometry validation (fail closed) ---------------------------------
-    let int head_width ← validate_static_geometry<size T, size R, size Q, size K, size H>(attention_config, positions)
+    let int head_width ← validate_static_geometry<size T, size R, size Q, size K, size H>(attention_config, positions, epsilon)
     let int num_heads ← attention_config.num_heads
     let int ratio ← num_heads / attention_config.num_kv_heads
     let int policy ← rope_policy_flag(attention_config.rope_config)
     let f32 ln_theta ← attention_config.rope_config.base.ln()
+    let TypedDenseLayer<size D, size Q, size K, size F> safe_layer ← (layer.has_bq and layer.has_bk and layer.has_bv) ✓ layer ✗ zeroed_biases<size D, size Q, size K, size F>(layer)
 
     # --- cache validation (the gqa cached-multi contract) ------------------
     require kv.decoded_f32(cache) throw variant DtypeMismatch { message = "cached K/V are not decoded F32 storage" }
@@ -867,9 +873,9 @@ fn dense_block_cached_static<size T, size D, size Q, size K, size F, size H, siz
         require positions.get(i) coalesce -1 ≡ prefix + i throw variant InvalidPosition { message = "position must be the absolute prefix row" }
     }
 
-    # --- input RMSNorm + QKV region (always-add bias; zeros at load time) --
-    let tensor<f32, [T, D]> ln1 ← nn.rmsnorm(x, layer.ln1, epsilon)
-    let tuple<tensor<f32, [T, Q]>, tensor<f32, [T, K]>, tensor<f32, [T, K]>> qkv ← dense_qkv(ln1, layer.wq, layer.bq, layer.wk, layer.bk, layer.wv, layer.bv)
+    # --- input RMSNorm + QKV region (always-add bias; absent biases zeroed) --
+    let tensor<f32, [T, D]> ln1 ← nn.rmsnorm(x, safe_layer.ln1, epsilon)
+    let tuple<tensor<f32, [T, Q]>, tensor<f32, [T, K]>, tensor<f32, [T, K]>> qkv ← dense_qkv(ln1, safe_layer.wq, safe_layer.bq, safe_layer.wk, safe_layer.bk, safe_layer.wv, safe_layer.bv)
     let tensor<f32, [T, Q]> qb ← qkv[0]
     let tensor<f32, [T, K]> kb ← qkv[1]
     let tensor<f32, [T, K]> vb ← qkv[2]
@@ -1583,7 +1589,7 @@ fn krs4_absent_layer() → transformer.TypedDenseLayer<8, 8, 8, 8> {
     }
     return transformer.zeroed_biases<size 8, size 8, size 8, size 8>(flagged)
 }
-describe "KRS-4 — typed QKV always-add region dense_qkv (MMG-C1 oracle)" {
+describe "KRS-4 — zeroed_biases and always-add QKV formula equivalence (MMG-C1 oracle; dense_qkv kernel stays Metal-only while CPU KIR declines fused matmul+bias)" {
     test "present-bias region bytes byte-identical to the pre-KRS-4 branched prologue" {
         let transformer.TypedDenseLayer<8, 8, 8, 8> layer ← krs4_present_layer()
         assert layer.has_bq
@@ -1596,6 +1602,8 @@ describe "KRS-4 — typed QKV always-add region dense_qkv (MMG-C1 oracle)" {
         let tensor<f32, [8]> bk_used ← layer.bk
         let tensor<f32, [8]> bv_used ← layer.bv
         # the region: three matmuls, bias ALWAYS added, tuple return
+        # Host-side formula equivalence of the always-add QKV region
+        # (calling @ kernel dense_qkv directly is blocked on CPU KIR).
         let tuple<tensor<f32, [2, 8]>, tensor<f32, [2, 8]>, tensor<f32, [2, 8]>> qkv ← tuple<tensor<f32, [2, 8]>, tensor<f32, [2, 8]>, tensor<f32, [2, 8]>> [(ln1 ⋅ layer.wq).added_bias(bq_used), (ln1 ⋅ layer.wk).added_bias(bk_used), (ln1 ⋅ layer.wv).added_bias(bv_used)]
         # the pre-KRS-4 branched prologue (verbatim control flow), byte-equal in-run
         mut tensor<f32, [2, 8]> qb_old ← ln1 ⋅ layer.wq
@@ -1628,6 +1636,8 @@ describe "KRS-4 — typed QKV always-add region dense_qkv (MMG-C1 oracle)" {
         let tensor<f32, [8]> bq_used ← layer.bq
         let tensor<f32, [8]> bk_used ← layer.bk
         let tensor<f32, [8]> bv_used ← layer.bv
+        # Host-side formula equivalence of the always-add QKV region
+        # (calling @ kernel dense_qkv directly is blocked on CPU KIR).
         let tuple<tensor<f32, [2, 8]>, tensor<f32, [2, 8]>, tensor<f32, [2, 8]>> qkv ← tuple<tensor<f32, [2, 8]>, tensor<f32, [2, 8]>, tensor<f32, [2, 8]>> [(ln1 ⋅ layer.wq).added_bias(bq_used), (ln1 ⋅ layer.wk).added_bias(bk_used), (ln1 ⋅ layer.wv).added_bias(bv_used)]
         # the pre-KRS-4 absent arm: the branch is skipped — bare matmul
         assert (qkv[0] ↦ list<f32>) ≡ ((ln1 ⋅ layer.wq) ↦ list<f32>)
