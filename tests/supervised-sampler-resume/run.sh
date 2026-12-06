@@ -59,12 +59,12 @@ run_fixture() {
 }
 
 state="$WORK/sampler.wire"
-expected_initial='supervised-sampler-v1#d5:1,2,4,5,7;#123#0#0'
+expected_initial='supervised-sampler-v2#d5:1,2,4,5,7;#123#0#0'
 expected_wires=(
-    'supervised-sampler-v1#d5:1,2,4,5,7;#123#0#2'
-    'supervised-sampler-v1#d5:1,2,4,5,7;#123#0#4'
-    'supervised-sampler-v1#d5:1,2,4,5,7;#123#0#5'
-    'supervised-sampler-v1#d5:1,2,4,5,7;#123#1#2'
+    'supervised-sampler-v2#d5:1,2,4,5,7;#123#0#2'
+    'supervised-sampler-v2#d5:1,2,4,5,7;#123#0#4'
+    'supervised-sampler-v2#d5:1,2,4,5,7;#123#0#5'
+    'supervised-sampler-v2#d5:1,2,4,5,7;#123#1#2'
 )
 expected_batches=(
     '2|x=4.0,14.0,5.0,15.0|y=104.0,204.0,304.0,105.0,205.0,305.0'
