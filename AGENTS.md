@@ -15,10 +15,13 @@ training-loop mechanics. This repo owns `.fab` source under `src/`; Radix and
 `faber.toml`; no `FABER_*` environment variable is read), usually the parent
 `faberlang/` directory in local development.
 
-Gradus is fully self-contained. It does not import from Norma or any other
-sibling library. A Gradus user never needs to decide between `norma:*` and
-`gradus:*` — if you need autograd or ML, import from Gradus; if you need plain
-math, import from Norma. Duplication between them is intentional isolation.
+Gradus library source under `src/` (`gradus:*`) is fully self-contained and does
+not import from Norma or any other sibling library. A Gradus library consumer
+never needs to decide between `norma:*` and `gradus:*` — if you need autograd or
+ML, import from Gradus; if you need plain math, import from Norma. Duplication
+between them is intentional isolation. Standalone executable drivers under
+`exempla/` may import `norma:*` for host I/O, CLI/environment parsing, console
+output, and timing.
 
 GPU architecture follows the canonical public
 [GPU Execution Architecture](https://github.com/faberlang/faber/blob/main/docs/gpu-execution-architecture.md).

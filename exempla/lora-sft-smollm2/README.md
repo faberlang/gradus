@@ -20,9 +20,9 @@ Both `SFT_TRAIN_BIN` and `SFT_VAL_BIN` use a flat little-endian binary layout:
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `SMOL_MODEL_DIR` | Yes | — | Directory containing `config.json` and `model.safetensors` |
-| `SFT_TRAIN_BIN` | Yes | — | Packed binary training sequences |
-| `SFT_VAL_BIN` | No | `""` | Packed binary validation sequences (must match `seq_len`) |
-| `SFT_STEPS` | No | `50` | Optimizer update steps (`0` = eval-only) |
+| `SFT_TRAIN_BIN` | Yes (when `SFT_STEPS > 0`) | `""` | Packed binary training sequences (streamed per microbatch) |
+| `SFT_VAL_BIN` | Required when `SFT_STEPS=0` | `""` | Packed binary validation sequences (must match `seq_len`; streamed up to `SFT_EVAL_LIMIT`) |
+| `SFT_STEPS` | No | `50` | Optimizer update steps (`0` = eval-only; requires `SFT_VAL_BIN`) |
 | `SFT_GRAD_ACCUM` | No | `4` | Microbatches per optimizer update |
 | `SFT_WARMUP` | No | `5` | Linear LR warmup steps |
 | `SFT_LR` | No | `0.0002` | Peak AdamW learning rate |
