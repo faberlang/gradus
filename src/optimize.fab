@@ -94,6 +94,8 @@ import from "gradus:gradient"
 
 import from "gradus:parameter"
 
+import from "gradus:tensor"
+
 # -------------------------------------------------------------------------
 # sgd_step — one generic list-driven SGD update body
 # (param' = param − lr⋅grad).
@@ -136,7 +138,6 @@ const string schema_version = "1.0.0"
 # Every variant carries a text message (render via message).
 # -------------------------------------------------------------------------
 
-
 @ public
 union OptimizeError {
     @ shared
@@ -147,6 +148,8 @@ union OptimizeError {
     InvalidGeneration,
     InvalidStep,
     InvalidRate,
+    InvalidHyperparameter,
+    InvalidMaxNorm,
     IdentityMismatch,
     StaleGradient,
     Frozen,
@@ -203,7 +206,6 @@ fn numeric(string s) → bool {
 # SgdState — one parameter's SGD state slot: identity + version +
 # generation + step count + learning rate. See the header contract.
 # -------------------------------------------------------------------------
-
 
 @ public
 class SgdState {
@@ -267,7 +269,6 @@ fn construct(string name, string owner, int generation, f32 rate) → SgdState �
 # Sgd — the optimizer: per-parameter state slots. Uniqueness by
 # (owner, name), fail-closed resolution.
 # -------------------------------------------------------------------------
-
 
 @ public
 class Sgd {
@@ -377,7 +378,6 @@ fn add(Sgd o, SgdState s) → Sgd ⇥ OptimizeError {
 # StepResult — one SGD step's result: the updated parameter and the advanced
 # state slot.
 # -------------------------------------------------------------------------
-
 
 @ public
 class StepResult {
@@ -586,6 +586,492 @@ fn deserialize(string wire) → Sgd ⇥ OptimizeError {
     }
 
     return Sgd { states = states }
+}
+
+# -------------------------------------------------------------------------
+# AdamW device kernels & global L2 gradient-norm reduction
+# -------------------------------------------------------------------------
+
+# In-place decoupled AdamW update over a rank-2 tensor.
+# Caller supplies precomputed bias-correction denominators:
+#   bc1 = 1.0 - beta1^t,  bc2 = 1.0 - beta2^t  (t >= 1).
+@ public
+kernel adamw_update<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> p, mut tensor<f32, [R, C]> m, mut tensor<f32, [R, C]> v, f32 lr, f32 weight_decay, f32 beta1, f32 beta2, f32 eps, f32 bc1, f32 bc2) → void {
+    let f32 omb1 ← 1.0 ∷ f32 - beta1
+    let f32 omb2 ← 1.0 ∷ f32 - beta2
+
+    for from p at [r, c] thread lane let pv {
+        let f32 gv ← g[[r, c]]
+        let f32 m1 ← beta1 * m[[r, c]] + omb1 * gv
+        let f32 v1 ← beta2 * v[[r, c]] + omb2 * gv * gv
+        let f32 mh ← m1 / bc1
+        let f32 vh ← v1 / bc2
+        p[[r, c]] ← pv - lr * (mh / (vh.sqrt() + eps) + weight_decay * pv)
+        m[[r, c]] ← m1
+        v[[r, c]] ← v1
+    }
+}
+
+# In-place decoupled AdamW update with fused gradient scaling (for L2 clipping).
+@ public
+kernel adamw_update_clipped<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> p, mut tensor<f32, [R, C]> m, mut tensor<f32, [R, C]> v, f32 grad_scale, f32 lr, f32 weight_decay, f32 beta1, f32 beta2, f32 eps, f32 bc1, f32 bc2) → void {
+    let f32 omb1 ← 1.0 ∷ f32 - beta1
+    let f32 omb2 ← 1.0 ∷ f32 - beta2
+
+    for from p at [r, c] thread lane let pv {
+        let f32 gv ← g[[r, c]] * grad_scale
+        let f32 m1 ← beta1 * m[[r, c]] + omb1 * gv
+        let f32 v1 ← beta2 * v[[r, c]] + omb2 * gv * gv
+        let f32 mh ← m1 / bc1
+        let f32 vh ← v1 / bc2
+        p[[r, c]] ← pv - lr * (mh / (vh.sqrt() + eps) + weight_decay * pv)
+        m[[r, c]] ← m1
+        v[[r, c]] ← v1
+    }
+}
+
+# Per-row sum of squares for device-side global L2 gradient-norm reduction.
+@ public
+kernel grad_sq_sum_rows<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [R]> row_sq) → void {
+    for from row_sq at [r] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive C let c {
+            let f32 v ← g[[r, c]]
+            acc ← acc + v * v
+        }
+
+        row_sq[[r]] ← acc
+    }
+}
+
+# -------------------------------------------------------------------------
+# AdamWConfig & AdamWState — decoupled AdamW optimizer state contract
+# -------------------------------------------------------------------------
+
+@ public
+class AdamWConfig {
+    mut f32 rate
+    mut f32 beta1
+    mut f32 beta2
+    mut f32 eps
+    mut f32 weight_decay
+}
+
+fn validate_beta(f32 beta, string label) → void ⇥ OptimizeError {
+    require dtype.finite(beta) and beta ≽ 0.0 ∷ f32 and beta ≺ 1.0 ∷ f32 throw variant InvalidHyperparameter { message = label }
+}
+
+fn validate_adamw_config(f32 rate, f32 beta1, f32 beta2, f32 eps, f32 weight_decay) → void ⇥ OptimizeError {
+    require dtype.finite(rate) and rate ≽ 0.0 ∷ f32 throw variant InvalidRate { message = "learning rate must be finite and non-negative" }
+
+    validate_beta(beta1, "beta1 must be finite in [0, 1)")
+    validate_beta(beta2, "beta2 must be finite in [0, 1)")
+
+    require dtype.finite(eps) and eps ≻ 0.0 ∷ f32 throw variant InvalidHyperparameter { message = "eps must be finite and positive" }
+
+    require dtype.finite(weight_decay) and weight_decay ≽ 0.0 ∷ f32 throw variant InvalidHyperparameter { message = "weight_decay must be finite and non-negative" }
+}
+
+@ public
+fn adamw_config(f32 rate, f32 beta1, f32 beta2, f32 eps, f32 weight_decay) → AdamWConfig ⇥ OptimizeError {
+    validate_adamw_config(rate, beta1, beta2, eps, weight_decay)
+    return AdamWConfig { rate = rate, beta1 = beta1, beta2 = beta2, eps = eps, weight_decay = weight_decay }
+}
+
+@ public
+fn default_adamw_config() → AdamWConfig {
+    return AdamWConfig { rate = 0.001 ∷ f32, beta1 = 0.9 ∷ f32, beta2 = 0.999 ∷ f32, eps = 0.00000001 ∷ f32, weight_decay = 0.01 ∷ f32 }
+}
+
+@ public
+fn adamw_config_equal(AdamWConfig a, AdamWConfig b) → bool {
+    return a.rate ≡ b.rate and a.beta1 ≡ b.beta1 and a.beta2 ≡ b.beta2 and a.eps ≡ b.eps and a.weight_decay ≡ b.weight_decay
+}
+
+@ public
+class AdamWState {
+    mut string owner
+    mut string name
+    mut int version
+    mut int generation
+    mut int step
+    mut AdamWConfig config
+    mut list<f32> first_moment
+    mut list<f32> second_moment
+}
+
+@ public
+fn default_adamw_state() → AdamWState {
+    return AdamWState { owner = "", name = "", version = 0, generation = 0, step = 0, config = default_adamw_config(), first_moment = empty, second_moment = empty }
+}
+
+fn validate_adamw_identity(string name, string owner) → void ⇥ OptimizeError {
+    reject name.length() ≡ 0 or owner.length() ≡ 0 throw variant EmptyName { message = "optimizer state identity fields must be non-empty" }
+
+    reject contains_separator(name) or contains_separator(owner) or name.contains(",") or owner.contains(",") throw variant EmptyName { message = "optimizer state identity contains reserved wire separator" }
+}
+
+fn check_finite_list(list<f32> xs, string label) → void ⇥ OptimizeError {
+    for from xs let v {
+        require dtype.finite(v) throw variant Mutation { message = label }
+    }
+}
+
+@ public
+fn construct_adamw_state(string name, string owner, int generation, int numel, AdamWConfig config) → AdamWState ⇥ OptimizeError {
+    validate_adamw_identity(name, owner)
+
+    require generation ≽ 1 throw variant InvalidGeneration { message = "parameter generation must be >= 1" }
+
+    require numel ≽ 1 throw variant ShapeMismatch { message = "adamw state numel must be >= 1" }
+
+    validate_adamw_config(config.rate, config.beta1, config.beta2, config.eps, config.weight_decay)
+
+    mut list<f32> m ← empty
+    mut list<f32> v ← empty
+
+    for exclusive numel {
+        m.append(0.0 ∷ f32)
+        v.append(0.0 ∷ f32)
+    }
+
+    let AdamWConfig cfg_copy ← copy config
+    return AdamWState { owner = owner, name = name, version = 1, generation = generation, step = 0, config = cfg_copy, first_moment = m, second_moment = v }
+}
+
+fn f32_list_equal(list<f32> a, list<f32> b) → bool {
+    if a.length() ≢ b.length() then return false
+
+    for exclusive a.length() let i {
+        if a[i] ≢ b[i] then return false
+    }
+
+    return true
+}
+
+@ public
+fn adamw_state_equal(AdamWState a, AdamWState b) → bool {
+    return a.owner ≡ b.owner and a.name ≡ b.name and a.version ≡ b.version and a.generation ≡ b.generation and a.step ≡ b.step and adamw_config_equal(a.config, b.config) and f32_list_equal(a.first_moment, b.first_moment) and f32_list_equal(a.second_moment, b.second_moment)
+}
+
+@ public
+class AdamWStepResult {
+    mut parameter.Parameter fresh
+    mut AdamWState state
+}
+
+@ public
+fn default_adamw_step() → AdamWStepResult {
+    return AdamWStepResult { fresh = parameter.default(), state = default_adamw_state() }
+}
+
+fn pow_f64(f64 base, int power) → f64 {
+    mut f64 result ← 1.0
+    mut f64 factor ← base
+    mut int e ← power
+
+    for ∞ until e ≼ 0 {
+        if e % 2 ≡ 1 {
+            result ← result * factor
+        }
+
+        factor ← factor * factor
+        e ← e / 2
+    }
+
+    return result
+}
+
+fn validate_adamw_step_shapes(AdamWState s, parameter.Parameter p, gradient.Gradient g) → void ⇥ OptimizeError {
+    require g.payload.valid() and g.payload.shape ≡ p.shape() throw variant ShapeMismatch { message = "gradient shape does not match the parameter" }
+
+    let int n ← p.payload.data.length()
+
+    require g.payload.data.length() ≡ n and s.first_moment.length() ≡ n and s.second_moment.length() ≡ n throw variant ShapeMismatch { message = "adamw state or gradient storage does not match the parameter" }
+}
+
+fn validate_adamw_step_inputs(AdamWState s, parameter.Parameter p, gradient.Gradient g, f32 rate_override) → void ⇥ OptimizeError {
+    reject s.owner ≢ p.owner() or s.name ≢ p.name() throw variant IdentityMismatch { message = "state identity does not match the parameter" }
+
+    reject g.owner ≢ p.owner() or g.name ≢ p.name() throw variant IdentityMismatch { message = "gradient identity does not match the parameter" }
+
+    reject gradient.obsolete(g, p.version()) throw variant StaleGradient { message = "stale gradient: parameter mutated since the gradient was computed" }
+
+    reject parameter.is_frozen(p) throw variant Frozen { message = "frozen parameter cannot be optimized" }
+
+    require dtype.finite(rate_override) and rate_override ≽ 0.0 ∷ f32 throw variant InvalidRate { message = "learning rate must be finite and non-negative" }
+
+    validate_adamw_config(s.config.rate, s.config.beta1, s.config.beta2, s.config.eps, s.config.weight_decay)
+    validate_adamw_step_shapes(s, p, g)
+}
+
+# Apply one decoupled AdamW step to a parameter with explicit rate_override
+# (pass s.config.rate for constant LR or the current scheduled LR).
+@ public
+fn adamw_step(AdamWState s, parameter.Parameter p, gradient.Gradient g, f32 rate_override) → AdamWStepResult ⇥ OptimizeError {
+    validate_adamw_step_inputs(s, p, g, rate_override)
+
+    let list<f32> data_p ← p.payload.data
+    let list<f32> data_g ← g.payload.data
+    let int n ← data_p.length()
+    let int next_step ← s.step + 1
+    let f64 b1 ← s.config.beta1 ↦ f64
+    let f64 b2 ← s.config.beta2 ↦ f64
+    let f64 bc1 ← 1.0 - pow_f64(b1, next_step)
+    let f64 bc2 ← 1.0 - pow_f64(b2, next_step)
+    let f64 lr ← rate_override ↦ f64
+    let f64 wd ← s.config.weight_decay ↦ f64
+    let f64 eps ← s.config.eps ↦ f64
+
+    mut list<f32> new_p ← empty
+    mut list<f32> new_m ← empty
+    mut list<f32> new_v ← empty
+
+    for exclusive n let i {
+        let f32 pv32 ← data_p[i]
+        let f32 gv32 ← data_g[i]
+        let f32 mv32 ← s.first_moment[i]
+        let f32 vv32 ← s.second_moment[i]
+
+        require dtype.finite(pv32) and dtype.finite(gv32) and dtype.finite(mv32) and dtype.finite(vv32) throw variant Mutation { message = "adamw step encountered non-finite value" }
+
+        let f64 pv ← pv32 ↦ f64
+        let f64 gv ← gv32 ↦ f64
+        let f64 m1 ← b1 * (mv32 ↦ f64) + (1.0 - b1) * gv
+        let f64 v1 ← b2 * (vv32 ↦ f64) + (1.0 - b2) * gv * gv
+        let f64 p1 ← pv - lr * (m1 / bc1 / ((v1 / bc2).sqrt() + eps) + wd * pv)
+        new_p.append(p1 ↦ f32)
+        new_m.append(m1 ↦ f32)
+        new_v.append(v1 ↦ f32)
+    }
+
+    let parameter.Parameter p2 ← parameter.mutate(p, new_p, p.version())
+    let AdamWConfig cfg_copy ← copy s.config
+    let AdamWState s2 ← AdamWState { owner = s.owner, name = s.name, version = s.version + 1, generation = p2.version(), step = next_step, config = cfg_copy, first_moment = new_m, second_moment = new_v }
+    return AdamWStepResult { fresh = p2, state = s2 }
+}
+
+fn join_f32_csv(list<f32> xs) → string {
+    if xs.length() ≡ 0 then return ""
+
+    mut list<string> parts ← empty
+
+    for from xs let v {
+        parts.append(v ↦ string)
+    }
+
+    for ∞ until parts.length() ≼ 1 {
+        mut list<string> merged ← empty
+        mut int i ← 0
+
+        for ∞ until i + 1 ≽ parts.length() {
+            merged.append("§,§"(parts.get(i) coalesce "", parts.get(i + 1) coalesce ""))
+            i ← i + 2
+        }
+
+        if i ≺ parts.length() {
+            merged.append(parts.get(i) coalesce "")
+        }
+
+        parts ← merged
+    }
+
+    return parts.get(0) coalesce ""
+}
+
+fn parse_f32_csv(string text, int expected_len) → list<f32> ⇥ OptimizeError {
+    let list<string> tokens ← text.split(",")
+
+    require tokens.length() ≡ expected_len throw variant BadWire { message = "moment vector length mismatch in adamw wire" }
+
+    mut list<f32> out ← empty
+
+    for from tokens let tok {
+        mut f32 v ← 0.0 ∷ f32
+
+        do {
+            v ↤ tok
+        }
+        catch err {
+            throw variant BadWire { message = "malformed float in adamw moment wire" }
+        }
+
+        require dtype.finite(v) throw variant BadWire { message = "non-finite float in adamw moment wire" }
+
+        out.append(v)
+    }
+
+    return out
+}
+
+fn parse_wire_int(string text, string err_msg) → int ⇥ OptimizeError {
+    require numeric(text) throw variant BadWire { message = err_msg }
+
+    mut int val ← 0
+
+    do {
+        val ↤ text
+    }
+    catch err {
+        throw variant BadWire { message = err_msg }
+    }
+
+    return val
+}
+
+fn parse_wire_f32(string text, string err_msg) → f32 ⇥ OptimizeError {
+    mut f32 val ← 0.0 ∷ f32
+
+    do {
+        val ↤ text
+    }
+    catch err {
+        throw variant BadWire { message = err_msg }
+    }
+
+    return val
+}
+
+# Versioned AdamW state wire:
+#   "optimizer/adamw-state/1.0.0/<owner>/<name>/<version>/<generation>/<step>/<rate>/<beta1>/<beta2>/<eps>/<weight_decay>/<numel>/<m_csv>/<v_csv>"
+@ public
+fn serialize_adamw_state(AdamWState s) → string {
+    return "optimizer/adamw-state/§/§/§/§/§/§/§/§/§/§/§/§/§/§"(schema_version, s.owner, s.name, s.version ↦ string, s.generation ↦ string, s.step ↦ string, s.config.rate ↦ string, s.config.beta1 ↦ string, s.config.beta2 ↦ string, s.config.eps ↦ string, s.config.weight_decay ↦ string, s.first_moment.length() ↦ string, join_f32_csv(s.first_moment), join_f32_csv(s.second_moment))
+}
+
+fn check_adamw_wire_header(list<string> parts) → void ⇥ OptimizeError {
+    require parts.length() ≡ 16 throw variant BadWire { message = "malformed adamw-state wire" }
+
+    require parts.get(0) coalesce "" ≡ "optimizer" throw variant BadWire { message = "unknown optimizer marker" }
+
+    require parts.get(1) coalesce "" ≡ "adamw-state" throw variant BadWire { message = "unknown optimizer-state marker" }
+
+    require parts.get(2) coalesce "" ≡ schema_version throw variant UnknownVersion { message = "unknown optimizer schema version" }
+}
+
+fn parse_adamw_wire_config(list<string> parts) → AdamWConfig ⇥ OptimizeError {
+    let f32 rate ← parse_wire_f32(parts.get(8) coalesce "", "malformed rate in adamw wire")
+    let f32 beta1 ← parse_wire_f32(parts.get(9) coalesce "", "malformed beta1 in adamw wire")
+    let f32 beta2 ← parse_wire_f32(parts.get(10) coalesce "", "malformed beta2 in adamw wire")
+    let f32 eps ← parse_wire_f32(parts.get(11) coalesce "", "malformed eps in adamw wire")
+    let f32 wd ← parse_wire_f32(parts.get(12) coalesce "", "malformed weight_decay in adamw wire")
+    return adamw_config(rate, beta1, beta2, eps, wd)
+}
+
+fn validate_adamw_wire_counters(int version, int generation, int step, int numel) → void ⇥ OptimizeError {
+    require version ≽ 1 throw variant InvalidVersion { message = "state version must be >= 1" }
+
+    require generation ≽ 1 throw variant InvalidGeneration { message = "parameter generation must be >= 1" }
+
+    require step ≽ 0 throw variant InvalidStep { message = "step count must be >= 0" }
+
+    require numel ≽ 1 throw variant BadWire { message = "adamw numel must be >= 1" }
+}
+
+@ public
+fn deserialize_adamw_state(string wire) → AdamWState ⇥ OptimizeError {
+    let list<string> parts ← wire.split("/")
+    check_adamw_wire_header(parts)
+
+    let string owner ← parts.get(3) coalesce ""
+    let string name ← parts.get(4) coalesce ""
+    validate_adamw_identity(name, owner)
+
+    let int version ← parse_wire_int(parts.get(5) coalesce "", "malformed state version in adamw wire")
+    let int generation ← parse_wire_int(parts.get(6) coalesce "", "malformed generation in adamw wire")
+    let int step ← parse_wire_int(parts.get(7) coalesce "", "malformed step count in adamw wire")
+    let AdamWConfig cfg ← parse_adamw_wire_config(parts)
+    let int numel ← parse_wire_int(parts.get(13) coalesce "", "malformed numel in adamw wire")
+    validate_adamw_wire_counters(version, generation, step, numel)
+
+    let list<f32> m ← parse_f32_csv(parts.get(14) coalesce "", numel)
+    let list<f32> v ← parse_f32_csv(parts.get(15) coalesce "", numel)
+    return AdamWState { owner = owner, name = name, version = version, generation = generation, step = step, config = cfg, first_moment = m, second_moment = v }
+}
+
+# -------------------------------------------------------------------------
+# Global L2 gradient clipping across a list of parameter gradients
+# -------------------------------------------------------------------------
+
+@ public
+class ClipResult {
+    mut list<gradient.Gradient> gradients
+    mut f64 global_norm
+    mut f64 scale
+    mut bool clipped
+}
+
+@ public
+fn default_clip_result() → ClipResult {
+    return ClipResult { gradients = empty, global_norm = 0.0, scale = 1.0, clipped = false }
+}
+
+fn gradient_sq_norm(gradient.Gradient g) → f64 ⇥ OptimizeError {
+    require g.payload.valid() throw variant ShapeMismatch { message = "invalid gradient payload in clip_grad_norm" }
+
+    check_finite_list(g.payload.data, "gradient payload contains non-finite value")
+    mut f64 acc ← 0.0
+
+    for from g.payload.data let v {
+        let f64 vf ← v ↦ f64
+        acc ← acc + vf * vf
+    }
+
+    return acc
+}
+
+fn scale_single_gradient(gradient.Gradient g, f64 scale) → gradient.Gradient ⇥ OptimizeError {
+    mut list<f32> scaled_data ← empty
+
+    for from g.payload.data let v {
+        scaled_data.append((v ↦ f64) * scale ↦ f32)
+    }
+
+    mut tensor.NumericBlock nb ← tensor.default()
+
+    do {
+        nb ← tensor.construct(scaled_data, g.payload.shape)
+    }
+    catch err {
+        throw variant ShapeMismatch { message = err.message }
+    }
+
+    do {
+        return gradient.construct(g.name, g.owner, g.version, nb)
+    }
+    catch err {
+        throw variant Mutation { message = err.message }
+    }
+}
+
+# Compute global L2 norm sqrt(sum_{g, i} g[i]^2) in f64 across all gradients.
+# If global_norm > max_norm, scales every gradient element by max_norm / global_norm.
+@ public
+fn clip_grad_norm(list<gradient.Gradient> grads, f64 max_norm) → ClipResult ⇥ OptimizeError {
+    require not max_norm.nan() and not max_norm.infinite() and max_norm ≻ 0.0 throw variant InvalidMaxNorm { message = "max_norm must be finite and positive" }
+
+    mut f64 total_sq ← 0.0
+
+    for from grads let g {
+        total_sq ← total_sq + gradient_sq_norm(g)
+    }
+
+    let f64 norm ← total_sq.sqrt()
+
+    if not (norm ≻ max_norm) {
+        let list<gradient.Gradient> kept ← copy grads
+        return ClipResult { gradients = kept, global_norm = norm, scale = 1.0, clipped = false }
+    }
+
+    let f64 scale ← max_norm / norm
+    mut list<gradient.Gradient> out ← empty
+
+    for from grads let g {
+        out.append(scale_single_gradient(g, scale))
+    }
+
+    return ClipResult { gradients = out, global_norm = norm, scale = scale, clipped = true }
 }
 
 +++ faber test
@@ -1262,6 +1748,147 @@ test "optimize.step rejects truncated or non-finite gradient payloads" {
         match r2 {
             case returned let ? { assert false }
             case thrown let err { assert err.message ≡ "gradient payload contains non-finite value" }
+        }
+    }
+    match outcome {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
+
+test "adamw_step matches independent f64 oracle across two chained steps" {
+    let _ outcome ← trap {
+        let optimize.AdamWConfig cfg ← optimize.adamw_config(0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.01 ∷ f32)
+        let parameter.Parameter p0 ← parameter.construct("w", "model.lora", "f32", [2, 2], [1.0, -2.0, 0.5, 0.0])
+        let optimize.AdamWState s0 ← optimize.construct_adamw_state("w", "model.lora", 1, 4, cfg)
+
+        let tensor.NumericBlock g1_nb ← tensor.construct([0.25, -0.5, 0.1, 0.0], [2, 2])
+        let gradient.Gradient g1 ← gradient.construct("w", "model.lora", 1, g1_nb)
+        let optimize.AdamWStepResult r1 ← optimize.adamw_step(s0, p0, g1, cfg.rate)
+
+        assert r1.fresh.version() ≡ 2
+        assert r1.state.step ≡ 1
+        assert r1.state.generation ≡ 2
+        assert r1.fresh.payload.data[0].approx(0.9899 ∷ f32, 0.00005 ∷ f32)
+        assert r1.fresh.payload.data[1].approx(-1.9898 ∷ f32, 0.00005 ∷ f32)
+        assert r1.fresh.payload.data[2].approx(0.48995 ∷ f32, 0.00005 ∷ f32)
+        assert r1.fresh.payload.data[3].approx(0.0 ∷ f32, 0.00001 ∷ f32)
+        assert r1.state.first_moment[0].approx(0.025 ∷ f32, 0.00001 ∷ f32)
+        assert r1.state.second_moment[1].approx(0.00025 ∷ f32, 0.000001 ∷ f32)
+
+        let tensor.NumericBlock g2_nb ← tensor.construct([-0.125, 0.25, 0.2, 0.5], [2, 2])
+        let gradient.Gradient g2 ← gradient.construct("w", "model.lora", 2, g2_nb)
+        let optimize.AdamWStepResult r2 ← optimize.adamw_step(r1.state, r1.fresh, g2, cfg.rate)
+
+        assert r2.fresh.version() ≡ 3
+        assert r2.state.step ≡ 2
+        assert r2.fresh.payload.data[0].approx(0.98713764 ∷ f32, 0.00005 ∷ f32)
+        assert r2.fresh.payload.data[1].approx(-1.98693765 ∷ f32, 0.00005 ∷ f32)
+        assert r2.fresh.payload.data[2].approx(0.48024919 ∷ f32, 0.00005 ∷ f32)
+        assert r2.fresh.payload.data[3].approx(-0.00744137 ∷ f32, 0.00005 ∷ f32)
+        assert r2.state.first_moment[2].approx(0.029 ∷ f32, 0.00001 ∷ f32)
+        assert r2.state.second_moment[0].approx(0.0000780625 ∷ f32, 0.000001 ∷ f32)
+
+        let string wire ← optimize.serialize_adamw_state(r2.state)
+        let optimize.AdamWState decoded ← optimize.deserialize_adamw_state(wire)
+        assert optimize.adamw_state_equal(r2.state, decoded)
+    }
+    match outcome {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
+
+test "adamw_update and adamw_update_clipped kernels match f64 oracle" {
+    mut tf32[2, 2] p ← [[1.0, -2.0], [0.5, 0.0]] ↦ tf32[2, 2]
+    mut tf32[2, 2] m ← [[0.0, 0.0], [0.0, 0.0]] ↦ tf32[2, 2]
+    mut tf32[2, 2] v ← [[0.0, 0.0], [0.0, 0.0]] ↦ tf32[2, 2]
+    let tf32[2, 2] g1 ← [[0.25, -0.5], [0.1, 0.0]] ↦ tf32[2, 2]
+    optimize.adamw_update(g1, mut p, mut m, mut v, 0.01 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+
+    let list<f32> pf1 ↤ p
+    let list<f32> mf1 ↤ m
+    let list<f32> vf1 ↤ v
+    assert pf1[0].approx(0.9899 ∷ f32, 0.00005 ∷ f32)
+    assert pf1[1].approx(-1.9898 ∷ f32, 0.00005 ∷ f32)
+    assert pf1[2].approx(0.48995 ∷ f32, 0.00005 ∷ f32)
+    assert mf1[0].approx(0.025 ∷ f32, 0.00001 ∷ f32)
+    assert vf1[1].approx(0.00025 ∷ f32, 0.000001 ∷ f32)
+
+    # Clipped kernel with scale = 0.5 on 2*g2 matches unclipped step 2
+    let tf32[2, 2] g2_doubled ← [[-0.25, 0.5], [0.4, 1.0]] ↦ tf32[2, 2]
+    optimize.adamw_update_clipped(g2_doubled, mut p, mut m, mut v, 0.5 ∷ f32, 0.01 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.19 ∷ f32, 0.001999 ∷ f32)
+
+    let list<f32> pf2 ↤ p
+    assert pf2[0].approx(0.98713764 ∷ f32, 0.00005 ∷ f32)
+    assert pf2[1].approx(-1.98693765 ∷ f32, 0.00005 ∷ f32)
+    assert pf2[2].approx(0.48024919 ∷ f32, 0.00005 ∷ f32)
+    assert pf2[3].approx(-0.00744137 ∷ f32, 0.00005 ∷ f32)
+
+    # Row-wise squared L2 reduction kernel
+    mut tf32[2] rsq ← tf32[2] {}
+    let tf32[2, 2] gm ← [[3.0, 4.0], [0.0, 12.0]] ↦ tf32[2, 2]
+    optimize.grad_sq_sum_rows(gm, mut rsq)
+    let list<f32> rsq_f ↤ rsq
+    assert rsq_f[0].approx(25.0 ∷ f32, 0.0001 ∷ f32)
+    assert rsq_f[1].approx(144.0 ∷ f32, 0.0001 ∷ f32)
+}
+
+test "clip_grad_norm scales active gradients and preserves inactive gradients" {
+    let _ outcome ← trap {
+        let tensor.NumericBlock nb_a ← tensor.construct([3.0, 4.0], [2])
+        let tensor.NumericBlock nb_b ← tensor.construct([0.0, 12.0], [2])
+        let gradient.Gradient ga ← gradient.construct("a", "model", 1, nb_a)
+        let gradient.Gradient gb ← gradient.construct("b", "model", 1, nb_b)
+
+        let optimize.ClipResult active ← optimize.clip_grad_norm([ga, gb], 6.5)
+        assert active.clipped
+        assert (active.global_norm - 13.0).abs() ≺ 0.000001
+        assert (active.scale - 0.5).abs() ≺ 0.000001
+        assert active.gradients[0].payload.data[0].approx(1.5 ∷ f32, 0.00001 ∷ f32)
+        assert active.gradients[0].payload.data[1].approx(2.0 ∷ f32, 0.00001 ∷ f32)
+        assert active.gradients[1].payload.data[1].approx(6.0 ∷ f32, 0.00001 ∷ f32)
+
+        let optimize.ClipResult inactive ← optimize.clip_grad_norm([ga, gb], 20.0)
+        assert not inactive.clipped
+        assert (inactive.scale - 1.0).abs() ≺ 0.000001
+        assert inactive.gradients[0].payload.data[0].approx(3.0 ∷ f32, 0.00001 ∷ f32)
+
+        let _ bad_clip ← trap { optimize.clip_grad_norm([ga], 0.0) }
+        match bad_clip {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "max_norm must be finite and positive" }
+        }
+    }
+    match outcome {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
+
+test "adamw_step and deserialize_adamw_state fail closed on invalid inputs" {
+    let _ outcome ← trap {
+        let _ bad_b1 ← trap { optimize.adamw_config(0.01 ∷ f32, 1.0 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.01 ∷ f32) }
+        match bad_b1 {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "beta1 must be finite in [0, 1)" }
+        }
+
+        let _ bad_wire ← trap { optimize.deserialize_adamw_state("optimizer/adamw-state/9.9.9/o/n/1/1/0/0.01/0.9/0.999/0.00000001/0.01/1/0.0/0.0") }
+        match bad_wire {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "unknown optimizer schema version" }
+        }
+
+        let optimize.AdamWConfig cfg ← optimize.default_adamw_config()
+        let parameter.Parameter p ← parameter.construct_frozen("w", "model", "f32", [2], [1.0, 2.0])
+        let optimize.AdamWState s ← optimize.construct_adamw_state("w", "model", 1, 2, cfg)
+        let tensor.NumericBlock g_nb ← tensor.construct([0.1, 0.2], [2])
+        let gradient.Gradient g ← gradient.construct("w", "model", 1, g_nb)
+        let _ frozen_res ← trap { optimize.adamw_step(s, p, g, cfg.rate) }
+        match frozen_res {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "frozen parameter cannot be optimized" }
         }
     }
     match outcome {

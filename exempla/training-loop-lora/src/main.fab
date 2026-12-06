@@ -1,0 +1,201 @@
++++ toml
+locale = "en"
+
++++ faber
+# End-to-end frozen-base LoRA SFT training-loop exemplar.
+#
+# Composes gradus:lora, gradus:loss, gradus:optimize, gradus:random, and
+# gradus:tensor across 12 prompt-masked SFT steps with global L2 gradient
+# clipping, decoupled AdamW adapter updates, frozen-base preservation, and
+# adapter wire serialization round-trip.
+
+import from "norma:console"
+
+import from "norma:process"
+
+import from "gradus:lora"
+
+import from "gradus:loss"
+
+import from "gradus:optimize"
+
+import from "gradus:random"
+
+import from "gradus:tensor"
+
+const f32 LORA_SCALE = 0.5 ∷ f32
+
+const f32 CLIP_LIMIT = 0.5 ∷ f32
+
+const f32 LR = 0.05 ∷ f32
+
+const f32 WEIGHT_DECAY = 0.01 ∷ f32
+
+const f32 BETA1 = 0.9 ∷ f32
+
+const f32 BETA2 = 0.999 ∷ f32
+
+const f32 ADAM_EPS = 0.00000001 ∷ f32
+
+fn fail(string reason) → void {
+    do {
+        console.print("FAIL " + reason)
+    }
+    catch err {
+    }
+
+    process.exit_process(1)
+}
+
+fn sum_f32_list(list<f32> xs) → f64 {
+    mut f64 acc ← 0.0
+
+    for from xs let v {
+        acc ← acc + (v ↦ f64)
+    }
+
+    return acc
+}
+
+main {
+    # Deterministic frozen base weights and prompt-masked batch (2 prompt + 2 response tokens)
+    let tf32[4, 4] x ← [[0.5, -0.25, 0.75, 0.125], [-0.5, 0.5, -0.25, 0.25], [0.25, 0.5, -0.5, 0.75], [-0.25, -0.5, 0.5, -0.125]] ↦ tensor<f32, [4, 4]>
+    let tf32[4, 4] w_base ← [[0.25, -0.125, 0.5, -0.25], [-0.25, 0.5, -0.125, 0.25], [0.5, 0.25, -0.25, 0.125], [-0.125, -0.25, 0.25, 0.5]] ↦ tensor<f32, [4, 4]>
+    let tensor<i32, [4]> targets ← [0, 1, 2, 3] ↦ tensor<i32, [4]>
+    let tf32[4] mask ← [0.0, 0.0, 1.0, 1.0] ↦ tensor<f32, [4]>
+
+    mut random.Seed seed ← random.default()
+
+    do {
+        seed ← random.construct_seed(1337)
+    }
+    catch err {
+        fail("construct_seed: " + err.message)
+    }
+
+    mut lora.LoraConfig cfg ← lora.default_config()
+    mut lora.LoraAdapter init_a ← lora.default_adapter()
+
+    do {
+        cfg ← lora.construct_config(4, 4, 2, 1.0 ∷ f32)
+        let lora.InitResult init_res ← lora.init_adapter("lm_head", "model", cfg, seed)
+        init_a ← init_res.adapter
+    }
+    catch err {
+        fail("init_adapter: " + err.message)
+    }
+
+    mut tf32[4, 2] a ← init_a.a.payload.data ↦ tensor<f32, [4, 2]> ⊥ tf32[4, 2] {}
+    mut tf32[2, 4] b ← init_a.b.payload.data ↦ tensor<f32, [2, 4]> ⊥ tf32[2, 4] {}
+    mut tf32[4, 2] ma ← tf32[4, 2] {}
+    mut tf32[4, 2] va ← tf32[4, 2] {}
+    mut tf32[2, 4] mb ← tf32[2, 4] {}
+    mut tf32[2, 4] vb ← tf32[2, 4] {}
+
+    mut tf32[4, 4] base_buf ← tf32[4, 4] {}
+    mut tf32[4, 2] h_buf ← tf32[4, 2] {}
+    mut tf32[4, 4] delta_buf ← tf32[4, 4] {}
+    mut tf32[4, 4] logits ← tf32[4, 4] {}
+    mut tf32[4] lse ← tf32[4] {}
+    mut tf32[4] rl ← tf32[4] {}
+    mut tf32[4, 4] dlogits ← tf32[4, 4] {}
+    mut tf32[4, 2] hs_buf ← tf32[4, 2] {}
+    mut tf32[4, 2] dh_raw ← tf32[4, 2] {}
+    mut tf32[4, 2] dh_buf ← tf32[4, 2] {}
+    mut tf32[4, 2] da ← tf32[4, 2] {}
+    mut tf32[2, 4] db ← tf32[2, 4] {}
+    mut tf32[4] sq_a ← tf32[4] {}
+    mut tf32[2] sq_b ← tf32[2] {}
+
+    mut f64 loss_first ← 0.0
+    mut f64 loss_prev ← 1000.0
+    mut f64 loss_last ← 0.0
+    mut f32 b1p ← 1.0 ∷ f32
+    mut f32 b2p ← 1.0 ∷ f32
+
+    for exclusive 12 let s {
+        b1p ← b1p * BETA1
+        b2p ← b2p * BETA2
+        let f32 bc1 ← 1.0 ∷ f32 - b1p
+        let f32 bc2 ← 1.0 ∷ f32 - b2p
+
+        lora.lora_linear_forward(x, w_base, a, b, LORA_SCALE, mut base_buf, mut h_buf, mut delta_buf, mut logits)
+        loss.ce_masked_row_stats(logits, targets, mask, mut lse, mut rl)
+        let list<f32> rl_f ↤ rl
+
+        if rl_f[0] ≢ 0.0 ∷ f32 or rl_f[1] ≢ 0.0 ∷ f32 {
+            fail("prompt-masked rows produced non-zero loss")
+        }
+
+        let f64 cur_loss ← sum_f32_list(rl_f) * 0.5
+
+        if s ≡ 0 {
+            loss_first ← cur_loss
+        }
+        elif not (cur_loss ≺ loss_prev) {
+            fail("loss failed to strictly decrease at step §"(s))
+        }
+
+        loss_prev ← cur_loss
+        loss_last ← cur_loss
+
+        loss.ce_masked_backward(logits, targets, mask, lse, 0.5 ∷ f32, mut dlogits)
+        lora.lora_linear_backward_no_dx(x, h_buf, b, dlogits, LORA_SCALE, mut hs_buf, mut dh_raw, mut dh_buf, mut da, mut db)
+
+        optimize.grad_sq_sum_rows(da, mut sq_a)
+        optimize.grad_sq_sum_rows(db, mut sq_b)
+        let list<f32> sq_af ↤ sq_a
+        let list<f32> sq_bf ↤ sq_b
+        let f64 gnorm ← (sum_f32_list(sq_af) + sum_f32_list(sq_bf)).sqrt()
+        mut f32 gscale ← 1.0 ∷ f32
+
+        if gnorm ≻ (CLIP_LIMIT ↦ f64) {
+            gscale ← (CLIP_LIMIT ↦ f64) / gnorm ↦ f32
+        }
+
+        optimize.adamw_update_clipped(da, mut a, mut ma, mut va, gscale, LR, WEIGHT_DECAY, BETA1, BETA2, ADAM_EPS, bc1, bc2)
+        optimize.adamw_update_clipped(db, mut b, mut mb, mut vb, gscale, LR, WEIGHT_DECAY, BETA1, BETA2, ADAM_EPS, bc1, bc2)
+    }
+
+    if not (loss_last ≺ loss_first * 0.6) {
+        fail("LoRA SFT loss did not converge: § -> §"(loss_first, loss_last))
+    }
+
+    # Verify adapter serialization round-trip and merge/unmerge consistency after training
+    let list<f32> a_final ↤ a
+    let list<f32> b_final ↤ b
+    let list<f32> w_flat ↤ w_base
+
+    mut tensor.NumericBlock w_nb ← tensor.default()
+
+    do {
+        w_nb ← tensor.construct(w_flat, [4, 4])
+    }
+    catch err {
+        fail("tensor.construct: " + err.message)
+    }
+
+    do {
+        let lora.LoraAdapter trained ← lora.construct_adapter("lm_head", "model", cfg, a_final, b_final)
+        let string wire ← lora.serialize_adapter(trained)
+        let lora.LoraAdapter decoded ← lora.deserialize_adapter(wire)
+
+        if not lora.adapter_equal(trained, decoded) {
+            fail("adapter wire round-trip mismatch")
+        }
+
+        let tensor.NumericBlock merged ← lora.merge_weights(w_nb, decoded)
+        let tensor.NumericBlock recovered ← lora.unmerge_weights(merged, decoded)
+
+        for exclusive 16 let i {
+            if not recovered.data[i].approx(w_flat[i], 0.0001 ∷ f32) {
+                fail("unmerge_weights did not recover frozen base weight")
+            }
+        }
+    }
+    catch err {
+        fail("post-train verification: " + err.message)
+    }
+
+    console.print("PASS training-loop-lora steps=12 loss_start=§ loss_end=§"(loss_first, loss_last))
+}
