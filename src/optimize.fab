@@ -791,10 +791,24 @@ fn validate_adamw_step_shapes(AdamWState s, parameter.Parameter p, gradient.Grad
     require g.payload.data.length() ≡ n and s.first_moment.length() ≡ n and s.second_moment.length() ≡ n throw variant ShapeMismatch { message = "adamw state or gradient storage does not match the parameter" }
 }
 
+const int MAX_COUNTER = 9223372036854775807
+
+fn validate_adamw_state_counters(AdamWState s, parameter.Parameter p) → void ⇥ OptimizeError {
+    require s.version ≽ 1 and s.version ≺ MAX_COUNTER throw variant InvalidVersion { message = "state version must be in [1, MAX_COUNTER)" }
+
+    require s.generation ≽ 1 and s.generation ≺ MAX_COUNTER throw variant InvalidGeneration { message = "parameter generation must be in [1, MAX_COUNTER)" }
+
+    require s.step ≽ 0 and s.step ≺ MAX_COUNTER throw variant InvalidStep { message = "step count must be in [0, MAX_COUNTER)" }
+
+    require s.generation ≡ p.version() throw variant StaleGradient { message = "stale optimizer state: state generation does not match parameter version" }
+}
+
 fn validate_adamw_step_inputs(AdamWState s, parameter.Parameter p, gradient.Gradient g, f32 rate_override) → void ⇥ OptimizeError {
     reject s.owner ≢ p.owner() or s.name ≢ p.name() throw variant IdentityMismatch { message = "state identity does not match the parameter" }
 
     reject g.owner ≢ p.owner() or g.name ≢ p.name() throw variant IdentityMismatch { message = "gradient identity does not match the parameter" }
+
+    validate_adamw_state_counters(s, p)
 
     reject gradient.obsolete(g, p.version()) throw variant StaleGradient { message = "stale gradient: parameter mutated since the gradient was computed" }
 
@@ -836,14 +850,22 @@ fn adamw_step(AdamWState s, parameter.Parameter p, gradient.Gradient g, f32 rate
 
         require dtype.finite(pv32) and dtype.finite(gv32) and dtype.finite(mv32) and dtype.finite(vv32) throw variant Mutation { message = "adamw step encountered non-finite value" }
 
+        require vv32 ≽ 0.0 ∷ f32 throw variant Mutation { message = "adamw second moment must be non-negative" }
+
         let f64 pv ← pv32 ↦ f64
         let f64 gv ← gv32 ↦ f64
         let f64 m1 ← b1 * (mv32 ↦ f64) + (1.0 - b1) * gv
         let f64 v1 ← b2 * (vv32 ↦ f64) + (1.0 - b2) * gv * gv
         let f64 p1 ← pv - lr * (m1 / bc1 / ((v1 / bc2).sqrt() + eps) + wd * pv)
-        new_p.append(p1 ↦ f32)
-        new_m.append(m1 ↦ f32)
-        new_v.append(v1 ↦ f32)
+        let f32 p1_32 ← p1 ↦ f32
+        let f32 m1_32 ← m1 ↦ f32
+        let f32 v1_32 ← v1 ↦ f32
+
+        require dtype.finite(p1_32) and dtype.finite(m1_32) and dtype.finite(v1_32) and v1_32 ≽ 0.0 ∷ f32 throw variant Mutation { message = "adamw update overflowed f32 range" }
+
+        new_p.append(p1_32)
+        new_m.append(m1_32)
+        new_v.append(v1_32)
     }
 
     let parameter.Parameter p2 ← parameter.mutate(p, new_p, p.version())
@@ -987,6 +1009,11 @@ fn deserialize_adamw_state(string wire) → AdamWState ⇥ OptimizeError {
 
     let list<f32> m ← parse_f32_csv(parts.get(14) coalesce "", numel)
     let list<f32> v ← parse_f32_csv(parts.get(15) coalesce "", numel)
+
+    for from v let vv {
+        require vv ≽ 0.0 ∷ f32 throw variant BadWire { message = "negative second moment in adamw wire" }
+    }
+
     return AdamWState { owner = owner, name = name, version = version, generation = generation, step = step, config = cfg, first_moment = m, second_moment = v }
 }
 
@@ -1889,6 +1916,42 @@ test "adamw_step and deserialize_adamw_state fail closed on invalid inputs" {
         match frozen_res {
             case returned let ? { assert false }
             case thrown let err { assert err.message ≡ "frozen parameter cannot be optimized" }
+        }
+
+        # Stale optimizer state (state.generation != p.version()) must fail closed even with a fresh gradient
+        let parameter.Parameter pt0 ← parameter.construct("w", "model", "f32", [2], [1.0, 2.0])
+        let parameter.Parameter pt1 ← parameter.mutate(pt0, [1.5, 2.5], 1)
+        let optimize.AdamWState stale_s ← optimize.construct_adamw_state("w", "model", 1, 2, cfg)
+        let gradient.Gradient fresh_g ← gradient.construct("w", "model", 2, g_nb)
+        let _ stale_res ← trap { optimize.adamw_step(stale_s, pt1, fresh_g, cfg.rate) }
+        match stale_res {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "stale optimizer state: state generation does not match parameter version" }
+        }
+
+        # Negative second moment in state or wire must fail closed
+        mut optimize.AdamWState neg_s ← optimize.construct_adamw_state("w", "model", 1, 2, cfg)
+        neg_s.second_moment ← [-0.01 ∷ f32, 0.0 ∷ f32]
+        let _ neg_res ← trap { optimize.adamw_step(neg_s, pt0, g, cfg.rate) }
+        match neg_res {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "adamw second moment must be non-negative" }
+        }
+
+        let _ neg_wire ← trap { optimize.deserialize_adamw_state("optimizer/adamw-state/1.0.0/model/w/1/1/0/0.01/0.9/0.999/0.00000001/0.01/2/0.0,0.0/-0.1,0.0") }
+        match neg_wire {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "negative second moment in adamw wire" }
+        }
+
+        # Overflow on f32 narrowing of second moment (g = 1e22 -> v1 ~ 1e41 > f32 max) must fail closed
+        let optimize.AdamWState ovf_s ← optimize.construct_adamw_state("w", "model", 1, 2, cfg)
+        let tensor.NumericBlock huge_nb ← tensor.construct([10000000000000000000000.0 ∷ f32, 0.0 ∷ f32], [2])
+        let gradient.Gradient huge_g ← gradient.construct("w", "model", 1, huge_nb)
+        let _ ovf_res ← trap { optimize.adamw_step(ovf_s, pt0, huge_g, cfg.rate) }
+        match ovf_res {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "adamw update overflowed f32 range" }
         }
     }
     match outcome {

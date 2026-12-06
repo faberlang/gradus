@@ -259,7 +259,7 @@ fn cross_entropy<size N, size C>(tensor<f32, [N, C]> logits, tensor<f32, [N, C]>
 # The mean denominator is the count of included targets, not the padded row
 # count. An all-zero mask fails closed rather than producing NaN or a bogus
 # zero loss.
-fn cross_entropy_stats_impl(tensor.NumericBlock logits, tensor.NumericBlock target, tensor.NumericBlock mask, bool use_mask) → CrossEntropyStats ⇥ LossError {
+fn cross_entropy_stats_impl(tensor.NumericBlock logits, tensor.NumericBlock target, tensor.NumericBlock mask, bool use_mask, bool allow_empty_mask) → CrossEntropyStats ⇥ LossError {
     let list<int> fl ← logits.shape
 
     require fl.length() ≡ 2 throw variant GradusMismatch { message = "cross_entropy requires rank-2 logits" }
@@ -360,7 +360,9 @@ fn cross_entropy_stats_impl(tensor.NumericBlock logits, tensor.NumericBlock targ
         }
     }
 
-    require valid_rows ≢ 0 throw variant ElementMismatch { message = "no valid targets" }
+    if not allow_empty_mask {
+        require valid_rows ≢ 0 throw variant ElementMismatch { message = "no valid targets" }
+    }
 
     return CrossEntropyStats { sum = acc, valid_count = valid_rows }
 }
@@ -368,7 +370,7 @@ fn cross_entropy_stats_impl(tensor.NumericBlock logits, tensor.NumericBlock targ
 # Unmasked staged carrier API: integer class-index targets, every row used.
 @ public
 fn cross_entropy_stats_carrier(tensor.NumericBlock logits, tensor.NumericBlock target) → CrossEntropyStats ⇥ LossError {
-    return cross_entropy_stats_impl(logits, target, tensor.default(), false)
+    return cross_entropy_stats_impl(logits, target, tensor.default(), false, false)
 }
 
 @ public
@@ -381,7 +383,7 @@ fn cross_entropy_carrier(tensor.NumericBlock logits, tensor.NumericBlock target)
 # padded rows are excluded from both fields.
 @ public
 fn cross_entropy_masked_stats_carrier(tensor.NumericBlock logits, tensor.NumericBlock target, tensor.NumericBlock loss_mask) → CrossEntropyStats ⇥ LossError {
-    return cross_entropy_stats_impl(logits, target, loss_mask, true)
+    return cross_entropy_stats_impl(logits, target, loss_mask, true, false)
 }
 
 @ public
@@ -394,13 +396,40 @@ fn cross_entropy_masked_carrier(tensor.NumericBlock logits, tensor.NumericBlock 
 # Device kernels & carrier backward for prompt-masked causal cross-entropy
 # -------------------------------------------------------------------------
 
-# Per-row stabilized logsumexp and masked NLL loss over [T, V] logits.
-# Rows with mask[[t]] == 0 produce row_loss[[t]] == 0 and ignore targets[[t]].
+# Host validator for device target/mask inputs before launching masked CE kernels.
+# Rejects non-finite masks, masks outside {0, 1}, and out-of-range targets on
+# active rows (mask != 0) while ignoring target values on masked rows (mask == 0).
 @ public
-kernel ce_masked_row_stats<size T, size V>(tensor<f32, [T, V]> logits, tensor<i32, [T]> targets, tensor<f32, [T]> mask, mut tensor<f32, [T]> lse, mut tensor<f32, [T]> row_loss) → void {
+fn validate_masked_targets(list<i32> targets, list<f32> mask, int vocab) → void ⇥ LossError {
+    require vocab ≽ 1 throw variant ElementMismatch { message = "empty class axis" }
+
+    require targets.length() ≡ mask.length() throw variant ShapeMismatch { message = "mask length does not match targets" }
+
+    for exclusive targets.length() let i {
+        let f32 w ← mask[i]
+
+        require dtype.finite(w) throw variant NonFinite { message = "non-finite loss mask" }
+
+        require w ≡ 0.0 ∷ f32 or w ≡ 1.0 ∷ f32 throw variant Incompatible { message = "loss mask values must be zero or one" }
+
+        if w ≢ 0.0 ∷ f32 {
+            let i32 y ← targets[i]
+
+            reject y ≺ 0 or y ≽ vocab throw variant Incompatible { message = "target class out of range" }
+        }
+    }
+}
+
+# Per-row shift-invariant logsumexp and masked NLL loss over [T, V] logits.
+# Keeps `row_max` and shifted `row_logsum = ln(sum_c exp(z_c - row_max))` separate
+# so uniform logit shifts (e.g. +1e8) never suffer f32 cancellation.
+# Active rows with out-of-range targets set `row_invalid[[t]] = 1` and `row_loss[[t]] = 0`;
+# masked rows (mask[[t]] == 0) set `row_invalid[[t]] = 0` and ignore `targets[[t]]`.
+@ public
+kernel ce_masked_row_stats<size T, size V>(tensor<f32, [T, V]> logits, tensor<i32, [T]> targets, tensor<f32, [T]> mask, mut tensor<f32, [T]> row_max, mut tensor<f32, [T]> row_logsum, mut tensor<f32, [T]> row_loss, mut tensor<i32, [T]> row_invalid) → void {
     assert V ∈ 1 … 1048576 panic "ce_masked_row_stats: invalid V"
 
-    for from lse at [t] thread lane {
+    for from row_max at [t] thread lane {
         mut f32 mx ← 0.0 ∷ f32
 
         for exclusive V let c {
@@ -417,43 +446,50 @@ kernel ce_masked_row_stats<size T, size V>(tensor<f32, [T, V]> logits, tensor<i3
             se ← se + (logits[[t, c]] - mx).exp()
         }
 
-        let f32 lv ← mx + se.ln()
-        lse[[t]] ← lv
+        let f32 lse_shifted ← se.ln()
+        row_max[[t]] ← mx
+        row_logsum[[t]] ← lse_shifted
         let f32 w ← mask[[t]]
 
         if w ≡ 0.0 ∷ f32 {
             row_loss[[t]] ← 0.0 ∷ f32
+            row_invalid[[t]] ← 0
         }
         else {
             let i32 y ← targets[[t]]
 
             if y ≽ 0 and y ≺ V {
-                row_loss[[t]] ← w * (lv - logits[[t, y]])
+                row_loss[[t]] ← w * (mx - logits[[t, y]] + lse_shifted)
+                row_invalid[[t]] ← 0
             }
             else {
                 row_loss[[t]] ← 0.0 ∷ f32
+                row_invalid[[t]] ← 1
             }
         }
     }
 }
 
-# Masked cross-entropy logit gradient scaled by inv_valid (= 1 / total_valid_tokens):
-#   dlogits[[t, c]] = (mask[[t]] * inv_valid) * (softmax(logits[t])[c] - 1[c == targets[t]]).
-# Masked prompt rows (mask[[t]] == 0) emit exact 0.0 across the entire vocabulary.
+# Shift-invariant masked cross-entropy logit gradient scaled by inv_valid:
+#   p = exp((logits[[t, c]] - row_max[[t]]) - row_logsum[[t]])
+#   dlogits[[t, c]] = (mask[[t]] * inv_valid) * (p - 1[c == targets[[t]]])
+# Masked rows (mask[[t]] == 0) and active rows with out-of-range targets emit exact 0.0
+# (callers must check `row_invalid` or call `validate_masked_targets` before stepping).
 @ public
-kernel ce_masked_backward<size T, size V>(tensor<f32, [T, V]> logits, tensor<i32, [T]> targets, tensor<f32, [T]> mask, tensor<f32, [T]> lse, f32 inv_valid, mut tensor<f32, [T, V]> dlogits) → void {
+kernel ce_masked_backward<size T, size V>(tensor<f32, [T, V]> logits, tensor<i32, [T]> targets, tensor<f32, [T]> mask, tensor<f32, [T]> row_max, tensor<f32, [T]> row_logsum, f32 inv_valid, mut tensor<f32, [T, V]> dlogits) → void {
     for from dlogits at [t, c] thread lane {
         let f32 w ← mask[[t]] * inv_valid
+        let i32 y ← targets[[t]]
 
-        if w ≡ 0.0 ∷ f32 {
+        if w ≡ 0.0 ∷ f32 or y ≺ 0 or y ≽ V {
             dlogits[[t, c]] ← 0.0 ∷ f32
         }
         else {
-            let f32 p ← (logits[[t, c]] - lse[[t]]).exp()
+            let f32 p ← (logits[[t, c]] - row_max[[t]] - row_logsum[[t]]).exp()
             let i32 ci ← c
             mut f32 ind ← 0.0 ∷ f32
 
-            if ci ≡ targets[[t]] {
+            if ci ≡ y {
                 ind ← 1.0 ∷ f32
             }
 
@@ -471,7 +507,7 @@ class CrossEntropyBackward {
 fn validate_ce_backward_inputs(tensor.NumericBlock logits, tensor.NumericBlock target, tensor.NumericBlock loss_mask, f32 inv_denominator) → void ⇥ LossError {
     require dtype.finite(inv_denominator) and inv_denominator ≻ 0.0 ∷ f32 throw variant Incompatible { message = "inv_denominator must be finite and positive" }
 
-    let CrossEntropyStats ? ← cross_entropy_masked_stats_carrier(logits, target, loss_mask)
+    let CrossEntropyStats ? ← cross_entropy_stats_impl(logits, target, loss_mask, true, true)
 }
 
 fn ce_row_backward(list<f32> logit_data, int base, int c, int target_k, f32 scale, mut list<f32> out) → f32 {
@@ -491,10 +527,10 @@ fn ce_row_backward(list<f32> logit_data, int base, int c, int target_k, f32 scal
         se ← se + (logit_data[base + j] - max_v).exp()
     }
 
-    let f32 lse_v ← max_v + se.ln()
+    let f32 lse_shifted ← se.ln()
 
     for exclusive c let j {
-        let f32 p ← (logit_data[base + j] - lse_v).exp()
+        let f32 p ← (logit_data[base + j] - max_v - lse_shifted).exp()
         mut f32 ind ← 0.0 ∷ f32
 
         if j ≡ target_k {
@@ -504,12 +540,14 @@ fn ce_row_backward(list<f32> logit_data, int base, int c, int target_k, f32 scal
         out.append(scale * (p - ind))
     }
 
-    return lse_v - logit_data[base + target_k]
+    return max_v - logit_data[base + target_k] + lse_shifted
 }
 
 # Prompt-masked cross-entropy forward + backward over staged carriers.
 # Caller passes inv_denominator = 1 / total_valid_tokens across microbatches so
 # asymmetric microbatch gradient accumulation sums to the exact batch gradient.
+# A fully masked microbatch (all loss_mask entries == 0) legitimately contributes
+# sum = 0.0, valid_count = 0, and all-zero dlogits.
 @ public
 fn cross_entropy_masked_backward_carrier(tensor.NumericBlock logits, tensor.NumericBlock target, tensor.NumericBlock loss_mask, f32 inv_denominator) → CrossEntropyBackward ⇥ LossError {
     validate_ce_backward_inputs(logits, target, loss_mask, inv_denominator)
@@ -550,6 +588,7 @@ fn cross_entropy_masked_backward_carrier(tensor.NumericBlock logits, tensor.Nume
 }
 
 # Convenience single-batch masked cross-entropy forward + backward scaled by 1 / valid_count.
+# Rejects an all-zero mask with ElementMismatch ("no valid targets").
 @ public
 fn cross_entropy_masked_mean_backward_carrier(tensor.NumericBlock logits, tensor.NumericBlock target, tensor.NumericBlock loss_mask) → CrossEntropyBackward ⇥ LossError {
     let CrossEntropyStats stats ← cross_entropy_masked_stats_carrier(logits, target, loss_mask)
@@ -987,21 +1026,53 @@ test "ce_masked_row_stats and ce_masked_backward kernels match central FD and ze
     let tf32[3, 4] logits ← [[0.5, -0.25, 1.0, 0.0], [1.2, 0.3, -0.7, 0.4], [-0.5, 0.8, 0.1, -0.2]] ↦ tf32[3, 4]
     let tensor<i32, [3]> targets ← [2, 0, 3] ↦ tensor<i32, [3]>
     let tf32[3] mask ← [0.0, 1.0, 1.0] ↦ tf32[3]
-    mut tf32[3] lse ← tf32[3] {}
+    mut tf32[3] rmax ← tf32[3] {}
+    mut tf32[3] rlogsum ← tf32[3] {}
     mut tf32[3] rl ← tf32[3] {}
+    mut tensor<i32, [3]> rinv ← tensor<i32, [3]> {}
     mut tf32[3, 4] dl ← tf32[3, 4] {}
 
-    loss.ce_masked_row_stats(logits, targets, mask, mut lse, mut rl)
-    loss.ce_masked_backward(logits, targets, mask, lse, 0.5 ∷ f32, mut dl)
+    loss.ce_masked_row_stats(logits, targets, mask, mut rmax, mut rlogsum, mut rl, mut rinv)
+    loss.ce_masked_backward(logits, targets, mask, rmax, rlogsum, 0.5 ∷ f32, mut dl)
 
     let list<f32> rl_f ↤ rl
+    let list<i32> rinv_f ↤ rinv
     let list<f32> dl_f ↤ dl
-    # Row 0 is prompt-masked: exact zero loss and zero gradient
+    # Row 0 is prompt-masked: exact zero loss, zero invalid flag, and zero gradient
     assert rl_f[0] ≡ 0.0 ∷ f32
+    assert rinv_f[0] ≡ 0 and rinv_f[1] ≡ 0 and rinv_f[2] ≡ 0
     assert dl_f[0] ≡ 0.0 ∷ f32
     assert dl_f[1] ≡ 0.0 ∷ f32
     assert dl_f[2] ≡ 0.0 ∷ f32
     assert dl_f[3] ≡ 0.0 ∷ f32
+
+    # Shift invariance at +1e8 on both device kernels and carrier backward
+    let tf32[1, 2] big_logits ← [[100000000.0, 100000000.0]] ↦ tf32[1, 2]
+    let tensor<i32, [1]> big_tgt ← [0] ↦ tensor<i32, [1]>
+    let tf32[1] big_msk ← [1.0] ↦ tf32[1]
+    mut tf32[1] b_rmax ← tf32[1] {}
+    mut tf32[1] b_rlogsum ← tf32[1] {}
+    mut tf32[1] b_rl ← tf32[1] {}
+    mut tensor<i32, [1]> b_rinv ← tensor<i32, [1]> {}
+    mut tf32[1, 2] b_dl ← tf32[1, 2] {}
+    loss.ce_masked_row_stats(big_logits, big_tgt, big_msk, mut b_rmax, mut b_rlogsum, mut b_rl, mut b_rinv)
+    loss.ce_masked_backward(big_logits, big_tgt, big_msk, b_rmax, b_rlogsum, 1.0 ∷ f32, mut b_dl)
+    let list<f32> b_rl_f ↤ b_rl
+    let list<f32> b_dl_f ↤ b_dl
+    assert b_rl_f[0].approx(0.6931472 ∷ f32, LOSS_TOLERANCE)
+    assert b_dl_f[0].approx(-0.5 ∷ f32, 0.0001 ∷ f32)
+    assert b_dl_f[1].approx(0.5 ∷ f32, 0.0001 ∷ f32)
+
+    # Invalid active target flags row_invalid == 1 and emits zero gradient (masked out-of-range target stays valid)
+    let tensor<i32, [3]> bad_targets ← [99, 7, 3] ↦ tensor<i32, [3]>
+    loss.ce_masked_row_stats(logits, bad_targets, mask, mut rmax, mut rlogsum, mut rl, mut rinv)
+    loss.ce_masked_backward(logits, bad_targets, mask, rmax, rlogsum, 0.5 ∷ f32, mut dl)
+    let list<i32> bad_inv_f ↤ rinv
+    let list<f32> bad_dl_f ↤ dl
+    assert bad_inv_f[0] ≡ 0
+    assert bad_inv_f[1] ≡ 1
+    assert bad_inv_f[2] ≡ 0
+    assert bad_dl_f[4] ≡ 0.0 ∷ f32 and bad_dl_f[5] ≡ 0.0 ∷ f32 and bad_dl_f[6] ≡ 0.0 ∷ f32 and bad_dl_f[7] ≡ 0.0 ∷ f32
 
     # Active rows 1 and 2 match carrier masked mean backward and central FD
     let _ outcome ← trap {
@@ -1015,6 +1086,35 @@ test "ce_masked_row_stats and ce_masked_backward kernels match central FD and ze
 
         for exclusive 12 let i {
             assert dl_f[i].approx(cb.dlogits.data[i], 0.0001 ∷ f32)
+        }
+
+        # Carrier shift invariance at +1e8
+        let loss.CrossEntropyBackward c_big ← loss.cross_entropy_masked_mean_backward_carrier(tene([100000000.0, 100000000.0], [1, 2]), tene_i32([0.0], [1]), tene_i32([1.0], [1]))
+        assert c_big.stats.mean().approx(0.6931472 ∷ f32, LOSS_TOLERANCE)
+        assert c_big.dlogits.data[0].approx(-0.5 ∷ f32, 0.0001 ∷ f32)
+        assert c_big.dlogits.data[1].approx(0.5 ∷ f32, 0.0001 ∷ f32)
+
+        # Fully masked microbatch returns zero sum, zero valid_count, and zero dlogits under explicit denominator
+        let loss.CrossEntropyBackward all_masked ← loss.cross_entropy_masked_backward_carrier(tene([0.5, -0.5, 1.0, 2.0], [2, 2]), tene_i32([99.0, -5.0], [2]), tene_i32([0.0, 0.0], [2]), 0.25 ∷ f32)
+        assert all_masked.stats.valid_count ≡ 0
+        assert all_masked.stats.sum ≡ 0.0 ∷ f32
+        for exclusive 4 let i {
+            assert all_masked.dlogits.data[i] ≡ 0.0 ∷ f32
+        }
+
+        # Single-batch mean API still rejects all-zero mask
+        let _ zero_mean ← trap { loss.cross_entropy_masked_mean_backward_carrier(tene([0.5, -0.5], [1, 2]), tene_i32([0.0], [1]), tene_i32([0.0], [1])) }
+        match zero_mean {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "no valid targets" }
+        }
+
+        # Host target validator rejects out-of-range active targets and ignores masked rows
+        loss.validate_masked_targets([99, 1], [0.0, 1.0], 2)
+        let _ bad_host_tgt ← trap { loss.validate_masked_targets([99, 2], [0.0, 1.0], 2) }
+        match bad_host_tgt {
+            case returned let ? { assert false }
+            case thrown let err { assert err.message ≡ "target class out of range" }
         }
 
         # Central finite-difference check on active row 1, col 2 (index 6) and masked row 0, col 1 (index 1)
