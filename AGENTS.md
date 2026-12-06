@@ -50,6 +50,7 @@ One `.fab` file → one import path. Nested dirs for packages.
 | `gradus:optimize` | Optimizers (SGD, decoupled AdamW, global L2 gradient clipping) |
 | `gradus:lora` | Frozen-base rank-R LoRA adapters, forward/backward kernels, merge/unmerge, wire serialization |
 | `gradus:lora_block` | Frozen-base LoRA Llama transformer block forward/backward (RMSNorm, RoPE, causal GQA, SwiGLU, tied LM head) and microbatch accumulation |
+| `gradus:lora_sft` | Multi-layer frozen-base LoRA SFT trainer (BF16 widening/transpose kernels, deterministic L-layer bank init, whole-model forward/backward/clip/AdamW) |
 | `gradus:schedule` | Warmup and cosine learning-rate schedules |
 | `gradus:parameter` | Parameter identity and traversal |
 | `gradus:nn` | Differentiable primitives, train/eval mode, and dropout |
