@@ -1,0 +1,1475 @@
++++ toml
+locale = "en"
+
++++ faber
+# Frozen-Base LoRA Transformer Block — forward, backward, and microbatch accumulation.
+#
+# Public import: import from "gradus:lora_block"
+# Depends on: gradus:dtype, gradus:shape, gradus:lora.
+#
+# Implements the Llama / SmolLM2 pre-norm transformer block with frozen base
+# weights (no dW_base, no d_norm, no d_embed compute or allocation) and
+# trainable rank-R LoRA adapters across all 7 linear projections (q, k, v, o,
+# gate, up, down):
+#   1. RMSNorm (forward + dx backward)
+#   2. Head-major [H, T, DH] RoPE (half-split HF/NEOX and consecutive-pair GGUF, forward + backward)
+#   3. Causal Grouped-Query Attention (O(H*T) saved state per layer + shared
+#      scratch [H, T, T] recompute in backward, O(H*T^2*DH) flops, write-once
+#      exact-coordinate thread loops, zero atomics)
+#   4. SwiGLU activation (forward + dgate/dup backward)
+#   5. Frozen embedding gather + tied-weight LM head (forward + dh backward)
+#   6. Composed `lora_block_forward` and `lora_block_backward_accum` (accumulating
+#      dA/dB across microbatches into `LoraBlockGrads`).
+
+import from "gradus:dtype"
+
+import from "gradus:lora"
+
+import from "gradus:shape"
+
+@ public
+union LoraBlockError {
+    @ shared
+    string message
+
+    InvalidDimension,
+    InvalidConfig,
+    InvalidTokenId
+}
+
+@ public
+union RopeLayout {
+    Half,
+    Pairs
+}
+
+@ public
+fn rope_half_layout() → RopeLayout {
+    return variant Half
+}
+
+@ public
+fn rope_pairs_layout() → RopeLayout {
+    return variant Pairs
+}
+
+fn checked_prod(list<int> dims, string label) → int ⇥ LoraBlockError {
+    do {
+        return shape.numel(dims)
+    }
+    catch err {
+        throw variant InvalidDimension { message = label }
+    }
+}
+
+fn require_dim_range(int value, int lo, int hi, string msg) → void ⇥ LoraBlockError {
+    require value ≽ lo and value ≼ hi throw variant InvalidDimension { message = msg }
+}
+
+fn require_pos_f32(f32 value, string msg) → void ⇥ LoraBlockError {
+    require dtype.finite(value) and value ≻ 0.0 ∷ f32 throw variant InvalidConfig { message = msg }
+}
+
+fn validate_block_dims(int seq_len, int hidden, int heads, int kv_heads, int head_dim, int intermediate, int rank) → void ⇥ LoraBlockError {
+    require_dim_range(seq_len, 1, 16384, "seq_len must be in [1, 16384]")
+    require_dim_range(hidden, 1, 65536, "hidden must be in [1, 65536]")
+    require_dim_range(heads, 1, 256, "heads must be in [1, 256]")
+    require_dim_range(kv_heads, 1, 256, "kv_heads must be in [1, 256]")
+    require_dim_range(head_dim, 2, 512, "head_dim must be in [2, 512]")
+    require_dim_range(intermediate, 1, 262144, "intermediate must be in [1, 262144]")
+    require_dim_range(rank, 1, 1024, "lora rank must be in [1, 1024]")
+
+    require heads % kv_heads ≡ 0 throw variant InvalidDimension { message = "heads must be divisible by kv_heads" }
+
+    require head_dim % 2 ≡ 0 throw variant InvalidDimension { message = "head_dim must be even" }
+}
+
+fn validate_block_products(int seq_len, int hidden, int heads, int kv_heads, int head_dim, int intermediate) → void ⇥ LoraBlockError {
+    let int q_dim ← checked_prod([heads, head_dim], "q_dim overflows integer range")
+    let int kv_dim ← checked_prod([kv_heads, head_dim], "kv_dim overflows integer range")
+    checked_prod([seq_len, hidden], "activation [T, D] overflows integer range")
+    checked_prod([seq_len, q_dim], "query [T, QD] overflows integer range")
+    checked_prod([seq_len, kv_dim], "kv [T, KVD] overflows integer range")
+    checked_prod([heads, seq_len, seq_len], "attention scratch [H, T, T] overflows integer range")
+    checked_prod([seq_len, intermediate], "mlp [T, F] overflows integer range")
+    checked_prod([hidden, intermediate], "mlp weight [D, F] overflows integer range")
+}
+
+# Validate transformer block dimensions and hyperparameters before kernel launch.
+@ public
+fn validate_block_config(int seq_len, int hidden, int heads, int kv_heads, int head_dim, int intermediate, int rank, f32 eps, f32 rope_theta, f32 rope_scale) → void ⇥ LoraBlockError {
+    validate_block_dims(seq_len, hidden, heads, kv_heads, head_dim, intermediate, rank)
+    require_pos_f32(eps, "rms_norm eps must be finite and positive")
+    require_pos_f32(rope_theta, "rope_theta must be finite and positive")
+    require_pos_f32(rope_scale, "rope_scale must be finite and positive")
+    validate_block_products(seq_len, hidden, heads, kv_heads, head_dim, intermediate)
+}
+
+# Validate token ids against [0, vocab) on the host before launching embed_gather_2d.
+@ public
+fn validate_token_ids(list<i32> ids, int vocab) → void ⇥ LoraBlockError {
+    require vocab ≽ 1 throw variant InvalidDimension { message = "vocab must be >= 1" }
+
+    for from ids let tid {
+        reject tid ≺ 0 or tid ≽ vocab throw variant InvalidTokenId { message = "token id out of vocab range" }
+    }
+}
+
+# -------------------------------------------------------------------------
+# Utility, head-major reshape, embedding, and tied-weight LM head kernels
+# -------------------------------------------------------------------------
+
+@ public
+kernel zero_2d<size R, size C>(mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← 0.0 ∷ f32
+    }
+}
+
+@ public
+kernel copy_2d<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← src[[r, c]]
+    }
+}
+
+@ public
+kernel transpose_2d<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [C, R]> dst) → void {
+    dst ⇇ src.transpose()
+}
+
+# Reshape [T, H*DH] -> head-major [H, T, DH].
+@ public
+kernel split_heads<size T, size H, size DH, size HD>(tensor<f32, [T, HD]> src, mut tensor<f32, [H, T, DH]> dst) → void {
+    assert H ∈ 1 … 256 panic "split_heads: invalid H"
+    assert DH ∈ 1 … 512 panic "split_heads: invalid DH"
+    assert HD ≡ H * DH panic "split_heads: HD must equal H * DH"
+
+    let i32 dh ← DH ↦ i32 ⊥ 1
+
+    for from dst at [h, t, d] thread lane {
+        let i32 col ← h * dh + d
+
+        if col ≽ 0 and col ≺ HD {
+            dst[[h, t, d]] ← src[[t, col]]
+        }
+    }
+}
+
+# Reshape head-major [H, T, DH] -> [T, H*DH].
+@ public
+kernel merge_heads<size T, size H, size DH, size HD>(tensor<f32, [H, T, DH]> src, mut tensor<f32, [T, HD]> dst) → void {
+    assert H ∈ 1 … 256 panic "merge_heads: invalid H"
+    assert DH ∈ 1 … 512 panic "merge_heads: invalid DH"
+    assert HD ≡ H * DH panic "merge_heads: HD must equal H * DH"
+
+    let i32 dh ← DH ↦ i32 ⊥ 1
+
+    for from dst at [t, col] thread lane {
+        if dh ≽ 1 and dh ≼ 512 and col ≽ 0 and col ≺ 131072 {
+            let i32 h ← col / dh
+            let i32 d ← col % dh
+
+            if h ≽ 0 and h ≺ H and d ≽ 0 and d ≺ DH {
+                dst[[t, col]] ← src[[h, t, d]]
+            }
+        }
+    }
+}
+
+# Gather frozen token embeddings [V, D] for sequence ids [T] into [T, D].
+# Out-of-range ids set row_invalid[[t]] = 1 and emit 0.0 rows without OOB reads.
+@ public
+kernel embed_gather_2d<size T, size V, size D>(tensor<f32, [V, D]> embed, tensor<i32, [T]> ids, mut tensor<f32, [T, D]> out, mut tensor<i32, [T]> row_invalid) → void {
+    assert D ∈ 1 … 65536 panic "embed_gather_2d: invalid D"
+
+    for from row_invalid at [t] thread lane {
+        let i32 tid ← ids[[t]]
+
+        if tid ≽ 0 and tid ≺ V {
+            row_invalid[[t]] ← 0
+
+            for exclusive D let d {
+                out[[t, d]] ← embed[[tid, d]]
+            }
+        }
+        else {
+            row_invalid[[t]] ← 1
+
+            for exclusive D let d {
+                out[[t, d]] ← 0.0 ∷ f32
+            }
+        }
+    }
+}
+
+# Tied-weight LM head forward: logits[T, V] = h[T, D] ⋅ w_embed[V, D]^T.
+@ public
+kernel lm_head_forward<size T, size D, size V>(tensor<f32, [T, D]> h, tensor<f32, [V, D]> w_embed, mut tensor<f32, [T, V]> logits) → void {
+    let _ wt ← w_embed.transpose()
+    logits ⇇ h ⋅ wt
+}
+
+# Frozen tied-weight LM head backward (dh only, zero d_embed compute):
+#   dh[T, D] = dlogits[T, V] ⋅ w_embed[V, D].
+@ public
+kernel lm_head_backward_dh<size T, size D, size V>(tensor<f32, [T, V]> dlogits, tensor<f32, [V, D]> w_embed, mut tensor<f32, [T, D]> dh) → void {
+    dh ⇇ dlogits ⋅ w_embed
+}
+
+# -------------------------------------------------------------------------
+# RMSNorm forward and frozen-weight dx backward
+# -------------------------------------------------------------------------
+
+@ public
+kernel rmsnorm_forward<size T, size D>(tensor<f32, [T, D]> x, tensor<f32, [D]> w, f32 eps, mut tensor<f32, [T]> rstd, mut tensor<f32, [T, D]> out) → void {
+    assert D ∈ 1 … 65536 panic "rmsnorm_forward: invalid D"
+
+    for from rstd at [t] thread lane {
+        mut f32 ss ← 0.0 ∷ f32
+
+        for exclusive D let d {
+            let f32 v ← x[[t, d]]
+            ss ← ss + v * v
+        }
+
+        let f32 inv ← 1.0 ∷ f32 / (ss / (D ↦ f32) + eps).sqrt()
+        rstd[[t]] ← inv
+
+        for exclusive D let d {
+            out[[t, d]] ← x[[t, d]] * inv * w[[d]]
+        }
+    }
+}
+
+@ public
+kernel rmsnorm_backward_dx<size T, size D>(tensor<f32, [T, D]> x, tensor<f32, [D]> w, tensor<f32, [T]> rstd, tensor<f32, [T, D]> dy, mut tensor<f32, [T, D]> dx) → void {
+    assert D ∈ 1 … 65536 panic "rmsnorm_backward_dx: invalid D"
+
+    for from rstd at [t] thread lane {
+        let f32 r ← rstd[[t]]
+        mut f32 dot ← 0.0 ∷ f32
+
+        for exclusive D let d {
+            dot ← dot + dy[[t, d]] * w[[d]] * x[[t, d]]
+        }
+
+        let f32 coeff ← r * r * dot / (D ↦ f32)
+
+        for exclusive D let d {
+            dx[[t, d]] ← r * (dy[[t, d]] * w[[d]] - coeff * x[[t, d]])
+        }
+    }
+}
+
+# -------------------------------------------------------------------------
+# Head-Major [H, T, DH] RoPE tables, forward, and backward
+# -------------------------------------------------------------------------
+
+@ public
+kernel rope_tables_2d<size T, size P>(mut tensor<f32, [T, P]> cos_tab, mut tensor<f32, [T, P]> sin_tab, f32 lntheta, f32 pos_scale) → void {
+    assert P ∈ 1 … 1024 panic "rope_tables_2d: invalid P"
+
+    let i32 span ← P ↦ i32 ⊥ 1
+
+    for from cos_tab at [t, p] thread lane {
+        let f32 freq ← (-(p ↦ f32) / (span ↦ f32) * lntheta).exp()
+        let f32 ang ← (t ↦ f32) * pos_scale * freq
+        cos_tab[[t, p]] ← ang.cos()
+        sin_tab[[t, p]] ← ang.sin()
+    }
+}
+
+# Half-split (HF/NEOX) RoPE over [H, T, DH]: sign = +1.0 forward, -1.0 backward.
+@ public
+kernel rope_half_3d<size H, size T, size DH, size P>(tensor<f32, [H, T, DH]> x, tensor<f32, [T, P]> cos_tab, tensor<f32, [T, P]> sin_tab, f32 sign, mut tensor<f32, [H, T, DH]> out) → void {
+    assert P ∈ 1 … 256 panic "rope_half_3d: invalid P"
+    assert DH ≡ 2 * P panic "rope_half_3d: DH must equal 2 * P"
+
+    let i32 hf ← P ↦ i32 ⊥ 1
+
+    for from x at [h, t, d] thread lane let v {
+        if d ≺ hf {
+            let i32 p ← d
+            let i32 mate ← d + hf
+
+            if p ≽ 0 and p ≺ P and mate ≽ 0 and mate ≺ DH {
+                let f32 c ← cos_tab[[t, p]]
+                let f32 s ← sin_tab[[t, p]] * sign
+                out[[h, t, d]] ← v * c - x[[h, t, mate]] * s
+            }
+        }
+        else {
+            let i32 p ← d - hf
+
+            if p ≽ 0 and p ≺ P and p ≺ DH {
+                let f32 c ← cos_tab[[t, p]]
+                let f32 s ← sin_tab[[t, p]] * sign
+                out[[h, t, d]] ← x[[h, t, p]] * s + v * c
+            }
+        }
+    }
+}
+
+# Consecutive-pair (GGUF Llama NORM) RoPE over [H, T, DH]: sign = +1.0 forward, -1.0 backward.
+@ public
+kernel rope_pairs_3d<size H, size T, size DH, size P>(tensor<f32, [H, T, DH]> x, tensor<f32, [T, P]> cos_tab, tensor<f32, [T, P]> sin_tab, f32 sign, mut tensor<f32, [H, T, DH]> out) → void {
+    assert P ∈ 1 … 256 panic "rope_pairs_3d: invalid P"
+    assert DH ≡ 2 * P panic "rope_pairs_3d: DH must equal 2 * P"
+
+    for from x at [h, t, d] thread lane let v {
+        let i32 p ← d / 2
+
+        if p ≽ 0 and p ≺ P {
+            let f32 c ← cos_tab[[t, p]]
+            let f32 s ← sin_tab[[t, p]] * sign
+
+            if d % 2 ≡ 0 {
+                let i32 next_d ← d + 1
+
+                if next_d ≽ 0 and next_d ≺ DH {
+                    out[[h, t, d]] ← v * c - x[[h, t, next_d]] * s
+                }
+            }
+            else {
+                let i32 prev_d ← d - 1
+
+                if prev_d ≽ 0 and prev_d ≺ DH {
+                    out[[h, t, d]] ← x[[h, t, prev_d]] * s + v * c
+                }
+            }
+        }
+    }
+}
+
+@ public
+fn rope_apply<size H, size T, size DH, size P>(tensor<f32, [H, T, DH]> x, tensor<f32, [T, P]> cos_tab, tensor<f32, [T, P]> sin_tab, RopeLayout layout, bool backward, mut tensor<f32, [H, T, DH]> out) → void {
+    let f32 sign ← backward ✓ -1.0 ∷ f32 ✗ 1.0 ∷ f32
+
+    match layout {
+        case Half {
+            rope_half_3d(x, cos_tab, sin_tab, sign, mut out)
+        }
+        case Pairs {
+            rope_pairs_3d(x, cos_tab, sin_tab, sign, mut out)
+        }
+    }
+}
+
+# -------------------------------------------------------------------------
+# Causal Grouped-Query Attention: O(H*T) saved state, write-once 3D kernels
+# -------------------------------------------------------------------------
+
+# Per-(head, query) shift-invariant causal logsumexp stats: row_max and row_logsum.
+@ public
+kernel gqa_causal_stats<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH]> q, tensor<f32, [HKV, T, DH]> k, f32 scale, i32 group, mut tensor<f32, [H, T]> row_max, mut tensor<f32, [H, T]> row_logsum) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_stats: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_stats: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_stats: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_stats: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_stats: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_stats: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_stats: group must equal H / HKV"
+
+    for from row_max at [h, i] thread lane {
+        let i32 kv_h ← h / group
+
+        if kv_h ≽ 0 and kv_h ≺ HKV {
+            mut f32 mx ← 0.0 ∷ f32
+
+            for inclusive i let j {
+                mut f32 dot ← 0.0 ∷ f32
+
+                for exclusive DH let d {
+                    dot ← dot + q[[h, i, d]] * k[[kv_h, j, d]]
+                }
+
+                let f32 s ← dot * scale
+
+                if j ≡ 0 or s ≻ mx {
+                    mx ← s
+                }
+            }
+
+            mut f32 se ← 0.0 ∷ f32
+
+            for inclusive i let j {
+                mut f32 dot ← 0.0 ∷ f32
+
+                for exclusive DH let d {
+                    dot ← dot + q[[h, i, d]] * k[[kv_h, j, d]]
+                }
+
+                se ← se + (dot * scale - mx).exp()
+            }
+
+            row_max[[h, i]] ← mx
+            row_logsum[[h, i]] ← se.ln()
+        }
+    }
+}
+
+# Materialize causal attention probabilities into shared scratch [H, T, T]
+# from saved (row_max, row_logsum). Upper triangle (j > i) is exact 0.0.
+@ public
+kernel gqa_causal_probs<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH]> q, tensor<f32, [HKV, T, DH]> k, tensor<f32, [H, T]> row_max, tensor<f32, [H, T]> row_logsum, f32 scale, i32 group, mut tensor<f32, [H, T, T]> probs) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_probs: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_probs: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_probs: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_probs: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_probs: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_probs: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_probs: group must equal H / HKV"
+
+    for from probs at [h, i, j] thread lane {
+        if j ≻ i {
+            probs[[h, i, j]] ← 0.0 ∷ f32
+        }
+        else {
+            let i32 kv_h ← h / group
+
+            if kv_h ≽ 0 and kv_h ≺ HKV {
+                mut f32 dot ← 0.0 ∷ f32
+
+                for exclusive DH let d {
+                    dot ← dot + q[[h, i, d]] * k[[kv_h, j, d]]
+                }
+
+                probs[[h, i, j]] ← (dot * scale - row_max[[h, i]] - row_logsum[[h, i]]).exp()
+            }
+        }
+    }
+}
+
+# Context projection: out[h, i, d] = sum_{j<=i} probs[h, i, j] * v[kv_h, j, d].
+@ public
+kernel gqa_causal_context<size H, size HKV, size T, size DH>(tensor<f32, [H, T, T]> probs, tensor<f32, [HKV, T, DH]> v, i32 group, mut tensor<f32, [H, T, DH]> out) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_context: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_context: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_context: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_context: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_context: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_context: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_context: group must equal H / HKV"
+
+    for from out at [h, i, d] thread lane {
+        let i32 kv_h ← h / group
+
+        if kv_h ≽ 0 and kv_h ≺ HKV {
+            mut f32 acc ← 0.0 ∷ f32
+
+            for inclusive i let j {
+                acc ← acc + probs[[h, i, j]] * v[[kv_h, j, d]]
+            }
+
+            out[[h, i, d]] ← acc
+        }
+    }
+}
+
+@ public
+fn gqa_causal_forward<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH]> q, tensor<f32, [HKV, T, DH]> k, tensor<f32, [HKV, T, DH]> v, f32 scale, mut tensor<f32, [H, T]> row_max, mut tensor<f32, [H, T]> row_logsum, mut tensor<f32, [H, T, T]> probs_scratch, mut tensor<f32, [H, T, DH]> out) → void {
+    let i32 group ← H / HKV ↦ i32 ⊥ 1
+    gqa_causal_stats(q, k, scale, group, mut row_max, mut row_logsum)
+    gqa_causal_probs(q, k, row_max, row_logsum, scale, group, mut probs_scratch)
+    gqa_causal_context(probs_scratch, v, group, mut out)
+}
+
+@ public
+kernel gqa_causal_backward_delta<size H, size T, size DH>(tensor<f32, [H, T, DH]> out, tensor<f32, [H, T, DH]> dout, mut tensor<f32, [H, T]> delta) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_backward_delta: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_backward_delta: invalid H"
+    assert DH ∈ 1 … 512 panic "gqa_causal_backward_delta: invalid DH"
+
+    for from delta at [h, i] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive DH let d {
+            acc ← acc + dout[[h, i, d]] * out[[h, i, d]]
+        }
+
+        delta[[h, i]] ← acc
+    }
+}
+
+# Recompute probs[H, T, T] and dscores[H, T, T] = probs * (dout ⋅ v^T - delta) * scale
+# into shared scratch during backward.
+@ public
+kernel gqa_causal_backward_scores<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH]> q, tensor<f32, [HKV, T, DH]> k, tensor<f32, [HKV, T, DH]> v, tensor<f32, [H, T, DH]> dout, tensor<f32, [H, T]> row_max, tensor<f32, [H, T]> row_logsum, tensor<f32, [H, T]> delta, f32 scale, i32 group, mut tensor<f32, [H, T, T]> probs, mut tensor<f32, [H, T, T]> dscores) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_backward_scores: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_backward_scores: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_backward_scores: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_backward_scores: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_backward_scores: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_backward_scores: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_backward_scores: group must equal H / HKV"
+
+    for from probs at [h, i, j] thread lane {
+        if j ≻ i {
+            probs[[h, i, j]] ← 0.0 ∷ f32
+            dscores[[h, i, j]] ← 0.0 ∷ f32
+        }
+        else {
+            let i32 kv_h ← h / group
+
+            if kv_h ≽ 0 and kv_h ≺ HKV {
+                mut f32 dot ← 0.0 ∷ f32
+                mut f32 dp ← 0.0 ∷ f32
+
+                for exclusive DH let d {
+                    dot ← dot + q[[h, i, d]] * k[[kv_h, j, d]]
+                    dp ← dp + dout[[h, i, d]] * v[[kv_h, j, d]]
+                }
+
+                let f32 p ← (dot * scale - row_max[[h, i]] - row_logsum[[h, i]]).exp()
+                probs[[h, i, j]] ← p
+                dscores[[h, i, j]] ← p * (dp - delta[[h, i]]) * scale
+            }
+        }
+    }
+}
+
+# dq[h, i, d] = sum_{j<=i} dscores[h, i, j] * k[kv_h, j, d].
+@ public
+kernel gqa_causal_backward_dq<size H, size HKV, size T, size DH>(tensor<f32, [H, T, T]> dscores, tensor<f32, [HKV, T, DH]> k, i32 group, mut tensor<f32, [H, T, DH]> dq) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_backward_dq: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_backward_dq: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_backward_dq: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_backward_dq: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_backward_dq: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_backward_dq: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_backward_dq: group must equal H / HKV"
+
+    for from dq at [h, i, d] thread lane {
+        let i32 kv_h ← h / group
+
+        if kv_h ≽ 0 and kv_h ≺ HKV {
+            mut f32 acc ← 0.0 ∷ f32
+
+            for inclusive i let j {
+                acc ← acc + dscores[[h, i, j]] * k[[kv_h, j, d]]
+            }
+
+            dq[[h, i, d]] ← acc
+        }
+    }
+}
+
+# dk[kv_h, j, d] = sum_{g, i>=j} dscores[h, i, j] * q[h, i, d]
+# dv[kv_h, j, d] = sum_{g, i>=j} probs[h, i, j] * dout[h, i, d]
+@ public
+kernel gqa_causal_backward_dkv<size H, size HKV, size T, size DH>(tensor<f32, [H, T, T]> probs, tensor<f32, [H, T, T]> dscores, tensor<f32, [H, T, DH]> q, tensor<f32, [H, T, DH]> dout, i32 group, mut tensor<f32, [HKV, T, DH]> dk, mut tensor<f32, [HKV, T, DH]> dv) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_backward_dkv: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_backward_dkv: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_backward_dkv: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_backward_dkv: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_backward_dkv: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_backward_dkv: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_backward_dkv: group must equal H / HKV"
+
+    let i32 seq_t ← T ↦ i32 ⊥ 1
+
+    for from dk at [kv_h, j, d] thread lane {
+        mut f32 acc_k ← 0.0 ∷ f32
+        mut f32 acc_v ← 0.0 ∷ f32
+
+        for exclusive group let g {
+            let i32 h ← kv_h * group + g
+
+            if h ≽ 0 and h ≺ H {
+                for range j ‥ seq_t let i {
+                    if i ≽ 0 and i ≺ T {
+                        acc_k ← acc_k + dscores[[h, i, j]] * q[[h, i, d]]
+                        acc_v ← acc_v + probs[[h, i, j]] * dout[[h, i, d]]
+                    }
+                }
+            }
+        }
+
+        dk[[kv_h, j, d]] ← acc_k
+        dv[[kv_h, j, d]] ← acc_v
+    }
+}
+
+@ public
+fn gqa_causal_backward<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH]> q, tensor<f32, [HKV, T, DH]> k, tensor<f32, [HKV, T, DH]> v, tensor<f32, [H, T, DH]> out, tensor<f32, [H, T, DH]> dout, tensor<f32, [H, T]> row_max, tensor<f32, [H, T]> row_logsum, f32 scale, mut tensor<f32, [H, T]> delta_scratch, mut tensor<f32, [H, T, T]> probs_scratch, mut tensor<f32, [H, T, T]> dscores_scratch, mut tensor<f32, [H, T, DH]> dq, mut tensor<f32, [HKV, T, DH]> dk, mut tensor<f32, [HKV, T, DH]> dv) → void {
+    let i32 group ← H / HKV ↦ i32 ⊥ 1
+    gqa_causal_backward_delta(out, dout, mut delta_scratch)
+    gqa_causal_backward_scores(q, k, v, dout, row_max, row_logsum, delta_scratch, scale, group, mut probs_scratch, mut dscores_scratch)
+    gqa_causal_backward_dq(dscores_scratch, k, group, mut dq)
+    gqa_causal_backward_dkv(probs_scratch, dscores_scratch, q, dout, group, mut dk, mut dv)
+}
+
+# -------------------------------------------------------------------------
+# SwiGLU forward and backward
+# -------------------------------------------------------------------------
+
+@ public
+kernel swiglu_forward<size T, size F>(tensor<f32, [T, F]> gate, tensor<f32, [T, F]> up, mut tensor<f32, [T, F]> out) → void {
+    for from out at [t, f] thread lane {
+        let f32 g ← gate[[t, f]]
+        let f32 sig ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-g).exp())
+        out[[t, f]] ← g * sig * up[[t, f]]
+    }
+}
+
+@ public
+kernel swiglu_backward<size T, size F>(tensor<f32, [T, F]> gate, tensor<f32, [T, F]> up, tensor<f32, [T, F]> dout, mut tensor<f32, [T, F]> dgate, mut tensor<f32, [T, F]> dup) → void {
+    for from dout at [t, f] thread lane let dy {
+        let f32 g ← gate[[t, f]]
+        let f32 u ← up[[t, f]]
+        let f32 sig ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-g).exp())
+        let f32 silu ← g * sig
+        let f32 dsilu ← sig * (1.0 ∷ f32 + g * (1.0 ∷ f32 - sig))
+        dup[[t, f]] ← dy * silu
+        dgate[[t, f]] ← dy * u * dsilu
+    }
+}
+
+# -------------------------------------------------------------------------
+# Composed Frozen-Base LoRA Transformer Block (all 7 linear projections)
+# -------------------------------------------------------------------------
+
+@ public
+class LoraBlockBase<size D, size QD, size KVD, size F> {
+    let tensor<f32, [D]> anorm
+    let tensor<f32, [D, QD]> wq
+    let tensor<f32, [D, KVD]> wk
+    let tensor<f32, [D, KVD]> wv
+    let tensor<f32, [QD, D]> wo
+    let tensor<f32, [D]> fnorm
+    let tensor<f32, [D, F]> wg
+    let tensor<f32, [D, F]> wu
+    let tensor<f32, [F, D]> wd
+}
+
+@ public
+class LoraBlockAdapters<size D, size QD, size KVD, size F, size R> {
+    mut tensor<f32, [D, R]> aq
+    mut tensor<f32, [R, QD]> bq
+    mut tensor<f32, [D, R]> ak
+    mut tensor<f32, [R, KVD]> bk
+    mut tensor<f32, [D, R]> av
+    mut tensor<f32, [R, KVD]> bv
+    mut tensor<f32, [QD, R]> ao
+    mut tensor<f32, [R, D]> bo
+    mut tensor<f32, [D, R]> ag
+    mut tensor<f32, [R, F]> bg
+    mut tensor<f32, [D, R]> au
+    mut tensor<f32, [R, F]> bu
+    mut tensor<f32, [F, R]> ad
+    mut tensor<f32, [R, D]> bd
+    let f32 scale
+}
+
+@ public
+class LoraBlockGrads<size D, size QD, size KVD, size F, size R> {
+    mut tensor<f32, [D, R]> daq
+    mut tensor<f32, [R, QD]> dbq
+    mut tensor<f32, [D, R]> dak
+    mut tensor<f32, [R, KVD]> dbk
+    mut tensor<f32, [D, R]> dav
+    mut tensor<f32, [R, KVD]> dbv
+    mut tensor<f32, [QD, R]> dao
+    mut tensor<f32, [R, D]> dbo
+    mut tensor<f32, [D, R]> dag
+    mut tensor<f32, [R, F]> dbg
+    mut tensor<f32, [D, R]> dau
+    mut tensor<f32, [R, F]> dbu
+    mut tensor<f32, [F, R]> dad
+    mut tensor<f32, [R, D]> dbd
+}
+
+@ public
+class LoraBlockSaved<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> {
+    mut tensor<f32, [T, D]> x_in
+    mut tensor<f32, [T]> rstd1
+    mut tensor<f32, [T, D]> xn1
+    mut tensor<f32, [T, R]> hq
+    mut tensor<f32, [T, R]> hk
+    mut tensor<f32, [T, R]> hv
+    mut tensor<f32, [H, T, DH]> qr
+    mut tensor<f32, [HKV, T, DH]> kr
+    mut tensor<f32, [HKV, T, DH]> v3
+    mut tensor<f32, [H, T]> row_max
+    mut tensor<f32, [H, T]> row_logsum
+    mut tensor<f32, [H, T, DH]> attn_3d
+    mut tensor<f32, [T, QD]> attn_out
+    mut tensor<f32, [T, R]> ho
+    mut tensor<f32, [T, D]> x_mid
+    mut tensor<f32, [T]> rstd2
+    mut tensor<f32, [T, D]> xn2
+    mut tensor<f32, [T, R]> hg
+    mut tensor<f32, [T, R]> hu
+    mut tensor<f32, [T, F]> gate
+    mut tensor<f32, [T, F]> up
+    mut tensor<f32, [T, F]> swiglu_out
+    mut tensor<f32, [T, R]> hd
+}
+
+@ public
+class LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> {
+    mut tensor<f32, [H, T, T]> probs
+    mut tensor<f32, [H, T, T]> dscores
+    mut tensor<f32, [T, QD]> tmp_q1
+    mut tensor<f32, [T, QD]> tmp_q2
+    mut tensor<f32, [T, QD]> tmp_q3
+    mut tensor<f32, [T, KVD]> tmp_k1
+    mut tensor<f32, [T, KVD]> tmp_k2
+    mut tensor<f32, [T, KVD]> tmp_k3
+    mut tensor<f32, [H, T, DH]> q3_a
+    mut tensor<f32, [H, T, DH]> q3_b
+    mut tensor<f32, [HKV, T, DH]> k3_a
+    mut tensor<f32, [HKV, T, DH]> k3_b
+    mut tensor<f32, [HKV, T, DH]> v3_a
+    mut tensor<f32, [T, D]> tmp_d1
+    mut tensor<f32, [T, D]> tmp_d2
+    mut tensor<f32, [T, D]> tmp_d3
+    mut tensor<f32, [T, D]> tmp_d4
+    mut tensor<f32, [T, F]> tmp_f1
+    mut tensor<f32, [T, F]> tmp_f2
+    mut tensor<f32, [T, F]> tmp_f3
+    mut tensor<f32, [T, R]> hs_buf
+    mut tensor<f32, [T, R]> dh_raw
+    mut tensor<f32, [T, R]> dh_buf
+    mut tensor<f32, [H, T]> delta_attn
+    mut tensor<f32, [T, QD]> d_attn
+    mut tensor<f32, [T, D]> d_xmid
+    mut tensor<f32, [T, D]> d_xn
+    mut tensor<f32, [T, D]> d_res
+    mut tensor<f32, [D, R]> da_d
+    mut tensor<f32, [R, QD]> db_q
+    mut tensor<f32, [R, KVD]> db_k
+    mut tensor<f32, [QD, R]> da_o
+    mut tensor<f32, [R, D]> db_d
+    mut tensor<f32, [R, F]> db_f
+    mut tensor<f32, [F, R]> da_f
+}
+
+@ public
+fn alloc_block_grads<size D, size QD, size KVD, size F, size R>() → LoraBlockGrads<size D, size QD, size KVD, size F, size R> {
+    let tensor<f32, [D, R]> daq ← tf32[D, R] {}
+    let tensor<f32, [R, QD]> dbq ← tf32[R, QD] {}
+    let tensor<f32, [D, R]> dak ← tf32[D, R] {}
+    let tensor<f32, [R, KVD]> dbk ← tf32[R, KVD] {}
+    let tensor<f32, [D, R]> dav ← tf32[D, R] {}
+    let tensor<f32, [R, KVD]> dbv ← tf32[R, KVD] {}
+    let tensor<f32, [QD, R]> dao ← tf32[QD, R] {}
+    let tensor<f32, [R, D]> dbo ← tf32[R, D] {}
+    let tensor<f32, [D, R]> dag ← tf32[D, R] {}
+    let tensor<f32, [R, F]> dbg ← tf32[R, F] {}
+    let tensor<f32, [D, R]> dau ← tf32[D, R] {}
+    let tensor<f32, [R, F]> dbu ← tf32[R, F] {}
+    let tensor<f32, [F, R]> dad ← tf32[F, R] {}
+    let tensor<f32, [R, D]> dbd ← tf32[R, D] {}
+    return LoraBlockGrads<size D, size QD, size KVD, size F, size R> { daq = daq, dbq = dbq, dak = dak, dbk = dbk, dav = dav, dbv = dbv, dao = dao, dbo = dbo, dag = dag, dbg = dbg, dau = dau, dbu = dbu, dad = dad, dbd = dbd }
+}
+
+@ public
+fn alloc_block_saved<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R>() → LoraBlockSaved<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> {
+    let tensor<f32, [T, D]> x_in ← tf32[T, D] {}
+    let tensor<f32, [T]> rstd1 ← tf32[T] {}
+    let tensor<f32, [T, D]> xn1 ← tf32[T, D] {}
+    let tensor<f32, [T, R]> hq ← tf32[T, R] {}
+    let tensor<f32, [T, R]> hk ← tf32[T, R] {}
+    let tensor<f32, [T, R]> hv ← tf32[T, R] {}
+    let tensor<f32, [H, T, DH]> qr ← tf32[H, T, DH] {}
+    let tensor<f32, [HKV, T, DH]> kr ← tf32[HKV, T, DH] {}
+    let tensor<f32, [HKV, T, DH]> v3 ← tf32[HKV, T, DH] {}
+    let tensor<f32, [H, T]> row_max ← tf32[H, T] {}
+    let tensor<f32, [H, T]> row_logsum ← tf32[H, T] {}
+    let tensor<f32, [H, T, DH]> attn_3d ← tf32[H, T, DH] {}
+    let tensor<f32, [T, QD]> attn_out ← tf32[T, QD] {}
+    let tensor<f32, [T, R]> ho ← tf32[T, R] {}
+    let tensor<f32, [T, D]> x_mid ← tf32[T, D] {}
+    let tensor<f32, [T]> rstd2 ← tf32[T] {}
+    let tensor<f32, [T, D]> xn2 ← tf32[T, D] {}
+    let tensor<f32, [T, R]> hg ← tf32[T, R] {}
+    let tensor<f32, [T, R]> hu ← tf32[T, R] {}
+    let tensor<f32, [T, F]> gate ← tf32[T, F] {}
+    let tensor<f32, [T, F]> up ← tf32[T, F] {}
+    let tensor<f32, [T, F]> swiglu_out ← tf32[T, F] {}
+    let tensor<f32, [T, R]> hd ← tf32[T, R] {}
+    return LoraBlockSaved<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> { x_in = x_in, rstd1 = rstd1, xn1 = xn1, hq = hq, hk = hk, hv = hv, qr = qr, kr = kr, v3 = v3, row_max = row_max, row_logsum = row_logsum, attn_3d = attn_3d, attn_out = attn_out, ho = ho, x_mid = x_mid, rstd2 = rstd2, xn2 = xn2, hg = hg, hu = hu, gate = gate, up = up, swiglu_out = swiglu_out, hd = hd }
+}
+
+@ public
+fn alloc_block_scratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R>() → LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> {
+    let tensor<f32, [H, T, T]> probs ← tf32[H, T, T] {}
+    let tensor<f32, [H, T, T]> dscores ← tf32[H, T, T] {}
+    let tensor<f32, [T, QD]> tmp_q1 ← tf32[T, QD] {}
+    let tensor<f32, [T, QD]> tmp_q2 ← tf32[T, QD] {}
+    let tensor<f32, [T, QD]> tmp_q3 ← tf32[T, QD] {}
+    let tensor<f32, [T, KVD]> tmp_k1 ← tf32[T, KVD] {}
+    let tensor<f32, [T, KVD]> tmp_k2 ← tf32[T, KVD] {}
+    let tensor<f32, [T, KVD]> tmp_k3 ← tf32[T, KVD] {}
+    let tensor<f32, [H, T, DH]> q3_a ← tf32[H, T, DH] {}
+    let tensor<f32, [H, T, DH]> q3_b ← tf32[H, T, DH] {}
+    let tensor<f32, [HKV, T, DH]> k3_a ← tf32[HKV, T, DH] {}
+    let tensor<f32, [HKV, T, DH]> k3_b ← tf32[HKV, T, DH] {}
+    let tensor<f32, [HKV, T, DH]> v3_a ← tf32[HKV, T, DH] {}
+    let tensor<f32, [T, D]> tmp_d1 ← tf32[T, D] {}
+    let tensor<f32, [T, D]> tmp_d2 ← tf32[T, D] {}
+    let tensor<f32, [T, D]> tmp_d3 ← tf32[T, D] {}
+    let tensor<f32, [T, D]> tmp_d4 ← tf32[T, D] {}
+    let tensor<f32, [T, F]> tmp_f1 ← tf32[T, F] {}
+    let tensor<f32, [T, F]> tmp_f2 ← tf32[T, F] {}
+    let tensor<f32, [T, F]> tmp_f3 ← tf32[T, F] {}
+    let tensor<f32, [T, R]> hs_buf ← tf32[T, R] {}
+    let tensor<f32, [T, R]> dh_raw ← tf32[T, R] {}
+    let tensor<f32, [T, R]> dh_buf ← tf32[T, R] {}
+    let tensor<f32, [H, T]> delta_attn ← tf32[H, T] {}
+    let tensor<f32, [T, QD]> d_attn ← tf32[T, QD] {}
+    let tensor<f32, [T, D]> d_xmid ← tf32[T, D] {}
+    let tensor<f32, [T, D]> d_xn ← tf32[T, D] {}
+    let tensor<f32, [T, D]> d_res ← tf32[T, D] {}
+    let tensor<f32, [D, R]> da_d ← tf32[D, R] {}
+    let tensor<f32, [R, QD]> db_q ← tf32[R, QD] {}
+    let tensor<f32, [R, KVD]> db_k ← tf32[R, KVD] {}
+    let tensor<f32, [QD, R]> da_o ← tf32[QD, R] {}
+    let tensor<f32, [R, D]> db_d ← tf32[R, D] {}
+    let tensor<f32, [R, F]> db_f ← tf32[R, F] {}
+    let tensor<f32, [F, R]> da_f ← tf32[F, R] {}
+    return LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> { probs = probs, dscores = dscores, tmp_q1 = tmp_q1, tmp_q2 = tmp_q2, tmp_q3 = tmp_q3, tmp_k1 = tmp_k1, tmp_k2 = tmp_k2, tmp_k3 = tmp_k3, q3_a = q3_a, q3_b = q3_b, k3_a = k3_a, k3_b = k3_b, v3_a = v3_a, tmp_d1 = tmp_d1, tmp_d2 = tmp_d2, tmp_d3 = tmp_d3, tmp_d4 = tmp_d4, tmp_f1 = tmp_f1, tmp_f2 = tmp_f2, tmp_f3 = tmp_f3, hs_buf = hs_buf, dh_raw = dh_raw, dh_buf = dh_buf, delta_attn = delta_attn, d_attn = d_attn, d_xmid = d_xmid, d_xn = d_xn, d_res = d_res, da_d = da_d, db_q = db_q, db_k = db_k, da_o = da_o, db_d = db_d, db_f = db_f, da_f = da_f }
+}
+
+@ public
+fn zero_block_grads<size D, size QD, size KVD, size F, size R>(mut LoraBlockGrads<size D, size QD, size KVD, size F, size R> g) → void {
+    zero_2d(mut g.daq)
+    zero_2d(mut g.dbq)
+    zero_2d(mut g.dak)
+    zero_2d(mut g.dbk)
+    zero_2d(mut g.dav)
+    zero_2d(mut g.dbv)
+    zero_2d(mut g.dao)
+    zero_2d(mut g.dbo)
+    zero_2d(mut g.dag)
+    zero_2d(mut g.dbg)
+    zero_2d(mut g.dau)
+    zero_2d(mut g.dbu)
+    zero_2d(mut g.dad)
+    zero_2d(mut g.dbd)
+}
+
+@ public
+fn lora_block_forward<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size P, size R>(tensor<f32, [T, D]> x_in, LoraBlockBase<size D, size QD, size KVD, size F> base, LoraBlockAdapters<size D, size QD, size KVD, size F, size R> adp, tensor<f32, [T, P]> cos_tab, tensor<f32, [T, P]> sin_tab, RopeLayout rope_layout, f32 rms_eps, f32 attn_scale, mut LoraBlockSaved<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> saved, mut LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> sc, mut tensor<f32, [T, D]> x_out) → void {
+    copy_2d(x_in, mut saved.x_in)
+
+    # Attention sub-block: RMSNorm -> Q/K/V LoRA -> split heads -> RoPE -> Causal GQA -> merge -> O LoRA -> Residual
+    rmsnorm_forward(x_in, base.anorm, rms_eps, mut saved.rstd1, mut saved.xn1)
+    lora.lora_linear_forward(saved.xn1, base.wq, adp.aq, adp.bq, adp.scale, mut sc.tmp_q1, mut saved.hq, mut sc.tmp_q2, mut sc.tmp_q3)
+    split_heads(sc.tmp_q3, mut sc.q3_a)
+    rope_apply(sc.q3_a, cos_tab, sin_tab, rope_layout, false, mut saved.qr)
+
+    lora.lora_linear_forward(saved.xn1, base.wk, adp.ak, adp.bk, adp.scale, mut sc.tmp_k1, mut saved.hk, mut sc.tmp_k2, mut sc.tmp_k3)
+    split_heads(sc.tmp_k3, mut sc.k3_a)
+    rope_apply(sc.k3_a, cos_tab, sin_tab, rope_layout, false, mut saved.kr)
+
+    lora.lora_linear_forward(saved.xn1, base.wv, adp.av, adp.bv, adp.scale, mut sc.tmp_k1, mut saved.hv, mut sc.tmp_k2, mut sc.tmp_k3)
+    split_heads(sc.tmp_k3, mut saved.v3)
+
+    gqa_causal_forward(saved.qr, saved.kr, saved.v3, attn_scale, mut saved.row_max, mut saved.row_logsum, mut sc.probs, mut saved.attn_3d)
+    merge_heads(saved.attn_3d, mut saved.attn_out)
+
+    lora.lora_linear_forward(saved.attn_out, base.wo, adp.ao, adp.bo, adp.scale, mut sc.tmp_d1, mut saved.ho, mut sc.tmp_d2, mut sc.tmp_d3)
+    lora.add_2d(saved.x_in, sc.tmp_d3, mut saved.x_mid)
+
+    # MLP sub-block: RMSNorm -> Gate/Up LoRA -> SwiGLU -> Down LoRA -> Residual
+    rmsnorm_forward(saved.x_mid, base.fnorm, rms_eps, mut saved.rstd2, mut saved.xn2)
+    lora.lora_linear_forward(saved.xn2, base.wg, adp.ag, adp.bg, adp.scale, mut sc.tmp_f1, mut saved.hg, mut sc.tmp_f2, mut saved.gate)
+    lora.lora_linear_forward(saved.xn2, base.wu, adp.au, adp.bu, adp.scale, mut sc.tmp_f1, mut saved.hu, mut sc.tmp_f2, mut saved.up)
+    swiglu_forward(saved.gate, saved.up, mut saved.swiglu_out)
+    lora.lora_linear_forward(saved.swiglu_out, base.wd, adp.ad, adp.bd, adp.scale, mut sc.tmp_d1, mut saved.hd, mut sc.tmp_d2, mut sc.tmp_d3)
+    lora.add_2d(saved.x_mid, sc.tmp_d3, mut x_out)
+}
+
+fn lora_block_backward_mlp<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R>(tensor<f32, [T, D]> d_xout, LoraBlockBase<size D, size QD, size KVD, size F> base, LoraBlockAdapters<size D, size QD, size KVD, size F, size R> adp, LoraBlockSaved<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> saved, mut LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> sc, mut LoraBlockGrads<size D, size QD, size KVD, size F, size R> grads) → void {
+    # Down projection backward (accumulates dA_d, dB_d)
+    lora.lora_linear_backward(saved.swiglu_out, saved.hd, base.wd, adp.ad, adp.bd, d_xout, adp.scale, mut sc.hs_buf, mut sc.dh_raw, mut sc.dh_buf, mut sc.tmp_f1, mut sc.tmp_f2, mut sc.tmp_f3, mut sc.da_f, mut sc.db_d)
+    lora.accum_2d_inplace(sc.da_f, mut grads.dad)
+    lora.accum_2d_inplace(sc.db_d, mut grads.dbd)
+
+    # SwiGLU backward -> d_gate in tmp_f1, d_up in tmp_f2
+    swiglu_backward(saved.gate, saved.up, sc.tmp_f3, mut sc.tmp_f1, mut sc.tmp_f2)
+
+    # Gate projection backward -> d_xn2 part 1 in tmp_d3
+    lora.lora_linear_backward(saved.xn2, saved.hg, base.wg, adp.ag, adp.bg, sc.tmp_f1, adp.scale, mut sc.hs_buf, mut sc.dh_raw, mut sc.dh_buf, mut sc.tmp_d1, mut sc.tmp_d2, mut sc.tmp_d3, mut sc.da_d, mut sc.db_f)
+    lora.accum_2d_inplace(sc.da_d, mut grads.dag)
+    lora.accum_2d_inplace(sc.db_f, mut grads.dbg)
+
+    # Up projection backward -> d_xn2 part 2 in tmp_d4, sum into d_xn
+    lora.lora_linear_backward(saved.xn2, saved.hu, base.wu, adp.au, adp.bu, sc.tmp_f2, adp.scale, mut sc.hs_buf, mut sc.dh_raw, mut sc.dh_buf, mut sc.tmp_d1, mut sc.tmp_d2, mut sc.tmp_d4, mut sc.da_d, mut sc.db_f)
+    lora.accum_2d_inplace(sc.da_d, mut grads.dau)
+    lora.accum_2d_inplace(sc.db_f, mut grads.dbu)
+    lora.add_2d(sc.tmp_d3, sc.tmp_d4, mut sc.d_xn)
+
+    # RMSNorm2 backward + residual skip -> d_xmid
+    rmsnorm_backward_dx(saved.x_mid, base.fnorm, saved.rstd2, sc.d_xn, mut sc.d_res)
+    lora.add_2d(d_xout, sc.d_res, mut sc.d_xmid)
+}
+
+# Frozen-base LoRA block backward: computes d_xin and accumulates dA/dB for all
+# 7 projections into `grads` (enabling exact multi-microbatch gradient accumulation).
+@ public
+fn lora_block_backward_accum<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size P, size R>(tensor<f32, [T, D]> d_xout, LoraBlockBase<size D, size QD, size KVD, size F> base, LoraBlockAdapters<size D, size QD, size KVD, size F, size R> adp, tensor<f32, [T, P]> cos_tab, tensor<f32, [T, P]> sin_tab, RopeLayout rope_layout, f32 attn_scale, LoraBlockSaved<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> saved, mut LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> sc, mut LoraBlockGrads<size D, size QD, size KVD, size F, size R> grads, mut tensor<f32, [T, D]> d_xin) → void {
+    lora_block_backward_mlp(d_xout, base, adp, saved, mut sc, mut grads)
+
+    # Output projection backward -> d_attn -> split heads into q3_a
+    lora.lora_linear_backward(saved.attn_out, saved.ho, base.wo, adp.ao, adp.bo, sc.d_xmid, adp.scale, mut sc.hs_buf, mut sc.dh_raw, mut sc.dh_buf, mut sc.tmp_q1, mut sc.tmp_q2, mut sc.d_attn, mut sc.da_o, mut sc.db_d)
+    lora.accum_2d_inplace(sc.da_o, mut grads.dao)
+    lora.accum_2d_inplace(sc.db_d, mut grads.dbo)
+    split_heads(sc.d_attn, mut sc.q3_a)
+
+    # Causal GQA backward -> dq in q3_b, dk in k3_a, dv in v3_a
+    gqa_causal_backward(saved.qr, saved.kr, saved.v3, saved.attn_3d, sc.q3_a, saved.row_max, saved.row_logsum, attn_scale, mut sc.delta_attn, mut sc.probs, mut sc.dscores, mut sc.q3_b, mut sc.k3_a, mut sc.v3_a)
+
+    # RoPE backward on dq (q3_b -> q3_a -> merge to tmp_q3) and dk (k3_a -> k3_b -> merge to tmp_k3)
+    rope_apply(sc.q3_b, cos_tab, sin_tab, rope_layout, true, mut sc.q3_a)
+    merge_heads(sc.q3_a, mut sc.tmp_q3)
+
+    rope_apply(sc.k3_a, cos_tab, sin_tab, rope_layout, true, mut sc.k3_b)
+    merge_heads(sc.k3_b, mut sc.tmp_k3)
+
+    # Q, K, V projection backwards -> sum into d_xn
+    lora.lora_linear_backward(saved.xn1, saved.hq, base.wq, adp.aq, adp.bq, sc.tmp_q3, adp.scale, mut sc.hs_buf, mut sc.dh_raw, mut sc.dh_buf, mut sc.tmp_d1, mut sc.tmp_d2, mut sc.d_xn, mut sc.da_d, mut sc.db_q)
+    lora.accum_2d_inplace(sc.da_d, mut grads.daq)
+    lora.accum_2d_inplace(sc.db_q, mut grads.dbq)
+
+    lora.lora_linear_backward(saved.xn1, saved.hk, base.wk, adp.ak, adp.bk, sc.tmp_k3, adp.scale, mut sc.hs_buf, mut sc.dh_raw, mut sc.dh_buf, mut sc.tmp_d1, mut sc.tmp_d2, mut sc.tmp_d3, mut sc.da_d, mut sc.db_k)
+    lora.accum_2d_inplace(sc.da_d, mut grads.dak)
+    lora.accum_2d_inplace(sc.db_k, mut grads.dbk)
+    lora.accum_2d_inplace(sc.tmp_d3, mut sc.d_xn)
+
+    merge_heads(sc.v3_a, mut sc.tmp_k3)
+    lora.lora_linear_backward(saved.xn1, saved.hv, base.wv, adp.av, adp.bv, sc.tmp_k3, adp.scale, mut sc.hs_buf, mut sc.dh_raw, mut sc.dh_buf, mut sc.tmp_d1, mut sc.tmp_d2, mut sc.tmp_d3, mut sc.da_d, mut sc.db_k)
+    lora.accum_2d_inplace(sc.da_d, mut grads.dav)
+    lora.accum_2d_inplace(sc.db_k, mut grads.dbv)
+    lora.accum_2d_inplace(sc.tmp_d3, mut sc.d_xn)
+
+    # RMSNorm1 backward + residual skip -> d_xin
+    rmsnorm_backward_dx(saved.x_in, base.anorm, saved.rstd1, sc.d_xn, mut sc.d_res)
+    lora.add_2d(sc.d_xmid, sc.d_res, mut d_xin)
+}
+
++++ faber test
+import from "gradus:lora_block"
+
+test "rmsnorm_backward_dx matches central finite differences" {
+    let tf32[2, 4] x ← [[0.5, -0.75, 1.25, -0.25], [-0.5, 0.25, -1.0, 0.75]] ↦ tf32[2, 4]
+    let tf32[4] w ← [1.1, 0.9, 1.2, 0.8] ↦ tf32[4]
+    let tf32[2, 4] dy ← [[0.5, -1.0, 0.25, 0.75], [-0.25, 0.5, -0.75, 1.0]] ↦ tf32[2, 4]
+    let f32 eps ← 0.00001 ∷ f32
+
+    mut tf32[2] rstd ← tf32[2] {}
+    mut tf32[2, 4] out ← tf32[2, 4] {}
+    mut tf32[2, 4] dx ← tf32[2, 4] {}
+    lora_block.rmsnorm_forward(x, w, eps, mut rstd, mut out)
+    lora_block.rmsnorm_backward_dx(x, w, rstd, dy, mut dx)
+
+    let list<f32> dx_f ↤ dx
+    let list<f32> dy_f ↤ dy
+    let f32 h ← 0.001 ∷ f32
+
+    let tf32[2, 4] xp0 ← [[0.5, -0.75, 1.251, -0.25], [-0.5, 0.25, -1.0, 0.75]] ↦ tf32[2, 4]
+    let tf32[2, 4] xm0 ← [[0.5, -0.75, 1.249, -0.25], [-0.5, 0.25, -1.0, 0.75]] ↦ tf32[2, 4]
+    mut tf32[2, 4] op ← tf32[2, 4] {}
+    mut tf32[2, 4] om ← tf32[2, 4] {}
+    lora_block.rmsnorm_forward(xp0, w, eps, mut rstd, mut op)
+    lora_block.rmsnorm_forward(xm0, w, eps, mut rstd, mut om)
+    let list<f32> op_f ↤ op
+    let list<f32> om_f ↤ om
+    mut f32 diff0 ← 0.0 ∷ f32
+
+    for exclusive 8 let i {
+        diff0 ← diff0 + (op_f[i] - om_f[i]) * dy_f[i]
+    }
+
+    assert dx_f[2].approx(diff0 / (2.0 ∷ f32 * h), 0.001 ∷ f32)
+
+    let tf32[2, 4] xp1 ← [[0.5, -0.75, 1.25, -0.25], [-0.5, 0.251, -1.0, 0.75]] ↦ tf32[2, 4]
+    let tf32[2, 4] xm1 ← [[0.5, -0.75, 1.25, -0.25], [-0.5, 0.249, -1.0, 0.75]] ↦ tf32[2, 4]
+    lora_block.rmsnorm_forward(xp1, w, eps, mut rstd, mut op)
+    lora_block.rmsnorm_forward(xm1, w, eps, mut rstd, mut om)
+    let list<f32> op1_f ↤ op
+    let list<f32> om1_f ↤ om
+    mut f32 diff1 ← 0.0 ∷ f32
+
+    for exclusive 8 let i {
+        diff1 ← diff1 + (op1_f[i] - om1_f[i]) * dy_f[i]
+    }
+
+    assert dx_f[5].approx(diff1 / (2.0 ∷ f32 * h), 0.001 ∷ f32)
+}
+
+test "rope half and pairs backward are exact transposes of forward" {
+    let tf32[3, 8] x2 ← [[0.5, -0.25, 0.75, 0.125, -0.5, 0.25, -0.75, 1.0], [0.25, 0.5, -0.5, 0.75, 0.125, -0.25, 0.5, -0.125], [-0.75, 0.125, 0.25, -0.5, 0.75, 0.5, -0.25, 0.25]] ↦ tf32[3, 8]
+    mut tf32[2, 3, 4] x ← tf32[2, 3, 4] {}
+    lora_block.split_heads(x2, mut x)
+    mut tf32[3, 2] cos_t ← tf32[3, 2] {}
+    mut tf32[3, 2] sin_t ← tf32[3, 2] {}
+    let f32 lntheta ← 9.2103404 ∷ f32
+    lora_block.rope_tables_2d(mut cos_t, mut sin_t, lntheta, 1.0 ∷ f32)
+
+    mut tf32[2, 3, 4] y ← tf32[2, 3, 4] {}
+    mut tf32[2, 3, 4] rec ← tf32[2, 3, 4] {}
+    mut tf32[3, 8] rec2 ← tf32[3, 8] {}
+    let list<f32> x_f ↤ x2
+
+    lora_block.rope_apply(x, cos_t, sin_t, lora_block.rope_half_layout(), false, mut y)
+    lora_block.rope_apply(y, cos_t, sin_t, lora_block.rope_half_layout(), true, mut rec)
+    lora_block.merge_heads(rec, mut rec2)
+    let list<f32> rec_h ↤ rec2
+
+    for exclusive 24 let i {
+        assert rec_h[i].approx(x_f[i], 0.0001 ∷ f32)
+    }
+
+    lora_block.rope_apply(x, cos_t, sin_t, lora_block.rope_pairs_layout(), false, mut y)
+    lora_block.rope_apply(y, cos_t, sin_t, lora_block.rope_pairs_layout(), true, mut rec)
+    lora_block.merge_heads(rec, mut rec2)
+    let list<f32> rec_p ↤ rec2
+
+    for exclusive 24 let i {
+        assert rec_p[i].approx(x_f[i], 0.0001 ∷ f32)
+    }
+}
+
+test "swiglu_backward matches central finite differences on dgate and dup" {
+    let tf32[2, 3] gate ← [[0.5, -1.25, 0.75], [-0.25, 1.5, -0.5]] ↦ tf32[2, 3]
+    let tf32[2, 3] up ← [[1.0, -0.5, 0.25], [0.75, -1.25, 0.5]] ↦ tf32[2, 3]
+    let tf32[2, 3] dout ← [[0.5, 1.0, -0.75], [-0.5, 0.25, 1.25]] ↦ tf32[2, 3]
+
+    mut tf32[2, 3] dgate ← tf32[2, 3] {}
+    mut tf32[2, 3] dup ← tf32[2, 3] {}
+    lora_block.swiglu_backward(gate, up, dout, mut dgate, mut dup)
+
+    let list<f32> dg_f ↤ dgate
+    let list<f32> du_f ↤ dup
+    let list<f32> dy_f ↤ dout
+    let f32 h ← 0.001 ∷ f32
+
+    let tf32[2, 3] gp ← [[0.5, -1.249, 0.75], [-0.25, 1.5, -0.5]] ↦ tf32[2, 3]
+    let tf32[2, 3] gm ← [[0.5, -1.251, 0.75], [-0.25, 1.5, -0.5]] ↦ tf32[2, 3]
+    mut tf32[2, 3] op ← tf32[2, 3] {}
+    mut tf32[2, 3] om ← tf32[2, 3] {}
+    lora_block.swiglu_forward(gp, up, mut op)
+    lora_block.swiglu_forward(gm, up, mut om)
+    let list<f32> op_f ↤ op
+    let list<f32> om_f ↤ om
+    mut f32 diff_g ← 0.0 ∷ f32
+
+    for exclusive 6 let i {
+        diff_g ← diff_g + (op_f[i] - om_f[i]) * dy_f[i]
+    }
+
+    assert dg_f[1].approx(diff_g / (2.0 ∷ f32 * h), 0.001 ∷ f32)
+
+    let tf32[2, 3] up_p ← [[1.0, -0.5, 0.25], [0.75, -1.249, 0.5]] ↦ tf32[2, 3]
+    let tf32[2, 3] up_m ← [[1.0, -0.5, 0.25], [0.75, -1.251, 0.5]] ↦ tf32[2, 3]
+    lora_block.swiglu_forward(gate, up_p, mut op)
+    lora_block.swiglu_forward(gate, up_m, mut om)
+    let list<f32> up_f ↤ op
+    let list<f32> um_f ↤ om
+    mut f32 diff_u ← 0.0 ∷ f32
+
+    for exclusive 6 let i {
+        diff_u ← diff_u + (up_f[i] - um_f[i]) * dy_f[i]
+    }
+
+    assert du_f[4].approx(diff_u / (2.0 ∷ f32 * h), 0.001 ∷ f32)
+}
+
+test "gqa_causal_backward matches central finite differences across grouped heads" {
+    # T=3, H=4, HKV=2 (group=2), DH=2
+    let tf32[3, 8] q2 ← [[0.5, -0.25, 0.75, 0.125, -0.5, 0.25, 0.5, -0.75], [0.25, 0.5, -0.25, 0.75, 0.5, -0.5, -0.25, 0.25], [-0.5, 0.75, 0.25, -0.5, 0.25, 0.5, 0.75, -0.25]] ↦ tf32[3, 8]
+    let tf32[3, 4] k2 ← [[0.25, -0.5, 0.75, 0.25], [-0.5, 0.5, -0.25, 0.5], [0.75, 0.25, 0.5, -0.75]] ↦ tf32[3, 4]
+    let tf32[3, 4] v2 ← [[0.5, 0.25, -0.5, 0.75], [-0.25, 0.75, 0.25, -0.5], [0.75, -0.5, 0.5, 0.25]] ↦ tf32[3, 4]
+    let tf32[3, 8] dy2 ← [[1.0, -0.5, 0.25, 0.75, -0.5, 0.5, 0.25, -1.0], [-0.25, 0.5, -0.75, 0.25, 0.75, -0.25, 0.5, 0.25], [0.5, -0.25, 0.75, -0.5, 0.25, 0.75, -0.5, 0.5]] ↦ tf32[3, 8]
+    let f32 scale ← 0.70710678 ∷ f32
+
+    mut tf32[4, 3, 2] q ← tf32[4, 3, 2] {}
+    mut tf32[2, 3, 2] k ← tf32[2, 3, 2] {}
+    mut tf32[2, 3, 2] v ← tf32[2, 3, 2] {}
+    mut tf32[4, 3, 2] dout ← tf32[4, 3, 2] {}
+    lora_block.split_heads(q2, mut q)
+    lora_block.split_heads(k2, mut k)
+    lora_block.split_heads(v2, mut v)
+    lora_block.split_heads(dy2, mut dout)
+
+    mut tf32[4, 3] rmax ← tf32[4, 3] {}
+    mut tf32[4, 3] rlse ← tf32[4, 3] {}
+    mut tf32[4, 3, 3] probs ← tf32[4, 3, 3] {}
+    mut tf32[4, 3, 3] dscores ← tf32[4, 3, 3] {}
+    mut tf32[4, 3, 2] out ← tf32[4, 3, 2] {}
+    lora_block.gqa_causal_forward(q, k, v, scale, mut rmax, mut rlse, mut probs, mut out)
+
+    mut tf32[4, 3] delta ← tf32[4, 3] {}
+    mut tf32[4, 3, 2] dq ← tf32[4, 3, 2] {}
+    mut tf32[2, 3, 2] dk ← tf32[2, 3, 2] {}
+    mut tf32[2, 3, 2] dv ← tf32[2, 3, 2] {}
+    lora_block.gqa_causal_backward(q, k, v, out, dout, rmax, rlse, scale, mut delta, mut probs, mut dscores, mut dq, mut dk, mut dv)
+
+    mut tf32[3, 8] dq2 ← tf32[3, 8] {}
+    mut tf32[3, 4] dk2 ← tf32[3, 4] {}
+    mut tf32[3, 4] dv2 ← tf32[3, 4] {}
+    lora_block.merge_heads(dq, mut dq2)
+    lora_block.merge_heads(dk, mut dk2)
+    lora_block.merge_heads(dv, mut dv2)
+    let list<f32> dq_f ↤ dq2
+    let list<f32> dk_f ↤ dk2
+    let list<f32> dv_f ↤ dv2
+    let list<f32> dy_f ↤ dy2
+    let f32 h ← 0.001 ∷ f32
+
+    # Central FD on q[2, 5] (index 21)
+    let tf32[3, 8] qp2 ← [[0.5, -0.25, 0.75, 0.125, -0.5, 0.25, 0.5, -0.75], [0.25, 0.5, -0.25, 0.75, 0.5, -0.5, -0.25, 0.25], [-0.5, 0.75, 0.25, -0.5, 0.25, 0.501, 0.75, -0.25]] ↦ tf32[3, 8]
+    let tf32[3, 8] qm2 ← [[0.5, -0.25, 0.75, 0.125, -0.5, 0.25, 0.5, -0.75], [0.25, 0.5, -0.25, 0.75, 0.5, -0.5, -0.25, 0.25], [-0.5, 0.75, 0.25, -0.5, 0.25, 0.499, 0.75, -0.25]] ↦ tf32[3, 8]
+    mut tf32[4, 3, 2] qp ← tf32[4, 3, 2] {}
+    mut tf32[4, 3, 2] qm ← tf32[4, 3, 2] {}
+    mut tf32[4, 3, 2] op ← tf32[4, 3, 2] {}
+    mut tf32[4, 3, 2] om ← tf32[4, 3, 2] {}
+    mut tf32[3, 8] op2 ← tf32[3, 8] {}
+    mut tf32[3, 8] om2 ← tf32[3, 8] {}
+    lora_block.split_heads(qp2, mut qp)
+    lora_block.split_heads(qm2, mut qm)
+    lora_block.gqa_causal_forward(qp, k, v, scale, mut rmax, mut rlse, mut probs, mut op)
+    lora_block.gqa_causal_forward(qm, k, v, scale, mut rmax, mut rlse, mut probs, mut om)
+    lora_block.merge_heads(op, mut op2)
+    lora_block.merge_heads(om, mut om2)
+    let list<f32> qp_f ↤ op2
+    let list<f32> qm_f ↤ om2
+    mut f32 diff_q ← 0.0 ∷ f32
+
+    for exclusive 24 let i {
+        diff_q ← diff_q + (qp_f[i] - qm_f[i]) * dy_f[i]
+    }
+
+    assert dq_f[21].approx(diff_q / (2.0 ∷ f32 * h), 0.002 ∷ f32)
+
+    # Central FD on k[0, 2] (index 2, kv_head 1 shared by q_heads 2 and 3)
+    let tf32[3, 4] kp2 ← [[0.25, -0.5, 0.751, 0.25], [-0.5, 0.5, -0.25, 0.5], [0.75, 0.25, 0.5, -0.75]] ↦ tf32[3, 4]
+    let tf32[3, 4] km2 ← [[0.25, -0.5, 0.749, 0.25], [-0.5, 0.5, -0.25, 0.5], [0.75, 0.25, 0.5, -0.75]] ↦ tf32[3, 4]
+    mut tf32[2, 3, 2] kp ← tf32[2, 3, 2] {}
+    mut tf32[2, 3, 2] km ← tf32[2, 3, 2] {}
+    lora_block.split_heads(kp2, mut kp)
+    lora_block.split_heads(km2, mut km)
+    lora_block.gqa_causal_forward(q, kp, v, scale, mut rmax, mut rlse, mut probs, mut op)
+    lora_block.gqa_causal_forward(q, km, v, scale, mut rmax, mut rlse, mut probs, mut om)
+    lora_block.merge_heads(op, mut op2)
+    lora_block.merge_heads(om, mut om2)
+    let list<f32> kp_f ↤ op2
+    let list<f32> km_f ↤ om2
+    mut f32 diff_k ← 0.0 ∷ f32
+
+    for exclusive 24 let i {
+        diff_k ← diff_k + (kp_f[i] - km_f[i]) * dy_f[i]
+    }
+
+    assert dk_f[2].approx(diff_k / (2.0 ∷ f32 * h), 0.002 ∷ f32)
+
+    # Central FD on v[1, 1] (index 5, kv_head 0 shared by q_heads 0 and 1)
+    let tf32[3, 4] vp2 ← [[0.5, 0.25, -0.5, 0.75], [-0.25, 0.751, 0.25, -0.5], [0.75, -0.5, 0.5, 0.25]] ↦ tf32[3, 4]
+    let tf32[3, 4] vm2 ← [[0.5, 0.25, -0.5, 0.75], [-0.25, 0.749, 0.25, -0.5], [0.75, -0.5, 0.5, 0.25]] ↦ tf32[3, 4]
+    lora_block.split_heads(vp2, mut kp)
+    lora_block.split_heads(vm2, mut km)
+    lora_block.gqa_causal_forward(q, k, kp, scale, mut rmax, mut rlse, mut probs, mut op)
+    lora_block.gqa_causal_forward(q, k, km, scale, mut rmax, mut rlse, mut probs, mut om)
+    lora_block.merge_heads(op, mut op2)
+    lora_block.merge_heads(om, mut om2)
+    let list<f32> vp_f ↤ op2
+    let list<f32> vm_f ↤ om2
+    mut f32 diff_v ← 0.0 ∷ f32
+
+    for exclusive 24 let i {
+        diff_v ← diff_v + (vp_f[i] - vm_f[i]) * dy_f[i]
+    }
+
+    assert dv_f[5].approx(diff_v / (2.0 ∷ f32 * h), 0.002 ∷ f32)
+}
+
+test "embed_gather_2d and lm_head_backward_dh match central FD and flag invalid ids" {
+    let tf32[4, 2] embed ← [[0.5, -0.25], [-0.5, 0.75], [0.25, 0.5], [-0.75, -0.5]] ↦ tf32[4, 2]
+    let tensor<i32, [3]> ids ← [2, 0, 9] ↦ tensor<i32, [3]>
+    mut tf32[3, 2] gathered ← tf32[3, 2] {}
+    mut tensor<i32, [3]> rinv ← tensor<i32, [3]> {}
+    lora_block.embed_gather_2d(embed, ids, mut gathered, mut rinv)
+    let list<f32> g_f ↤ gathered
+    let list<i32> inv_f ↤ rinv
+    assert inv_f[0] ≡ 0 and inv_f[1] ≡ 0 and inv_f[2] ≡ 1
+    assert g_f[0].approx(0.25 ∷ f32, 0.00001 ∷ f32) and g_f[1].approx(0.5 ∷ f32, 0.00001 ∷ f32)
+    assert g_f[4] ≡ 0.0 ∷ f32 and g_f[5] ≡ 0.0 ∷ f32
+
+    let _ bad_ids ← trap { lora_block.validate_token_ids([0, 2, 4], 4) }
+    match bad_ids {
+        case returned let ? { assert false }
+        case thrown let ? { }
+    }
+
+    let tf32[2, 2] h ← [[0.5, -0.25], [-0.75, 0.5]] ↦ tf32[2, 2]
+    let tf32[2, 4] dlogits ← [[1.0, -0.5, 0.25, 0.5], [-0.25, 0.75, -0.5, 0.25]] ↦ tf32[2, 4]
+    mut tf32[2, 4] logits ← tf32[2, 4] {}
+    mut tf32[2, 2] dh ← tf32[2, 2] {}
+    lora_block.lm_head_forward(h, embed, mut logits)
+    lora_block.lm_head_backward_dh(dlogits, embed, mut dh)
+
+    let list<f32> dh_f ↤ dh
+    let list<f32> dl_f ↤ dlogits
+    let f32 eps ← 0.001 ∷ f32
+    let tf32[2, 2] hp ← [[0.5, -0.249], [-0.75, 0.5]] ↦ tf32[2, 2]
+    let tf32[2, 2] hm ← [[0.5, -0.251], [-0.75, 0.5]] ↦ tf32[2, 2]
+    mut tf32[2, 4] lp ← tf32[2, 4] {}
+    mut tf32[2, 4] lm ← tf32[2, 4] {}
+    lora_block.lm_head_forward(hp, embed, mut lp)
+    lora_block.lm_head_forward(hm, embed, mut lm)
+    let list<f32> lp_f ↤ lp
+    let list<f32> lm_f ↤ lm
+    mut f32 diff ← 0.0 ∷ f32
+
+    for exclusive 8 let i {
+        diff ← diff + (lp_f[i] - lm_f[i]) * dl_f[i]
+    }
+
+    assert dh_f[1].approx(diff / (2.0 ∷ f32 * eps), 0.001 ∷ f32)
+}
+
+test "validate_block_config accepts SmolLM2 geometry and fails closed on invalid inputs" {
+    let _ ok_res ← trap {
+        lora_block.validate_block_config(1024, 576, 9, 3, 64, 1536, 8, 0.00001 ∷ f32, 100000.0 ∷ f32, 1.0 ∷ f32)
+    }
+    match ok_res {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+
+    # Heads not divisible by kv_heads
+    let _ bad_gqa ← trap {
+        lora_block.validate_block_config(16, 64, 5, 2, 16, 128, 4, 0.00001 ∷ f32, 10000.0 ∷ f32, 1.0 ∷ f32)
+    }
+    match bad_gqa {
+        case returned let ? { assert false }
+        case thrown let ? { }
+    }
+
+    # Odd head_dim
+    let _ bad_dh ← trap {
+        lora_block.validate_block_config(16, 64, 4, 2, 15, 128, 4, 0.00001 ∷ f32, 10000.0 ∷ f32, 1.0 ∷ f32)
+    }
+    match bad_dh {
+        case returned let ? { assert false }
+        case thrown let ? { }
+    }
+
+    # Non-positive eps
+    let _ bad_eps ← trap {
+        lora_block.validate_block_config(16, 64, 4, 2, 16, 128, 4, 0.0 ∷ f32, 10000.0 ∷ f32, 1.0 ∷ f32)
+    }
+    match bad_eps {
+        case returned let ? { assert false }
+        case thrown let ? { }
+    }
+}
+
+fn dot_f32_lists(list<f32> a, list<f32> b) → f32 {
+    mut f32 acc ← 0.0 ∷ f32
+
+    for exclusive a.length() let i {
+        acc ← acc + a[i] * b[i]
+    }
+
+    return acc
+}
+
+fn make_test_base() → lora_block.LoraBlockBase<size 4, size 4, size 2, size 6> {
+    return lora_block.LoraBlockBase<size 4, size 4, size 2, size 6> {
+        anorm = [1.0, 0.9, 1.1, 0.95] ↦ tf32[4],
+        wq = [[0.2, -0.1, 0.15, 0.05], [-0.15, 0.25, -0.05, 0.1], [0.1, 0.05, -0.2, 0.15], [-0.05, 0.15, 0.1, -0.2]] ↦ tf32[4, 4],
+        wk = [[0.15, -0.1], [-0.2, 0.15], [0.1, 0.2], [-0.15, -0.05]] ↦ tf32[4, 2],
+        wv = [[-0.1, 0.2], [0.15, -0.15], [0.2, 0.05], [-0.05, 0.15]] ↦ tf32[4, 2],
+        wo = [[0.2, 0.05, -0.1, 0.15], [-0.1, 0.2, 0.15, -0.05], [0.15, -0.15, 0.2, 0.1], [-0.05, 0.1, -0.15, 0.2]] ↦ tf32[4, 4],
+        fnorm = [0.95, 1.05, 0.9, 1.1] ↦ tf32[4],
+        wg = [[0.15, -0.1, 0.2, -0.05, 0.1, 0.05], [-0.1, 0.15, -0.05, 0.2, -0.15, 0.1], [0.05, 0.2, -0.15, 0.1, 0.15, -0.1], [-0.2, 0.05, 0.1, -0.15, 0.05, 0.2]] ↦ tf32[4, 6],
+        wu = [[-0.1, 0.2, -0.05, 0.15, -0.1, 0.15], [0.15, -0.05, 0.2, -0.1, 0.05, -0.15], [0.2, -0.15, 0.1, 0.05, -0.2, 0.1], [-0.05, 0.1, -0.15, 0.2, 0.15, -0.05]] ↦ tf32[4, 6],
+        wd = [[0.15, -0.1, 0.05, 0.2], [-0.1, 0.2, -0.15, 0.05], [0.2, -0.05, 0.15, -0.1], [-0.05, 0.15, -0.2, 0.1], [0.1, -0.15, 0.2, -0.05], [-0.15, 0.1, 0.05, 0.15]] ↦ tf32[6, 4]
+    }
+}
+
+fn make_test_adapters() → lora_block.LoraBlockAdapters<size 4, size 4, size 2, size 6, size 2> {
+    return lora_block.LoraBlockAdapters<size 4, size 4, size 2, size 6, size 2> {
+        aq = [[0.2, -0.15], [0.1, 0.25], [-0.2, 0.1], [0.15, -0.1]] ↦ tf32[4, 2],
+        bq = [[0.15, -0.2, 0.1, 0.05], [-0.1, 0.15, 0.2, -0.15]] ↦ tf32[2, 4],
+        ak = [[-0.15, 0.2], [0.25, -0.1], [0.1, 0.15], [-0.2, 0.05]] ↦ tf32[4, 2],
+        bk = [[0.2, -0.15], [-0.1, 0.25]] ↦ tf32[2, 2],
+        av = [[0.1, 0.2], [-0.15, 0.1], [0.2, -0.2], [-0.1, 0.15]] ↦ tf32[4, 2],
+        bv = [[-0.2, 0.15], [0.15, 0.2]] ↦ tf32[2, 2],
+        ao = [[0.25, -0.1], [-0.2, 0.15], [0.1, 0.2], [-0.15, -0.2]] ↦ tf32[4, 2],
+        bo = [[0.1, 0.2, -0.15, 0.1], [-0.2, 0.1, 0.15, -0.1]] ↦ tf32[2, 4],
+        ag = [[0.15, -0.2], [0.2, 0.1], [-0.1, 0.25], [0.1, -0.15]] ↦ tf32[4, 2],
+        bg = [[0.1, -0.15, 0.2, -0.1, 0.15, 0.05], [-0.15, 0.2, -0.1, 0.15, -0.05, 0.2]] ↦ tf32[2, 6],
+        au = [[-0.2, 0.15], [0.1, -0.2], [0.25, 0.1], [-0.15, 0.2]] ↦ tf32[4, 2],
+        bu = [[-0.1, 0.2, -0.15, 0.1, 0.2, -0.1], [0.2, -0.1, 0.15, -0.2, 0.1, 0.15]] ↦ tf32[2, 6],
+        ad = [[0.15, -0.1], [-0.2, 0.15], [0.1, 0.2], [-0.15, 0.1], [0.2, -0.15], [-0.1, 0.25]] ↦ tf32[6, 2],
+        bd = [[0.2, -0.1, 0.15, -0.2], [-0.15, 0.2, -0.1, 0.15]] ↦ tf32[2, 4],
+        scale = 0.5 ∷ f32
+    }
+}
+
+test "lora_block_backward_accum matches central FD across all paths and accumulates microbatches" {
+    let tf32[3, 4] x ← [[0.5, -0.25, 0.75, -0.5], [-0.25, 0.6, -0.4, 0.8], [0.3, -0.7, 0.2, 0.45]] ↦ tf32[3, 4]
+    let tf32[3, 4] dy ← [[0.4, -0.6, 0.8, -0.2], [-0.5, 0.3, -0.7, 0.9], [0.6, -0.4, 0.5, -0.3]] ↦ tf32[3, 4]
+    let list<f32> dy_f ↤ dy
+    let f32 eps_norm ← 0.00001 ∷ f32
+    let f32 attn_scale ← 0.70710678 ∷ f32
+    let f32 h ← 0.001 ∷ f32
+
+    mut tf32[3, 1] cos_t ← tf32[3, 1] {}
+    mut tf32[3, 1] sin_t ← tf32[3, 1] {}
+    lora_block.rope_tables_2d(mut cos_t, mut sin_t, 9.2103404 ∷ f32, 1.0 ∷ f32)
+
+    let _ base ← make_test_base()
+    let _ adp ← make_test_adapters()
+    mut _ saved ← lora_block.alloc_block_saved<size 3, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
+    mut _ sc ← lora_block.alloc_block_scratch<size 3, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
+    mut _ grads ← lora_block.alloc_block_grads<size 4, size 4, size 2, size 6, size 2>()
+    mut tf32[3, 4] x_out ← tf32[3, 4] {}
+    mut tf32[3, 4] d_xin ← tf32[3, 4] {}
+
+    lora_block.zero_block_grads(mut grads)
+    lora_block.lora_block_forward(x, base, adp, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut x_out)
+    lora_block.lora_block_backward_accum(dy, base, adp, cos_t, sin_t, lora_block.rope_half_layout(), attn_scale, saved, mut sc, mut grads, mut d_xin)
+
+    let list<f32> dx_f ↤ d_xin
+    let list<f32> daq_f ↤ grads.daq
+    let list<f32> dbk_f ↤ grads.dbk
+    let list<f32> dbv_f ↤ grads.dbv
+    let list<f32> dao_f ↤ grads.dao
+    let list<f32> dag_f ↤ grads.dag
+    let list<f32> dbu_f ↤ grads.dbu
+    let list<f32> dad_f ↤ grads.dad
+
+    mut tf32[3, 4] op ← tf32[3, 4] {}
+    mut tf32[3, 4] om ← tf32[3, 4] {}
+
+    # 1. FD on x[1, 2] (index 6)
+    let tf32[3, 4] xp ← [[0.5, -0.25, 0.75, -0.5], [-0.25, 0.6, -0.399, 0.8], [0.3, -0.7, 0.2, 0.45]] ↦ tf32[3, 4]
+    let tf32[3, 4] xm ← [[0.5, -0.25, 0.75, -0.5], [-0.25, 0.6, -0.401, 0.8], [0.3, -0.7, 0.2, 0.45]] ↦ tf32[3, 4]
+    lora_block.lora_block_forward(xp, base, adp, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(xm, base, adp, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> xp_f ↤ op
+    let list<f32> xm_f ↤ om
+    assert dx_f[6].approx((dot_f32_lists(xp_f, dy_f) - dot_f32_lists(xm_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+
+    # 2. FD on aq[2, 1] (index 5)
+    mut _ adp_p ← make_test_adapters()
+    mut _ adp_m ← make_test_adapters()
+    adp_p.aq ← [[0.2, -0.15], [0.1, 0.25], [-0.2, 0.101], [0.15, -0.1]] ↦ tf32[4, 2]
+    adp_m.aq ← [[0.2, -0.15], [0.1, 0.25], [-0.2, 0.099], [0.15, -0.1]] ↦ tf32[4, 2]
+    lora_block.lora_block_forward(x, base, adp_p, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(x, base, adp_m, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> aqp_f ↤ op
+    let list<f32> aqm_f ↤ om
+    assert daq_f[5].approx((dot_f32_lists(aqp_f, dy_f) - dot_f32_lists(aqm_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+
+    # 3. FD on bk[0, 1] (index 1, through RoPE + GQA group)
+    adp_p ← make_test_adapters()
+    adp_m ← make_test_adapters()
+    adp_p.bk ← [[0.2, -0.149], [-0.1, 0.25]] ↦ tf32[2, 2]
+    adp_m.bk ← [[0.2, -0.151], [-0.1, 0.25]] ↦ tf32[2, 2]
+    lora_block.lora_block_forward(x, base, adp_p, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(x, base, adp_m, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> bkp_f ↤ op
+    let list<f32> bkm_f ↤ om
+    assert dbk_f[1].approx((dot_f32_lists(bkp_f, dy_f) - dot_f32_lists(bkm_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+
+    # 4. FD on bv[1, 0] (index 2, through GQA group)
+    adp_p ← make_test_adapters()
+    adp_m ← make_test_adapters()
+    adp_p.bv ← [[-0.2, 0.15], [0.151, 0.2]] ↦ tf32[2, 2]
+    adp_m.bv ← [[-0.2, 0.15], [0.149, 0.2]] ↦ tf32[2, 2]
+    lora_block.lora_block_forward(x, base, adp_p, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(x, base, adp_m, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> bvp_f ↤ op
+    let list<f32> bvm_f ↤ om
+    assert dbv_f[2].approx((dot_f32_lists(bvp_f, dy_f) - dot_f32_lists(bvm_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+
+    # 5. FD on ao[1, 1] (index 3)
+    adp_p ← make_test_adapters()
+    adp_m ← make_test_adapters()
+    adp_p.ao ← [[0.25, -0.1], [-0.2, 0.151], [0.1, 0.2], [-0.15, -0.2]] ↦ tf32[4, 2]
+    adp_m.ao ← [[0.25, -0.1], [-0.2, 0.149], [0.1, 0.2], [-0.15, -0.2]] ↦ tf32[4, 2]
+    lora_block.lora_block_forward(x, base, adp_p, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(x, base, adp_m, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> aop_f ↤ op
+    let list<f32> aom_f ↤ om
+    assert dao_f[3].approx((dot_f32_lists(aop_f, dy_f) - dot_f32_lists(aom_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+
+    # 6. FD on ag[0, 1] (index 1, through SwiGLU gate)
+    adp_p ← make_test_adapters()
+    adp_m ← make_test_adapters()
+    adp_p.ag ← [[0.15, -0.199], [0.2, 0.1], [-0.1, 0.25], [0.1, -0.15]] ↦ tf32[4, 2]
+    adp_m.ag ← [[0.15, -0.201], [0.2, 0.1], [-0.1, 0.25], [0.1, -0.15]] ↦ tf32[4, 2]
+    lora_block.lora_block_forward(x, base, adp_p, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(x, base, adp_m, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> agp_f ↤ op
+    let list<f32> agm_f ↤ om
+    assert dag_f[1].approx((dot_f32_lists(agp_f, dy_f) - dot_f32_lists(agm_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+
+    # 7. FD on bu[1, 3] (index 9, through SwiGLU up)
+    adp_p ← make_test_adapters()
+    adp_m ← make_test_adapters()
+    adp_p.bu ← [[-0.1, 0.2, -0.15, 0.1, 0.2, -0.1], [0.2, -0.1, 0.15, -0.199, 0.1, 0.15]] ↦ tf32[2, 6]
+    adp_m.bu ← [[-0.1, 0.2, -0.15, 0.1, 0.2, -0.1], [0.2, -0.1, 0.15, -0.201, 0.1, 0.15]] ↦ tf32[2, 6]
+    lora_block.lora_block_forward(x, base, adp_p, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(x, base, adp_m, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> bup_f ↤ op
+    let list<f32> bum_f ↤ om
+    assert dbu_f[9].approx((dot_f32_lists(bup_f, dy_f) - dot_f32_lists(bum_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+
+    # 8. FD on ad[3, 0] (index 6, MLP down)
+    adp_p ← make_test_adapters()
+    adp_m ← make_test_adapters()
+    adp_p.ad ← [[0.15, -0.1], [-0.2, 0.15], [0.1, 0.2], [-0.149, 0.1], [0.2, -0.15], [-0.1, 0.25]] ↦ tf32[6, 2]
+    adp_m.ad ← [[0.15, -0.1], [-0.2, 0.15], [0.1, 0.2], [-0.151, 0.1], [0.2, -0.15], [-0.1, 0.25]] ↦ tf32[6, 2]
+    lora_block.lora_block_forward(x, base, adp_p, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(x, base, adp_m, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> adp_f ↤ op
+    let list<f32> adm_f ↤ om
+    assert dad_f[6].approx((dot_f32_lists(adp_f, dy_f) - dot_f32_lists(adm_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+
+    # 9. Verify 2-microbatch gradient accumulation equals exact sum of individual microbatches
+    let tf32[3, 4] x2 ← [[-0.4, 0.5, -0.3, 0.2], [0.7, -0.1, 0.4, -0.6], [-0.2, 0.3, 0.6, -0.5]] ↦ tf32[3, 4]
+    let tf32[3, 4] dy2 ← [[-0.3, 0.7, -0.2, 0.5], [0.4, -0.8, 0.6, -0.1], [-0.5, 0.2, -0.4, 0.8]] ↦ tf32[3, 4]
+    mut _ g2 ← lora_block.alloc_block_grads<size 4, size 4, size 2, size 6, size 2>()
+    lora_block.zero_block_grads(mut g2)
+    lora_block.lora_block_forward(x2, base, adp, cos_t, sin_t, lora_block.rope_half_layout(), eps_norm, attn_scale, mut saved, mut sc, mut x_out)
+    lora_block.lora_block_backward_accum(dy2, base, adp, cos_t, sin_t, lora_block.rope_half_layout(), attn_scale, saved, mut sc, mut g2, mut d_xin)
+    let list<f32> g2_daq ↤ g2.daq
+    let list<f32> g2_dad ↤ g2.dad
+
+    # Accumulate x2 directly on top of grads (which still holds x1's gradients)
+    lora_block.lora_block_backward_accum(dy2, base, adp, cos_t, sin_t, lora_block.rope_half_layout(), attn_scale, saved, mut sc, mut grads, mut d_xin)
+    let list<f32> acc_daq ↤ grads.daq
+    let list<f32> acc_dad ↤ grads.dad
+
+    for exclusive 8 let i {
+        assert acc_daq[i].approx(daq_f[i] + g2_daq[i], 0.0001 ∷ f32)
+    }
+
+    for exclusive 12 let i {
+        assert acc_dad[i].approx(dad_f[i] + g2_dad[i], 0.0001 ∷ f32)
+    }
+
+    # 10. Verify RopeLayout.Pairs backward matches central FD on bk[0, 1]
+    lora_block.zero_block_grads(mut grads)
+    lora_block.lora_block_forward(x, base, adp, cos_t, sin_t, lora_block.rope_pairs_layout(), eps_norm, attn_scale, mut saved, mut sc, mut x_out)
+    lora_block.lora_block_backward_accum(dy, base, adp, cos_t, sin_t, lora_block.rope_pairs_layout(), attn_scale, saved, mut sc, mut grads, mut d_xin)
+    let list<f32> pairs_dbk ↤ grads.dbk
+    adp_p ← make_test_adapters()
+    adp_m ← make_test_adapters()
+    adp_p.bk ← [[0.2, -0.149], [-0.1, 0.25]] ↦ tf32[2, 2]
+    adp_m.bk ← [[0.2, -0.151], [-0.1, 0.25]] ↦ tf32[2, 2]
+    lora_block.lora_block_forward(x, base, adp_p, cos_t, sin_t, lora_block.rope_pairs_layout(), eps_norm, attn_scale, mut saved, mut sc, mut op)
+    lora_block.lora_block_forward(x, base, adp_m, cos_t, sin_t, lora_block.rope_pairs_layout(), eps_norm, attn_scale, mut saved, mut sc, mut om)
+    let list<f32> pbkp_f ↤ op
+    let list<f32> pbkm_f ↤ om
+    assert pairs_dbk[1].approx((dot_f32_lists(pbkp_f, dy_f) - dot_f32_lists(pbkm_f, dy_f)) / (2.0 ∷ f32 * h), 0.005 ∷ f32)
+}
