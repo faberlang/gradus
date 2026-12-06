@@ -70,7 +70,8 @@ fn decode(IQ4_NL b, i32 k) → f32 {
         q ← (b.qs[idx] ↦ int) ∧ 15
     }
     else {
-        q ← (b.qs[idx - 16] ↦ int) ⇒ 4
+        let int hi_idx ← idx - 16
+        q ← (b.qs[hi_idx] ↦ int) ⇒ 4
     }
 
     return KVALUES_IQ4NL[q] * (b.d ↦ f32)
@@ -135,8 +136,9 @@ kernel decode_tensor<size N>(tensor<IQ4_NL, [N]> blocks, mut tensor<f32, [N, 32]
     for from output at [b, k] thread lane {
         let IQ4_NL blk ← blocks[[b]]
         let f32 d ← blk.d ↦ f32
-        let i32 byte ← blk.qs[k % 16] ↦ i32
-        let i32 q ← (k ≺ 16) ✓ (byte % 16) ✗ (byte / 16)
+        let i32 q_idx ← k ∧ 15
+        let i32 byte ← blk.qs[q_idx] ↦ i32
+        let i32 q ← (k ≺ 16) ✓ (byte ∧ 15) ✗ ((byte ⇒ 4) ∧ 15)
         output[[b, k]] ← KVALUES_IQ4NL_LUT[q] * d
     }
 }
@@ -147,14 +149,121 @@ kernel linear_matvec<size Out, size Blocks, size In>(tensor<IQ4_NL, [Out, Blocks
     assert (Blocks ↦ int) * 32 ≡ (In ↦ int)
 
     for from y at [row] thread lane {
-        y[[row]] ← reduce via sum exclusive In let j {
-            let i32 b ← j / 32
-            let i32 k ← j % 32
-            let IQ4_NL blk ← blocks[[row, b]]
-            let i32 byte ← blk.qs[k % 16] ↦ i32
-            let i32 q ← (k ≺ 16) ✓ (byte % 16) ✗ (byte / 16)
-            return KVALUES_IQ4NL_LUT[q] * (blk.d ↦ f32) * x[[j]]
+        if Blocks ∈ 1 … 65536 and In ∈ 1 … 16777216 {
+            let i32 n_blocks ← Blocks ↦ i32
+            mut f32 acc ← 0.0 ∷ f32
+
+            for exclusive n_blocks let b {
+                let IQ4_NL blk ← blocks[[row, b]]
+                let f32 d ← blk.d ↦ f32
+                let wrapping<i32> b_w ← b ↦ wrapping<i32>
+                let wrapping<i32> x_base_w ← b_w * 32
+
+                for exclusive 16 let k {
+                    let wrapping<i32> k_w ← k ↦ wrapping<i32>
+                    let wrapping<i32> xi_w ← x_base_w + k_w
+                    let i32 xi ← (xi_w ↦ i32) ∧ 0x7fffffff
+                    let i32 k15 ← (k_w ↦ i32) ∧ 15
+                    let u32 byte ← blk.qs[k15] ↦ u32
+                    let i32 q0 ← (byte ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 wv ← KVALUES_IQ4NL_LUT[q0] * d
+                    let f32 xv ← x[[xi]]
+                    acc ← wv.fma(xv, acc)
+                }
+
+                for exclusive 16 let k {
+                    let wrapping<i32> k_w ← k ↦ wrapping<i32>
+                    let wrapping<i32> xi_w ← x_base_w + (16 ∷ wrapping<i32>) + k_w
+                    let i32 xi ← (xi_w ↦ i32) ∧ 0x7fffffff
+                    let i32 k15 ← (k_w ↦ i32) ∧ 15
+                    let u32 byte ← blk.qs[k15] ↦ u32
+                    let i32 q1 ← ((byte ⇒ (4 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 wv ← KVALUES_IQ4NL_LUT[q1] * d
+                    let f32 xv ← x[[xi]]
+                    acc ← wv.fma(xv, acc)
+                }
+            }
+
+            y[[row]] ← acc
         }
+        else {
+            y[[row]] ← reduce via sum exclusive In let j {
+                let i32 b ← j / 32
+                let i32 k ← j % 32
+                let IQ4_NL blk ← blocks[[row, b]]
+                let i32 q_idx ← k ∧ 15
+        let i32 byte ← blk.qs[q_idx] ↦ i32
+                let i32 q ← (k ≺ 16) ✓ (byte ∧ 15) ✗ ((byte ⇒ 4) ∧ 15)
+                return KVALUES_IQ4NL_LUT[q] * (blk.d ↦ f32) * x[[j]]
+            }
+        }
+    }
+}
+
+# Split-K IQ4_NL matrix-vector product (partial sums over KParts strided block partitions).
+@ public
+kernel linear_matvec_part<size Out, size Blocks, size In, size KParts>(tensor<IQ4_NL, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) → void {
+    assert (Blocks ↦ int) * 32 ≡ (In ↦ int) and Blocks ∈ 1 … 65536 and KParts ∈ 1 … 256 and In ∈ 1 … 16777216 panic "linear_matvec_part: invalid geometry"
+
+    for from partials at [row, part] thread lane {
+        let i32 n_blocks ← Blocks ↦ i32
+        let i32 k_parts ← KParts ↦ i32
+        let i32 b_start ← part ↦ i32
+        mut f32 acc ← 0.0 ∷ f32
+
+        if b_start ≺ n_blocks and k_parts ≻ 0 {
+            let wrapping<i32> kp_w ← k_parts ↦ wrapping<i32>
+            mut wrapping<i32> b_w ← b_start ↦ wrapping<i32>
+
+            while ((b_w ↦ i32) ∧ 0x7fffffff) ≺ n_blocks {
+                let i32 b ← (b_w ↦ i32) ∧ 0x7fffffff
+                let IQ4_NL blk ← blocks[[row, b]]
+                let f32 d ← blk.d ↦ f32
+                let wrapping<i32> x_base_w ← b_w * 32
+
+                for exclusive 16 let k {
+                    let wrapping<i32> k_w ← k ↦ wrapping<i32>
+                    let wrapping<i32> xi_w ← x_base_w + k_w
+                    let i32 xi ← (xi_w ↦ i32) ∧ 0x7fffffff
+                    let i32 k15 ← (k_w ↦ i32) ∧ 15
+                    let u32 byte ← blk.qs[k15] ↦ u32
+                    let i32 q0 ← (byte ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 wv ← KVALUES_IQ4NL_LUT[q0] * d
+                    let f32 xv ← x[[xi]]
+                    acc ← wv.fma(xv, acc)
+                }
+
+                for exclusive 16 let k {
+                    let wrapping<i32> k_w ← k ↦ wrapping<i32>
+                    let wrapping<i32> xi_w ← x_base_w + (16 ∷ wrapping<i32>) + k_w
+                    let i32 xi ← (xi_w ↦ i32) ∧ 0x7fffffff
+                    let i32 k15 ← (k_w ↦ i32) ∧ 15
+                    let u32 byte ← blk.qs[k15] ↦ u32
+                    let i32 q1 ← ((byte ⇒ (4 ∷ u32)) ∧ (15 ∷ u32)) ↦ wrapping<i32>
+                    let f32 wv ← KVALUES_IQ4NL_LUT[q1] * d
+                    let f32 xv ← x[[xi]]
+                    acc ← wv.fma(xv, acc)
+                }
+
+                b_w ← b_w + kp_w
+            }
+        }
+
+        partials[[row, part]] ← acc
+    }
+}
+
+@ public
+kernel linear_matvec_combine<size Out, size KParts>(tensor<f32, [Out, KParts]> partials, mut tensor<f32, [Out]> y) → void {
+    assert KParts ∈ 1 … 256 panic "linear_matvec_combine: invalid KParts"
+
+    for from y at [row] thread lane {
+        let i32 k_parts ← KParts ↦ i32
+        mut f32 acc ← 0.0 ∷ f32
+        for exclusive k_parts let p {
+            acc ← acc + partials[[row, p]]
+        }
+        y[[row]] ← acc
     }
 }
 
@@ -168,12 +277,12 @@ kernel gather<size V, size Blocks, size D>(tensor<IQ4_NL, [V, Blocks]> blocks, t
         let i32 b ← j / 32
         let i32 k ← j % 32
         let IQ4_NL blk ← blocks[[row, b]]
-        let i32 byte ← blk.qs[k % 16] ↦ i32
-        let i32 q ← (k ≺ 16) ✓ (byte % 16) ✗ (byte / 16)
+        let i32 q_idx ← k ∧ 15
+        let i32 byte ← blk.qs[q_idx] ↦ i32
+        let i32 q ← (k ≺ 16) ✓ (byte ∧ 15) ✗ ((byte ⇒ 4) ∧ 15)
         out[[j]] ← KVALUES_IQ4NL_LUT[q] * (blk.d ↦ f32)
     }
 }
-
 +++ faber test
 import from "gradus:quant/iq4_nl" iq4_nl
 
@@ -392,6 +501,120 @@ test "IQ4_NL decode_tensor preserves IEEE-754 negative zero sign bits across cod
         assert bits_of(out[[0, 16]]) ≡ 0x80000000
         assert out[[1, 0]] ≡ -10.0 ∷ f32
         assert out[[1, 16]] ≡ 113.0 ∷ f32
+    }
+    catch err {
+        assert false
+    }
+}
+
+
+test "IQ4_NL linear_matvec and Split-K match host decode_block across strided iterations and idle lanes" {
+    # Out=2, Blocks=3 (In=96): KParts=2 exercises 2 strided iterations on part 0 (b=0,2); KParts=4 tests idle lanes.
+    let list<list<u8>> r0_blks ← [bytes_of(GOLDEN_BLOCKS[1]), bytes_of(GOLDEN_BLOCKS[3]), bytes_of(GOLDEN_BLOCKS[2])]
+    let list<list<u8>> r1_blks ← [bytes_of(GOLDEN_BLOCKS[2]), bytes_of(GOLDEN_BLOCKS[4]), bytes_of(GOLDEN_BLOCKS[1])]
+    mut list<u8> raw ← empty
+    for from r0_blks let blk {
+        for from blk let v { raw.append(v) }
+    }
+    for from r1_blks let blk {
+        for from blk let v { raw.append(v) }
+    }
+    let list<b8> buf ↤ raw
+
+    mut list<f32> xv ← empty
+    for exclusive 96 let j {
+        xv.append(((j ↦ f32) - 47.5 ∷ f32) * (0.125 ∷ f32))
+    }
+    mut tensor<f32, [96]> xt ← tf32[96] {}
+    for exclusive 96 let j {
+        xt[[j]] ← xv[j]
+    }
+
+    mut list<f32> ref_b0 ← [0.0 ∷ f32, 0.0 ∷ f32]
+    mut list<f32> ref_b1 ← [0.0 ∷ f32, 0.0 ∷ f32]
+    mut list<f32> ref_b2 ← [0.0 ∷ f32, 0.0 ∷ f32]
+    do {
+        for exclusive 3 let b {
+            let list<f32> d0 ← iq4_nl.decode_block(r0_blks[b])
+            let list<f32> d1 ← iq4_nl.decode_block(r1_blks[b])
+            mut f32 s0 ← 0.0 ∷ f32
+            mut f32 s1 ← 0.0 ∷ f32
+            for exclusive 32 let k {
+                s0 ← s0 + d0[k] * xv[b * 32 + k]
+                s1 ← s1 + d1[k] * xv[b * 32 + k]
+            }
+            if b ≡ 0 {
+                ref_b0[0] ← s0
+                ref_b0[1] ← s1
+            }
+            elif b ≡ 1 {
+                ref_b1[0] ← s0
+                ref_b1[1] ← s1
+            }
+            else {
+                ref_b2[0] ← s0
+                ref_b2[1] ← s1
+            }
+        }
+    }
+    catch err {
+        assert false
+    }
+
+    do {
+        let tensor<iq4_nl.IQ4_NL, [2, 3]> w ← buf ↦ tensor<iq4_nl.IQ4_NL, [2, 3]> via le
+        mut tensor<f32, [2]> y1d ← tf32[2] {}
+        mut tensor<f32, [2, 2]> p2 ← tf32[2, 2] {}
+        mut tensor<f32, [2]> y2 ← tf32[2] {}
+        mut tensor<f32, [2, 4]> p4 ← tf32[2, 4] {}
+        mut tensor<f32, [2]> y4 ← tf32[2] {}
+
+        # Prefill p2 and p4 with a nonzero sentinel to verify every lane (including idle part 3) writes.
+        for exclusive 2 let r {
+            for exclusive 2 let p { p2[[r, p]] ← 123.5 ∷ f32 }
+            for exclusive 4 let p { p4[[r, p]] ← 123.5 ∷ f32 }
+        }
+
+        iq4_nl.linear_matvec(w, xt, mut y1d)
+        iq4_nl.linear_matvec_part(w, xt, mut p2)
+        iq4_nl.linear_matvec_combine(p2, mut y2)
+        iq4_nl.linear_matvec_part(w, xt, mut p4)
+        iq4_nl.linear_matvec_combine(p4, mut y4)
+
+        for exclusive 2 let r {
+            let f32 ref_total ← ref_b0[r] + ref_b1[r] + ref_b2[r]
+            let f32 ref_p0 ← ref_b0[r] + ref_b2[r]
+            let f32 tol ← (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref_total.abs()
+            assert (y1d[[r]] - ref_total).abs() ≼ tol
+            assert (y2[[r]] - ref_total).abs() ≼ tol
+            assert (y4[[r]] - ref_total).abs() ≼ tol
+            assert (p2[[r, 0]] - ref_p0).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref_p0.abs()
+            assert (p2[[r, 1]] - ref_b1[r]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref_b1[r].abs()
+            assert (p4[[r, 0]] - ref_b0[r]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref_b0[r].abs()
+            assert (p4[[r, 1]] - ref_b1[r]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref_b1[r].abs()
+            assert (p4[[r, 2]] - ref_b2[r]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref_b2[r].abs()
+            assert p4[[r, 3]] ≡ 0.0 ∷ f32
+        }
+
+        # Scale-before-product regression across both 1D and Split-K: kvalues[15]=113.0, d=2^-8 (0x1c00), x[0]=2e38 -> finite ~8.828125e37 (no +Inf).
+        mut list<u8> sb_raw ← [0x00 ∷ u8, 0x1c ∷ u8, 0x0f ∷ u8]
+        for exclusive 15 let _i { sb_raw.append(0x00 ∷ u8) }
+        let list<b8> sb_buf ↤ sb_raw
+        let tensor<iq4_nl.IQ4_NL, [1, 1]> sb_w ← sb_buf ↦ tensor<iq4_nl.IQ4_NL, [1, 1]> via le
+        mut tensor<f32, [32]> sb_x ← tf32[32] {}
+        sb_x[[0]] ← 2.0e38 ∷ f32
+        mut tensor<f32, [1]> sb_y ← tf32[1] {}
+        mut tensor<f32, [1, 2]> sb_p ← tf32[1, 2] {}
+        sb_p[[0, 0]] ← 99.0 ∷ f32
+        sb_p[[0, 1]] ← 99.0 ∷ f32
+        mut tensor<f32, [1]> sb_ysk ← tf32[1] {}
+        iq4_nl.linear_matvec(sb_w, sb_x, mut sb_y)
+        iq4_nl.linear_matvec_part(sb_w, sb_x, mut sb_p)
+        iq4_nl.linear_matvec_combine(sb_p, mut sb_ysk)
+        let f32 expect_sb ← (113.0 ∷ f32 * (1.0 ∷ f32 / 256.0 ∷ f32)) * (2.0e38 ∷ f32)
+        assert (sb_y[[0]] - expect_sb).abs() ≼ expect_sb * (1.0e-5 ∷ f32)
+        assert (sb_ysk[[0]] - expect_sb).abs() ≼ expect_sb * (1.0e-5 ∷ f32)
+        assert sb_p[[0, 1]] ≡ 0.0 ∷ f32
     }
     catch err {
         assert false
