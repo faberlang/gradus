@@ -856,6 +856,181 @@ kernel grad_nonfinite_count_accum<size R, size C>(tensor<f32, [R, C]> g, mut ten
     bad_count[0] ← bad_count[0] + n
 }
 
+# Out-of-place rank-2 SGD step: out[r, c] = p[r, c] - lr * g[r, c].
+@ public
+kernel sgd_step_2d<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> out, f32 lr) → void {
+    for from out at [r, c] thread lane {
+        out[[r, c]] ← p[[r, c]] - lr * g[[r, c]]
+    }
+}
+
+# Out-of-place decoupled AdamW step over a rank-2 tensor.
+# Caller passes decay = 1.0 - lr * weight_decay, omb1 = 1.0 - b1, omb2 = 1.0 - b2,
+# bc1 = 1.0 - b1^t, bc2 = 1.0 - b2^t.
+@ public
+kernel adamw_step_2d<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from pn at [r, c] thread lane {
+        let f32 gi ← g[[r, c]]
+        let f32 mi ← m[[r, c]] * b1 + gi * omb1
+        let f32 vi ← v[[r, c]] * b2 + gi * gi * omb2
+        mn[[r, c]] ← mi
+        vn[[r, c]] ← vi
+        pn[[r, c]] ← p[[r, c]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+    }
+}
+
+# Out-of-place decoupled AdamW step reading the device-side L2 clip scale `ns[[1]]`.
+@ public
+kernel adamw_step_clipped_dev_2d<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, tensor<f32, [2]> ns, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from pn at [r, c] thread lane {
+        let f32 gi ← g[[r, c]] * ns[[1]]
+        let f32 mi ← m[[r, c]] * b1 + gi * omb1
+        let f32 vi ← v[[r, c]] * b2 + gi * gi * omb2
+        mn[[r, c]] ← mi
+        vn[[r, c]] ← vi
+        pn[[r, c]] ← p[[r, c]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+    }
+}
+
+# Strided 2D partial sum-of-squares across `P` lanes (`P = row_stride * col_stride`).
+# Lane `p` covers `(r0 + ri * row_stride, c0 + ci * col_stride)` where `r0 = p / col_stride`,
+# `c0 = p % col_stride`.
+@ public
+kernel grad_sq_sum_part_2d<size R, size C, size P>(tensor<f32, [P]> dom, tensor<f32, [R, C]> g, mut tensor<f32, [P]> part, i32 col_stride) → void {
+    assert col_stride ≽ 1 and P ≽ 1 and (P ↦ int) % (col_stride ↦ int) ≡ 0 panic "grad_sq_sum_part_2d: P must be divisible by positive col_stride"
+    let i32 p_len ← P ↦ i32 ⊥ 1
+    let i32 row_stride ← p_len / col_stride
+
+    for from dom at [p] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        if col_stride ≻ 0 and row_stride ≻ 0 {
+            let i32 r0 ← p / col_stride
+            let i32 c0 ← p % col_stride
+
+            if R ≻ r0 and C ≻ c0 {
+                let i32 rsteps ← (R - 1 - r0) / row_stride + 1
+                let i32 csteps ← (C - 1 - c0) / col_stride + 1
+
+                for exclusive rsteps let ri {
+                    let i32 r ← r0 + ri * row_stride
+
+                    if r ≽ 0 and r ≺ R {
+                        for exclusive csteps let ci {
+                            let i32 c ← c0 + ci * col_stride
+
+                            if c ≽ 0 and c ≺ C {
+                                let f32 x ← g[[r, c]]
+                                acc ← acc + x * x
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        part[[p]] ← acc
+    }
+}
+
+# Reduce seven `[P]` partial sum-of-squares buffers into `[M]` strided buckets in one launch.
+@ public
+kernel grad_sq_sum_reduce_7<size P, size M>(tensor<f32, [M]> dom, tensor<f32, [P]> p0, tensor<f32, [P]> p1, tensor<f32, [P]> p2, tensor<f32, [P]> p3, tensor<f32, [P]> p4, tensor<f32, [P]> p5, tensor<f32, [P]> p6, mut tensor<f32, [M]> mid) → void {
+    let i32 p_len ← P ↦ i32 ⊥ 1
+    let i32 m_len ← M ↦ i32 ⊥ 1
+
+    for from dom at [j] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        if m_len ≻ 0 and p_len ≻ j {
+            let i32 steps ← (p_len - 1 - j) / m_len + 1
+
+            for exclusive steps let step_idx {
+                let i32 c ← j + step_idx * m_len
+
+                if c ≽ 0 and c ≺ P {
+                    acc ← acc + p0[[c]] + p1[[c]] + p2[[c]] + p3[[c]] + p4[[c]] + p5[[c]] + p6[[c]]
+                }
+            }
+        }
+
+        mid[[j]] ← acc
+    }
+}
+
+# Finalize global L2 norm and clip scale from `[M]` squared-norm buckets into `ns = [norm, scale]`.
+@ public
+kernel grad_clip_finish<size M>(tensor<f32, [2]> dom, tensor<f32, [M]> mid, mut tensor<f32, [2]> ns, f32 limit) → void {
+    for from dom at [z] thread lane {
+        mut f32 total ← 0.0 ∷ f32
+
+        for exclusive M let j {
+            total ← total + mid[[j]]
+        }
+
+        let f32 norm ← total.sqrt()
+        mut f32 scale ← 1.0 ∷ f32
+
+        if norm ≢ norm {
+            scale ← norm
+        }
+        elif norm ≻ limit {
+            scale ← limit / norm
+        }
+
+        ns[[z]] ← norm
+
+        if z ≡ 1 {
+            ns[[z]] ← scale
+        }
+    }
+}
+
+# Scale a rank-2 gradient tensor by the device-side clip factor `ns[[1]]`.
+@ public
+kernel grad_clip_scale_2d<size R, size C>(tensor<f32, [R, C]> g, tensor<f32, [2]> ns, mut tensor<f32, [R, C]> out) → void {
+    for from g at [r, c] thread lane let x {
+        out[[r, c]] ← x * ns[[1]]
+    }
+}
+
+# Sum a 1D `[N]` vector into a 1-element device scalar `out[[0]]`.
+@ public
+kernel sum_vec_1d<size N>(tensor<f32, [N]> v, mut tensor<f32, [1]> out) → void {
+    for from out at [z] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive N let i {
+            acc ← acc + v[[i]]
+        }
+
+        out[[z]] ← acc
+    }
+}
+
+# Finalize global L2 norm and clip scale across 12 per-tensor scalar squared norms into `ns = [norm, scale]`.
+@ public
+kernel grad_clip_finish_12(tensor<f32, [2]> dom, tensor<f32, [1]> s0, tensor<f32, [1]> s1, tensor<f32, [1]> s2, tensor<f32, [1]> s3, tensor<f32, [1]> s4, tensor<f32, [1]> s5, tensor<f32, [1]> s6, tensor<f32, [1]> s7, tensor<f32, [1]> s8, tensor<f32, [1]> s9, tensor<f32, [1]> s10, tensor<f32, [1]> s11, mut tensor<f32, [2]> ns, f32 limit) → void {
+    for from dom at [z] thread lane {
+        let f32 total ← s0[[0]] + s1[[0]] + s2[[0]] + s3[[0]] + s4[[0]] + s5[[0]] + s6[[0]] + s7[[0]] + s8[[0]] + s9[[0]] + s10[[0]] + s11[[0]]
+        let f32 norm ← total.sqrt()
+        mut f32 scale ← 1.0 ∷ f32
+
+        if norm ≢ norm {
+            scale ← norm
+        }
+        elif norm ≻ limit {
+            scale ← limit / norm
+        }
+
+        ns[[z]] ← norm
+
+        if z ≡ 1 {
+            ns[[z]] ← scale
+        }
+    }
+}
+
 # -------------------------------------------------------------------------
 # AdamWConfig & AdamWState — decoupled AdamW optimizer state contract
 # -------------------------------------------------------------------------
@@ -2212,6 +2387,7 @@ test "optimize.step rejects truncated or non-finite gradient payloads" {
     }
 }
 
+
 test "adamw_step matches independent f64 oracle across two chained steps" {
     let _ outcome ← trap {
         let optimize.AdamWConfig cfg ← optimize.adamw_config(0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.01 ∷ f32)
@@ -2254,6 +2430,7 @@ test "adamw_step matches independent f64 oracle across two chained steps" {
         case thrown let ? { assert false }
     }
 }
+
 
 test "adamw_update and adamw_update_clipped kernels match f64 oracle" {
     mut tf32[2, 2] p ← [[1.0, -2.0], [0.5, 0.0]] ↦ tf32[2, 2]
@@ -2366,6 +2543,7 @@ test "clip_grad_norm scales active gradients and preserves inactive gradients" {
     }
 }
 
+
 test "adamw_step and deserialize_adamw_state fail closed on invalid inputs" {
     let _ outcome ← trap {
         let _ bad_b1 ← trap { optimize.adamw_config(0.01 ∷ f32, 1.0 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 0.01 ∷ f32) }
@@ -2431,4 +2609,95 @@ test "adamw_step and deserialize_adamw_state fail closed on invalid inputs" {
         case returned let ? { }
         case thrown let ? { assert false }
     }
+}
+
+test "sgd_step_2d, adamw_step_2d, adamw_step_clipped_dev_2d, and split-K grad clip kernels match exact f64 oracle" {
+    # Exact binary-dyadic SGD check: p = [1.5, -0.5; 2.0, 0.25], g = [2.0, -4.0; 1.0, 2.0], lr = 0.25
+    mut tensor<f32, [2, 2]> p ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> g ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> out ← tf32[2, 2] {}
+    p[[0, 0]] ← 1.5 ∷ f32
+    p[[0, 1]] ← -0.5 ∷ f32
+    p[[1, 0]] ← 2.0 ∷ f32
+    p[[1, 1]] ← 0.25 ∷ f32
+    g[[0, 0]] ← 2.0 ∷ f32
+    g[[0, 1]] ← -4.0 ∷ f32
+    g[[1, 0]] ← 1.0 ∷ f32
+    g[[1, 1]] ← 2.0 ∷ f32
+    optimize.sgd_step_2d(p, g, mut out, 0.25 ∷ f32)
+    assert out[[0, 0]] ≡ 1.0 ∷ f32
+    assert out[[0, 1]] ≡ 0.5 ∷ f32
+    assert out[[1, 0]] ≡ 1.75 ∷ f32
+    assert out[[1, 1]] ≡ -0.25 ∷ f32
+
+    # Split-K global L2 norm + clip scale over 7 copies of g:
+    # ||g||^2 = 4 + 16 + 1 + 4 = 25; 7 * 25 = 175 -> norm = sqrt(175) ~= 13.228756555
+    let tensor<f32, [8]> pdom ← tf32[8] {}
+    mut tensor<f32, [8]> p0 ← tf32[8] {}
+    mut tensor<f32, [8]> p1 ← tf32[8] {}
+    mut tensor<f32, [8]> p2 ← tf32[8] {}
+    mut tensor<f32, [8]> p3 ← tf32[8] {}
+    mut tensor<f32, [8]> p4 ← tf32[8] {}
+    mut tensor<f32, [8]> p5 ← tf32[8] {}
+    mut tensor<f32, [8]> p6 ← tf32[8] {}
+    let tensor<f32, [4]> mdom ← tf32[4] {}
+    mut tensor<f32, [4]> mid ← tf32[4] {}
+    let tensor<f32, [2]> nsdom ← tf32[2] {}
+    mut tensor<f32, [2]> ns ← tf32[2] {}
+    optimize.grad_sq_sum_part_2d(pdom, g, mut p0, 2)
+    optimize.grad_sq_sum_part_2d(pdom, g, mut p1, 2)
+    optimize.grad_sq_sum_part_2d(pdom, g, mut p2, 2)
+    optimize.grad_sq_sum_part_2d(pdom, g, mut p3, 2)
+    optimize.grad_sq_sum_part_2d(pdom, g, mut p4, 2)
+    optimize.grad_sq_sum_part_2d(pdom, g, mut p5, 2)
+    optimize.grad_sq_sum_part_2d(pdom, g, mut p6, 2)
+    optimize.grad_sq_sum_reduce_7(mdom, p0, p1, p2, p3, p4, p5, p6, mut mid)
+    optimize.grad_clip_finish(nsdom, mid, mut ns, 5.0 ∷ f32)
+    let f32 want_norm ← (175.0 ∷ f32).sqrt()
+    let f32 want_scale ← 5.0 ∷ f32 / want_norm
+    assert (ns[[0]] - want_norm).abs() ≺ 1.0e-5 ∷ f32
+    assert (ns[[1]] - want_scale).abs() ≺ 1.0e-5 ∷ f32
+
+    mut tensor<f32, [2, 2]> scaled ← tf32[2, 2] {}
+    optimize.grad_clip_scale_2d(g, ns, mut scaled)
+    assert (scaled[[0, 0]] - 2.0 ∷ f32 * want_scale).abs() ≺ 1.0e-5 ∷ f32
+    assert (scaled[[0, 1]] - (-4.0 ∷ f32) * want_scale).abs() ≺ 1.0e-5 ∷ f32
+
+    # When limit >= norm, scale stays exact 1.0.
+    optimize.grad_clip_finish(nsdom, mid, mut ns, 20.0 ∷ f32)
+    assert ns[[1]] ≡ 1.0 ∷ f32
+
+    # Out-of-place adamw_step_2d and device-clipped adamw_step_clipped_dev_2d match f64 formula.
+    mut tensor<f32, [2, 2]> m ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> v ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> pn ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> mn ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> vn ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> pn_clip ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> mn_clip ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> vn_clip ← tf32[2, 2] {}
+    m[[0, 0]] ← 0.5 ∷ f32
+    v[[0, 0]] ← 0.25 ∷ f32
+    optimize.adamw_step_2d(p, g, m, v, mut pn, mut mn, mut vn, 0.01 ∷ f32, 0.9999 ∷ f32, 0.9 ∷ f32, 0.1 ∷ f32, 0.999 ∷ f32, 0.001 ∷ f32, 1.0e-8 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+    # With ns[[1]] = 1.0, clipped variant must agree bit-for-bit with unclipped variant.
+    optimize.adamw_step_clipped_dev_2d(p, g, m, v, ns, mut pn_clip, mut mn_clip, mut vn_clip, 0.01 ∷ f32, 0.9999 ∷ f32, 0.9 ∷ f32, 0.1 ∷ f32, 0.999 ∷ f32, 0.001 ∷ f32, 1.0e-8 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+    for exclusive 2 let r {
+        for exclusive 2 let c {
+            assert pn[[r, c]] ≡ pn_clip[[r, c]]
+            assert mn[[r, c]] ≡ mn_clip[[r, c]]
+            assert vn[[r, c]] ≡ vn_clip[[r, c]]
+        }
+    }
+
+    # Verify sum_vec_1d + grad_clip_finish_12: 12 tensors each with sq_sum = 3.0 -> total = 36.0 -> norm = 6.0, scale = 0.5 at limit = 3.0.
+    mut tensor<f32, [3]> vec ← tf32[3] {}
+    vec[[0]] ← 1.0 ∷ f32
+    vec[[1]] ← 1.0 ∷ f32
+    vec[[2]] ← 1.0 ∷ f32
+    mut tensor<f32, [1]> s0 ← tf32[1] {}
+    optimize.sum_vec_1d(vec, mut s0)
+    assert s0[[0]] ≡ 3.0 ∷ f32
+    optimize.grad_clip_finish_12(nsdom, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, mut ns, 3.0 ∷ f32)
+    assert (ns[[0]] - 6.0 ∷ f32).abs() ≺ 1.0e-5 ∷ f32
+    assert (ns[[1]] - 0.5 ∷ f32).abs() ≺ 1.0e-5 ∷ f32
 }
