@@ -171,18 +171,45 @@ fn combine_cross_entropy_stats(CrossEntropyStats left, CrossEntropyStats right) 
 }
 
 # -------------------------------------------------------------------------
-# Family: mse — mean((prediction − target)²), one formula, two tiers.
-# Typed mse<M,N> is the public surface: compile-time [M, N] f32 shapes,
-# infallible, kernel-eligible. mse_carrier is the staged load-edge
-# residual (runtime shapes, typed LossError, fail closed). Deterministic:
-# fixed row-major iteration, no RNG.
+# LossReduction — the closed reduction policy of the scalar typed losses.
+# A compile-time `<via Red ∈ LossReduction = mean>` parameter: `mean` divides
+# by the reduced count (the historical behaviour, and the default), `sum`
+# returns the unnormalized total. `none` (unreduced per-row / per-element
+# loss) is deliberately absent: it returns a tensor, so it belongs to a
+# tensor-returning function, not to a policy variant of a scalar loss.
+# Specialization folds the dispatch below into one branch-free clone per
+# concrete policy; no device kernel carries a runtime reduction switch.
 # -------------------------------------------------------------------------
 
 @ public
-kernel mse<size M, size N>(tensor<f32, [M, N]> prediction, tensor<f32, [M, N]> target) → f32 {
+enum LossReduction {
+    mean,
+    sum
+}
+
+# -------------------------------------------------------------------------
+# Family: mse — mean((prediction − target)²), one formula, two tiers.
+# Typed mse<M,N> is the public surface: compile-time [M, N] f32 shapes,
+# infallible, kernel-eligible, with the LossReduction policy (`mean` default,
+# `sum` = the same residual squares without the division by the element
+# count). mse_carrier is the staged load-edge residual (runtime shapes, typed
+# LossError, fail closed); it stays mean-only — the staged sum surface is the
+# CrossEntropyStats sum/count record. Deterministic: fixed row-major
+# iteration, no RNG.
+# -------------------------------------------------------------------------
+
+@ public
+kernel mse<size M, size N, via Red ∈ LossReduction = mean>(tensor<f32, [M, N]> prediction, tensor<f32, [M, N]> target) → f32 {
     let _ residual ← prediction - target
     let _ squared ← residual ⊙ residual
-    return squared.mean()
+    match Red {
+        case mean {
+            return squared.mean()
+        }
+        case sum {
+            return squared.sum()
+        }
+    }
 }
 
 # mse_carrier — the staged-carrier mse under its load-edge name (SEM005).
@@ -235,10 +262,23 @@ fn mse_carrier(tensor.NumericBlock prediction, tensor.NumericBlock target) → f
 # accepts dense f32 one-hot/soft targets with the same [N,C] shape. This is
 # the compiler's existing typed primitive; class-index i32 targets are
 # accepted by the carrier API below, but cannot yet be lowered to this op.
+# The LossReduction policy selects the row aggregate: `mean` (default) is the
+# primitive's own per-row mean, `sum` scales that mean by the row count N
+# (the primitive has no unnormalized row form, so the total is its mean
+# times N in f32). The carrier tier keeps the exact sum in
+# CrossEntropyStats.
 @ radix { lane = "air" }
 @ public
-fn cross_entropy<size N, size C>(tensor<f32, [N, C]> logits, tensor<f32, [N, C]> one_hot_targets) → f32 {
-    return logits.cross_entropy(one_hot_targets)
+fn cross_entropy<size N, size C, via Red ∈ LossReduction = mean>(tensor<f32, [N, C]> logits, tensor<f32, [N, C]> one_hot_targets) → f32 {
+    let f32 row_mean ← logits.cross_entropy(one_hot_targets)
+    match Red {
+        case mean {
+            return row_mean
+        }
+        case sum {
+            return row_mean * (N ↦ f32)
+        }
+    }
 }
 
 # -------------------------------------------------------------------------
@@ -883,6 +923,31 @@ test "typed mse matches its formula on a 2×8 fixture" {
     assert v ≡ 15.875 ∷ f32
 }
 
+# ---- typed mse<M,N,via Red> reduction policy (mean default, sum unnormalized)
+
+test "typed mse defaults to the mean reduction policy" {
+    let _ p ← [[1.0, 2.0], [3.0, 4.0]] ↦ tf32[2, 2]
+    let _ t ← [[2.0, 4.0], [6.0, 8.0]] ↦ tf32[2, 2]
+    let f32 implicit_mean ← loss.mse(p, t)
+    let f32 explicit_mean ← loss.mse<via mean>(p, t)
+    assert implicit_mean ≡ 7.5 ∷ f32
+    assert explicit_mean ≡ implicit_mean
+}
+
+test "typed mse sum policy returns the unnormalized residual total" {
+    let _ p ← [[1.0, 2.0], [3.0, 4.0]] ↦ tf32[2, 2]
+    let _ t ← [[2.0, 4.0], [6.0, 8.0]] ↦ tf32[2, 2]
+    let f32 total ← loss.mse<via sum>(p, t)
+    assert total ≡ 30.0 ∷ f32
+}
+
+test "typed mse sum policy scales the mean by the element count on the 4×4 fixture" {
+    let _ p ← [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]] ↦ tf32[4, 4]
+    let _ t ← [[2.0, 4.0, 6.0, 8.0], [10.0, 12.0, 14.0, 16.0], [18.0, 20.0, 22.0, 24.0], [26.0, 28.0, 30.0, 32.0]] ↦ tf32[4, 4]
+    let f32 total ← loss.mse<via sum>(p, t)
+    assert total ≡ 1496.0 ∷ f32
+}
+
 test "mse matches the f64 formula on fractional data within the documented tolerance" {
     let _ trap_result_7 ← trap {
         let f32 v ← loss.mse_carrier(tene([0.1, 0.2], [2]), tene([0.0, 0.0], [2]))
@@ -982,6 +1047,26 @@ test "typed cross_entropy stays finite for extreme finite logits" {
     let f32 value ← loss.cross_entropy(logits, targets)
     assert value ≻ 0.0
     assert dtype.finite(value)
+}
+
+# ---- typed cross_entropy<N,C,via Red> reduction policy
+
+test "typed cross_entropy defaults to the mean reduction policy" {
+    let _ logits ← [[0.0, 1.0, 2.0], [2.0, 0.0, 1.0]] ↦ tf32[2, 3]
+    let _ targets ← [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] ↦ tf32[2, 3]
+    let f32 implicit_mean ← loss.cross_entropy(logits, targets)
+    let f32 explicit_mean ← loss.cross_entropy<via mean>(logits, targets)
+    assert implicit_mean.approx(1.407606, LOSS_TOLERANCE)
+    assert explicit_mean ≡ implicit_mean
+}
+
+test "typed cross_entropy sum policy returns the row total" {
+    let _ logits ← [[0.0, 1.0, 2.0], [2.0, 0.0, 1.0]] ↦ tf32[2, 3]
+    let _ targets ← [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] ↦ tf32[2, 3]
+    let f32 mean_row ← loss.cross_entropy(logits, targets)
+    let f32 total ← loss.cross_entropy<via sum>(logits, targets)
+    assert total.approx(2.815212, LOSS_TOLERANCE)
+    assert total.approx(mean_row * (2.0 ∷ f32), LOSS_TOLERANCE)
 }
 
 test "cross_entropy is invariant to a common row-wise logit shift" {
