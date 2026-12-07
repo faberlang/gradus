@@ -21,7 +21,7 @@ that order. Operative bench law: [`AGENTS.md`](../AGENTS.md) §Benchmarks.
 The §1 claim-tier law and §5 hardware-discipline are unchanged and carry
 into the harness unchanged.
 
-**v1.2.0 delta (2026-12-07)**: the `exempla/token-generation` row is
+**v1.2.0 delta (2026-12-07)**: the former token-generation row is
 withdrawn from §2 — that consumer is gone from the tree, so its isolated
 check in §4.2, the timed example in §4.3, and the pinned generation seed
 in §4.3's parameter table go with it. The surviving checked compile
@@ -233,7 +233,7 @@ and records the delta in the commit message.
 Version history:
 
 - **v1.2.0** (2026-12-07) — workload membership: the
-  `exempla/token-generation` row is withdrawn (the consumer no longer
+  former token-generation row is withdrawn (the consumer no longer
   exists and `./scripta/check-compile` no longer checks it), and §4.2 /
   §4.3 name `exempla/training-loop-mlp` with the gate's `--library-home`
   argument. The withdrawn row's bounded-generation token expectations

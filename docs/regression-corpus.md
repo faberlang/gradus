@@ -10,7 +10,7 @@ GGUF-A1b delivery in `pml5-general-gguf-delivery.md`.
 
 This document inventories the **admitted fixtures and proba pins** that
 form the Gradus regression corpus. The corpus **is** the co-located
-`src/**/*.proba` surface plus the committed fixtures under `fixtures/`
+`+++ faber test` sections in `src/**/*.fab` plus the committed fixtures under `fixtures/`
 and the named structural consumers — not a separate harness.
 
 **Structural green** means: `./scripta/check-source` and
@@ -25,7 +25,7 @@ closeout, never a dev-loop suite.
 
 | Layer | Path | Role |
 | --- | --- | --- |
-| Co-located package tests | `src/*.proba`, `src/model/*.proba` | Compile-level contract + oracle pins per module |
+| Co-located package tests | `src/**/*.fab` (`+++ faber test` sections) | Compile-level contract + oracle pins per module |
 | Model / tokenizer fixtures | `fixtures/safetensors/`, `fixtures/gguf/`, `fixtures/tokenizer/` | Legal fixtures + row-oracle docs, including the three GGUF-A1a manifest fixtures and the GGUF-A3 union-set dequant goldens (`gguf-dequant-goldens.json` + derivation contract) |
 | Exempla consumers | `exempla/gradient-seam`, `exempla/gradient-seam-nolib`, `exempla/training-loop-mlp`, `exempla/gguf-manifest`, `exempla/gguf-inspect`, `exempla/qwen36-35b-inference`, `exempla/dense-rmsnorm`, `exempla/dense-swiglu`, `exempla/dense-llama-adapter`, `exempla/dense-qwen2-adapter`, `exempla/dense-block`, `exempla/dense-model`, `exempla/dense-prefill-smollm2`, `exempla/dense-prefill-qwen2`, `exempla/gguf-admit-qwen35moe`, `exempla/moe-probe` (MODEL-02-U7 adapter handoff), `exempla/qwen35moe-layer-probe` (MODEL-03 executed probe; oracle = trials `m3-ssm-attention-oracle.py` + llama.cpp `dee2a846b`) | Public-surface consumers plus the executed GGUF synthetic proof (40 PASS / 0 FAIL), guarded six-file local inspection receipt, the capstone tokenizer-phase run (LIB-02-U4-1), the REF-01-U1.1 RMSNorm executed proof (32 PASS / 0 FAIL), the executed REF-01-U1.2 SiLU/SwiGLU proof (14 PASS / 0 FAIL), the REF-01-U1.6 llama-adapter executed proof (19 PASS / 0 FAIL), the qwen2 adapter executed proof (23 PASS / 0 FAIL, REF-01-U1.7), the REF-01-U1.5 dense-block executed proof (32 PASS / 0 FAIL), the REF-01-U1.8 dense-model assembly executed proof (37 PASS / 0 FAIL, tied + untied rows + the fail-closed rejection row), the REF-01-U1.9 compiled-route consumer `dense-prefill-smollm2` (FINAL stop at radix `2ed9914e4` / faber `b1adfc9`: packet faber green; rust emit reaches cargo; rustc 258 errors, first `cast cannot be followed by a method call` — no executed logits), the REF-01-U1.10 Qwen2.5-0.5B prefill consumer (FINAL stop at radix `2ed9914e4`: packet `faber` green; PKG001 closed; rustc cargo-101, first `E0015` const `vec!`; prior PKG001 at `3853d4b8f`, E0432 at `b919052f0`, `CODEGEN001` on `7863624e2`), the guarded real-file qwen35moe admission receipt (MODEL-01-M7), and the MODEL-03 per-layer probe receipt (prefill + one-token decode, `DIVERGENCE=none` under the derived band) |
 | Admission conformance | `tests/admission_conformance.fab` | Capsule admission composition check |
@@ -35,9 +35,9 @@ tests live under `src/model/`.
 
 ---
 
-## 2. Proba inventory (structural)
+## 2. Historical suite inventory (structural)
 
-Live co-located suites (45 files):
+Selected historical inventory below; `.proba` paths refer to the former layout, not live files. Current suites live in `+++ faber test` sections of `.fab` files:
 
 | Suite | Module / surface | Pin class (summary) |
 | --- | --- | --- |
@@ -56,11 +56,11 @@ Live co-located suites (45 files):
 | `src/checkpoint.proba` | `gradus:checkpoint` | Epoch/step validation, versioned envelope round-trip, signed RNG state, malformed-wire rejection, verbatim optimizer-state carry |
 | `src/mlp.proba` | training composition | U6 convergence / resume trajectory and generic optimizer updates |
 | `src/metrics.proba` | `gradus:metrics` | Accuracy / metric record |
-| `src/tokenizer.proba` | `gradus:tokenizer` | Identity + **`is_eog` {0,2}** + EOG admission rejects + **LIB-02-U2 byte-level BPE word oracle** (`transformers` → `[4549, 382]`, `สวัสดี` → `[34469, 168607]`, `人工智能` → `[109015]`, decode round-trips, typed error rows) + **LIB-02-U3 composed full-prompt oracle** (scanner + special/EOG/BOS/chat policy rows, Probe A/B exact id lists §4.8) |
+| `src/tokenizer.fab` | `gradus:tokenizer` | Identity + EOG admission rejects + **LIB-02-U2 byte-level BPE word oracle** (`transformers` → `[4549, 382]`, `สวัสดี` → `[34469, 168607]`, `人工智能` → `[109015]`, decode round-trips, typed error rows) + **LIB-02-U3 composed full-prompt oracle** (scanner + special/EOG/BOS/chat policy rows, Probe A/B exact id lists §4.8) |
 | `src/decode.fab` (co-located `+++ faber test`) | `gradus:decode` | Logits @ **5e-4**; **tokens `[0]` / `[1, 1]`**; reset/replay; first-token-divergence |
-| `src/cache.proba` | `gradus:cache` | KV identity + `redintegra` |
+| `src/cache.fab` | `gradus:cache` | KV identity + reset |
 | `src/sampling.proba` | `gradus:sampling` | Softmax / filters @ **5e-4** |
-| `src/generation.proba` | `gradus:generation` | Config + cursor limits + `cursor_redintegra` |
+| `src/generation_test.fab` | `gradus:generation` | Config + cursor limits + `cursor_reset` |
 | `src/gradus.proba` | facade composition | MLP / GELU composition @ **5e-4** |
 | `src/model/capsule.proba` | capsule admission (schema 2) | Schema-2 admission (identity + manifest) + **schema-1 rejection** (`SchemaVetus`) + identity wire |
 | `src/model/safetensors.proba` | Safetensors row | Fixture bytes + digest + tokenizer mismatch |
@@ -77,8 +77,7 @@ Live co-located suites (45 files):
 | `src/model/moe.proba` | `gradus:model/moe` (MODEL-02-U3…U6) | MoE fail-closed configuration/carrier/window/non-finite rows; router logits, stabilized softmax, deterministic lowest-index ties, top-k renormalization; bounded rank-3 expert dispatch; hand-computed full-layer weighted accumulation plus gated shared expert |
 | `src/model/qwen35moe_state.proba` | `gradus:model/qwen35moe_state` (MODEL-03) | Hybrid SSM/attention state pins: schedule derivation rows (41-block/40-trunk + interval-1 degenerate) + fail-closed bounds; fresh state typing + exact equality; session identity round-trip + reset; RoPE pair-norm preservation; hand-computed 2-cell delta rule; prefill≡incremental equivalence for linear and full layers; replay determinism |
 
-Every suite header states **EVIDENCE HONESTY (CTO Q2)**: structural /
-compile-level proof; executed value-identity deferred.
+The historical inventory is not an execution receipt; current test sections are enumerated in §5.2.
 
 ---
 
@@ -122,23 +121,23 @@ PML6-U4 / the correctness wave. Loss of any pin is a corpus defect.
 | --- | --- |
 | **Pin** | Greedy bounded generation emits **`[0]`** (length 1), not `[0,0]` |
 | **Why** | First drawn token `0` is an admitted EOG token; EOG-stop terminates (`0d50d60`) |
-| **EOG set** | `{0, 2}` via `tokenizer.is_eog` |
+| **EOG set** | `{0, 2}` via `decoder.is_eog` on the generation config |
 | **Ceiling** | `maxima_verborum` is a ceiling, never a promise of exact length |
 | **Live** | `src/decode.fab` (co-located `+++ faber test`) — `"the greedy bounded run (temp 0) draws the f64-oracle tokens [0] ..."` |
-| **Evidence class** | Structural oracle expectation — the expected list is an f64 evaluation of the documented decode → sampling → cursor arithmetic, asserted in the co-located suite. The case does run on the CPU device route under `faber test`, but that is a check of the documented arithmetic, **not** token identity against an external model oracle, not a passing corpus case, and not consumer coverage. |
-| **Consumer** | None. The former `exempla/token-generation` consumer is deleted from the tree; no exemplum carries this pin today. |
+| **Evidence class** | Structural oracle expectation — the expected list is an f64 evaluation of the documented decode → sampling → cursor arithmetic, asserted in the co-located suite. This is **not** executed token identity against an external model oracle, a passing corpus case, or consumer coverage. |
+| **Consumer** | None. The former token-generation consumer is deleted from the tree; no exemplum carries this pin today. |
 
 ### 4.2 Seeded stochastic tokens `[1, 1]`
 
 | Field | Value |
 | --- | --- |
-| **Pin** | Seeded run emits **`[1, 1]`** (length 2) |
+| **Pin** | Seeded run asserts **`[1, 1]`** (length 2) |
 | **Seed** | request seed `6078976838730937422` (`ORACLE_REQUEST_SEED`); its splitmix64 whitening (`config.seed`) is the oracle stream state `8742514861359412281` the f64 xorshift pins run on (`src/decode.fab:1245–1253`) |
 | **Config** | `temperatura 1.0`, neutral top-k / top-p / min-p / penalty; `maxima_verborum 2`; admitted EOG ids `[0, 2]` |
-| **Why** | Neither drawn token is in the EOG set `{0, 2}`, so the two-token ceiling — not EOG-stop — ends the run, and the assertion is length 2 |
+| **Why** | If the structural expectation holds, neither token is EOG and the two-token ceiling binds. The loop appends before checking EOG, so an EOG token would be included. |
 | **Live** | `src/decode.fab` (co-located `+++ faber test`) — `"the seeded stochastic bounded run ... draws the f64-oracle tokens [1, 1]"` |
-| **Evidence class** | Structural oracle expectation, same limit as §4.1 — an f64 evaluation of the documented arithmetic checked by the co-located case (the adjacent cursor-limit case pins the no-EOG premise), not token identity against an external oracle and not a consumer receipt. |
-| **Consumer** | None. The former `exempla/token-generation` consumer is deleted from the tree. |
+| **Evidence class** | Structural oracle expectation, same limit as §4.1 — an f64 evaluation of the documented arithmetic checked by the co-located case (the current aggregate asserts `[1, 1]`), not token identity against an external oracle and not a consumer receipt. |
+| **Consumer** | None. The former token-generation consumer is deleted from the tree. |
 
 ### 4.3 Capsule schema-1 rejection pin (schema-2 boundary)
 
@@ -146,18 +145,18 @@ PML6-U4 / the correctness wave. Loss of any pin is a corpus defect.
 | --- | --- |
 | **Pin** | A **schema-1** stamp fails closed at the capsule boundary — the constructor (`construct_manifest`), `verify`, and the identity wire form all reject it |
 | **Stamp** | `"1.0.0"` (`F_SCHEMA` is `"2.0.0"`; schema 1 is retired, A1C-M1) |
-| **Message class** | `schema 1 is retired — capsule schema is 2.0.0` (`AdmissionError.SchemaVetus`) |
+| **Message class** | `schema 1 is retired — capsule schema is 2.0.0` (`RetiredSchema`) |
 | **Why** | Schema 1 is retired at the schema-2 boundary; a schema-1 call site also fails to compile (the schema-2 constructor has no schema-1 signature) |
-| **Live** | `src/model/capsule.proba` — the `"capsule schema-1 rejection"` probandum (`construct_manifest rejects a schema-1 stamp`, `verify rejects a schema-1-stamped capsule`, `deserialization rejects a schema-1-stamped wire`) |
-| **Sibling** | `src/tokenizer.proba` rejects `"1,5"` / non-sorted / empty EOG; `is_eog` admits only `{0,2}` — EOG identity lives in `gradus:tokenizer`, not the schema-2 capsule |
+| **Live** | `src/model/capsule.fab` — the `"capsule schema-1 rejection"` probandum (`construct_manifest rejects a schema-1 stamp`, `verify rejects a schema-1-stamped capsule`, `deserialization rejects a schema-1-stamped wire`) |
+| **Sibling** | `src/tokenizer.fab` accepts `"1,5"` and rejects non-sorted EOG; the decode fixture uses `decoder.is_eog` with its configured `{0,2}` |
 
 ### 4.4 Reset / replay determinism
 
 | Field | Value |
 | --- | --- |
 | **Pin** | Same seed + input → same tokens (two independent runs; `prima_divergentia` = no divergence) |
-| **Reset** | `decode.redintegra` / `generation.cursor_redintegra` restore fresh position/context rules |
-| **Live** | `src/decode.fab` (co-located `+++ faber test`) — `"reset/replay determinism: same seed + input → same tokens"`; PML5-U5 session reset block; `src/generation.proba` cursor reset; `src/cache.proba` cache `redintegra` |
+| **Reset** | `decode.reset` / `decoder.cursor_reset` restore fresh position/context rules |
+| **Live** | `src/decode.fab` (co-located `+++ faber test`) — `"reset/replay determinism: same seed + input → same tokens"`; PML5-U5 session reset block; `src/generation_test.fab` cursor reset; `src/cache.fab` cache reset |
 | **Rule** | First-token-divergence comparison only — never text similarity (`src/decode.fab` first-token-divergence suite) |
 
 ### 4.5 Supporting numeric / training pins (corpus, not retuned)
@@ -312,28 +311,29 @@ rg -n 'test "the (greedy|seeded stochastic) bounded run' src/decode.fab
 rg -n 'ORACLE_REQUEST_SEED = 6078976838730937422' src/decode.fab
 
 # Capsule schema-1 rejection (schema-2 boundary)
-rg -n 'schema 1 is retired — capsule schema is 2\.0\.0' src/model/capsule.proba
-rg -n '1,5' src/tokenizer.proba
+rg -n 'schema 1 is retired — capsule schema is 2\.0\.0' src/model/capsule.fab
+rg -n 'rejects a malformed EOG set|"1,5"' src/tokenizer.fab
 
 # Reset / replay + first-token-divergence
-rg -n 'reset/replay determinism|prima_divergentia|first-token-divergence' \
-  src/decode.fab
+rg -n 'reset/replay determinism|prima_divergentia|first-token-divergence|decode.reset' src/decode.fab
+rg -n 'cursor_reset resets' src/generation_test.fab
+rg -n 'test "reset keeps capacity' src/cache.fab
 
 # is_eog binding
-rg -n 'is_eog' src/tokenizer.proba src/tokenizer.fab
+rg -n 'decoder.is_eog' src/decode.fab src/generation_test.fab
 
 # Fixture files present
 test -f fixtures/safetensors/smollm2-360m-scaled-row.safetensors
 test -f fixtures/gguf/smollm2-360m-scaled-row.gguf
 test -f fixtures/tokenizer/tokenizer-identity-oracle.md
 
-# Proba count stays the admitted co-located surface
-find src -name '*.proba' | wc -l   # expect 44 at this corpus version
+# Current test-bearing files (inventory, not a fixed count or execution receipt)
+rg -l '^\+\+\+ faber test' src -g '*.fab' | sort
 
-# REF-01-U1.8 dense-model pins in the proba + the executed exempla
-rg -n 'LG_T_|LG_U_|token id out of range for the embedding|positions must match the token count' \
-  src/model/dense.proba
-rg -n 'reject-missing|tied_0_0|untied_1_7' exempla/dense-model/src/main.fab
+# The old dense-model full-graph suite and exemplum are gone; these are
+# narrower surviving embedding and descriptor checks, not replacement logits.
+rg -n 'gather_carrier stacks|token id out of range for the embedding' src/nn.fab
+rg -n 'resolves lm_head from the tensor set' src/model/dense_qwen2.fab
 
 # GGUF-A3 goldens fixtures present
 test -f fixtures/gguf/gguf-dequant-goldens.json
@@ -341,18 +341,18 @@ test -f fixtures/gguf/gguf-dequant-goldens-oracle.md
 
 # LIB-02-U1 tokenizer metadata pins (counts, special ids, error rows)
 rg -n 'TOKENS_PIN|MERGES_PIN|BOS_PIN|EOS_PIN|PAD_PIN|248320|247587|248044|248046|248055' \
-  src/model/gguf_manifest.proba
+  src/model/gguf_manifest.fab
 rg -n 'metadata array is not an integer array|metadata value is not a GGUF string array' \
   src/model/gguf_manifest.fab
 
 # MODEL-01 qwen35moe admission suite + exemplum (M8 inventory)
-rg -n 'MODEL-01-M6 admission entry point and typed refusal matrix' \
-  src/model/qwen35moe.proba
+rg -n 'MODEL-01-M6 admission entry point' \
+  src/model/qwen35moe.fab
 test -d exempla/gguf-admit-qwen35moe
 test -f exempla/gguf-admit-qwen35moe/README.md
 
 # MODEL-03 hybrid SSM/attention state suite + executed probe exemplum
-rg -n 'linear iff|full_attention_interval' src/model/qwen35moe_state.proba
+rg -n 'linear iff|full_attention_interval' src/model/qwen35moe_state.fab
 rg -n 'PREFILL\+DECODE: PASS' exempla/qwen35moe-layer-probe/src/main.fab
 test -f exempla/qwen35moe-layer-probe/README.md
 ```
@@ -382,7 +382,7 @@ Until then, §5.1–§5.2 are the only green criteria for this document.
 | 3 BERT-tiny training arch | `src/nn.proba`, `src/attention.proba`, `src/transformer.proba`, `src/gradus.proba` |
 | 4 SmolLM2-360M scaled inference arch | `src/attention.proba`, `src/transformer.proba`, `src/model/dense_llama.proba` + GGUF fixture facts + `exempla/dense-rope` (REF-01-U1.3 executed proof) + `exempla/dense-llama-adapter` (REF-01-U1.6) |
 | 5 PML4 training layer | `src/loss.proba`, `src/gradient.proba`, `src/optimize.proba`, `src/mlp.proba`, `src/metrics.proba`, `exempla/training-loop-mlp` |
-| 6 PML5 inference layer | `src/decode.fab` (token pins), `src/cache.proba`, `src/sampling.proba`, `src/generation.proba`, `src/tokenizer.proba` |
+| 6 PML5 inference layer | `src/decode.fab` (structural token pins), `src/cache.fab`, `src/sampling.fab`, `src/generation_test.fab`, `src/tokenizer.fab` |
 | 7 REF-01 dense reference — RMSNorm | `src/nn.proba` (rmsnorm rows), `exempla/dense-rmsnorm` (32 PASS / 0 FAIL) |
 
 Reject-log rows (R3/R4/R5/R9/R10/R11 and "no executed-identity upgrade")
