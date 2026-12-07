@@ -1,0 +1,225 @@
++++ toml
+locale = "en"
+
++++ faber
+# Split-K decode softmax and prefill NN GEMM device kernels, shape-generic over
+# every tensor axis.
+#
+# Public import: import from "gradus:decode_split" let dsplit
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# Companions to `gradus:decode_step` for workloads that split row softmax
+# across `P` lanes per head (`softmax_part` -> `softmax_fin` ->
+# `softmax_probabilities`) or multiply batched activations against `[In, Out]`
+# prefill weights (`matmul_nn_gemm`).
+
+# Split-K row softmax phase 1: lane `[h, p]` computes the partial `(max, sum_exp)`
+# over strided active columns `c = p, p + P, ... <= sppos`. Empty partitions
+# (`p > sppos` or out-of-range `sppos`) write `spsm[[h, p]] = 0.0` so
+# `softmax_fin` ignores them cleanly.
+@ public
+kernel softmax_part<size H, size C, size P>(tensor<f32, [H, P]> spdom, tensor<f32, [H, C]> spsc, mut tensor<f32, [H, P]> spmx, mut tensor<f32, [H, P]> spsm, i32 sppos) → void {
+    let i32 p_step ← P ↦ i32 ⊥ 1
+
+    for from spdom at [h, p] thread lane {
+        mut f32 m ← 0.0
+        mut f32 acc ← 0.0
+
+        if sppos ≽ 0 and sppos ≺ C and p_step ≻ 0 and p ≼ sppos {
+            let i32 steps ← (sppos - p) / p_step + 1
+            m ← spsc[[h, p]]
+
+            for range 1 ‥ steps let step_idx {
+                let i32 c ← p + step_idx * p_step
+                let f32 sc ← spsc[[h, c]]
+
+                if sc ≻ m {
+                    m ← sc
+                }
+            }
+
+            for exclusive steps let step_idx {
+                let i32 c ← p + step_idx * p_step
+                acc ← acc + (spsc[[h, c]] - m).exp()
+            }
+        }
+
+        spmx[[h, p]] ← m
+        spsm[[h, p]] ← acc
+    }
+}
+
+# Split-K row softmax phase 2: merges `P` partial `(max, sum_exp)` pairs per head
+# into global row max `sfmx[h]` and denominator `sfsm[h]`.
+@ public
+kernel softmax_fin<size H, size P>(tensor<f32, [H]> sfdom, tensor<f32, [H, P]> sfpm, tensor<f32, [H, P]> sfps, mut tensor<f32, [H]> sfmx, mut tensor<f32, [H]> sfsm) → void {
+    for from sfdom at [h] thread lane {
+        mut bool has_any ← false
+        mut f32 m ← 0.0
+
+        for exclusive P let p {
+            if sfps[[h, p]] ≻ 0.0 {
+                let f32 pm ← sfpm[[h, p]]
+
+                if not has_any or pm ≻ m {
+                    m ← pm
+                    has_any ← true
+                }
+            }
+        }
+
+        mut f32 acc ← 0.0
+
+        if has_any {
+            for exclusive P let p {
+                let f32 ps ← sfps[[h, p]]
+
+                if ps ≻ 0.0 {
+                    acc ← acc + ps * (sfpm[[h, p]] - m).exp()
+                }
+            }
+        }
+
+        sfmx[[h]] ← m
+        sfsm[[h]] ← acc
+    }
+}
+
+# Split-K row softmax phase 3: computes normalized probabilities once per score
+# element for `c <= prpos`, zeroing masked columns past `prpos`.
+@ public
+kernel softmax_probabilities<size H, size C>(tensor<f32, [H, C]> prsc, tensor<f32, [H]> prmx, tensor<f32, [H]> prsm, mut tensor<f32, [H, C]> prp, i32 prpos) → void {
+    for from prsc at [h, c] thread lane let s {
+        if prpos ≽ 0 and c ≼ prpos and prsm[[h]] ≻ 0.0 {
+            prp[[h, c]] ← (s - prmx[[h]]).exp() / prsm[[h]]
+        }
+        else {
+            prp[[h, c]] ← 0.0
+        }
+    }
+}
+
+# Full-batch tiled GEMM with [In, Out] weights: mmy = mmx ⋅ mmw.
+# Companion to `decode_step.matmul_nt_gemm` (which multiplies by `[Out, In]` weights).
+@ public
+kernel matmul_nn_gemm<size B, size K, size N>(tensor<f32, [B, K]> mmx, tensor<f32, [K, N]> mmw, mut tensor<f32, [B, N]> mmy) → void {
+    mmy ⇇ mmx ⋅ mmw
+}
+
++++ faber test
+# Co-located package tests for decode_split.fab. Runs through KIR on CPU and Metal.
+
+import from "gradus:decode_split" let dsplit
+import from "gradus:decode_step" let ds
+
+fn close(f32 a, f32 b) → bool {
+    return (a - b).abs() ≺ 0.0001
+}
+
+test "decode_split softmax matches row_softmax_prefix on partial partitions, extreme negatives, and out-of-range pos" {
+    mut tensor<f32, [2, 10]> sc ← tf32[2, 10] {}
+    let tensor<f32, [2, 4]> spdom ← tf32[2, 4] {}
+    let tensor<f32, [2]> hdom ← tf32[2] {}
+    mut tensor<f32, [2, 4]> pm ← tf32[2, 4] {}
+    mut tensor<f32, [2, 4]> ps ← tf32[2, 4] {}
+    mut tensor<f32, [2]> mx ← tf32[2] {}
+    mut tensor<f32, [2]> sm ← tf32[2] {}
+    mut tensor<f32, [2, 10]> pr_split ← tf32[2, 10] {}
+    mut tensor<f32, [2, 10]> pr_ref ← tf32[2, 10] {}
+
+    for exclusive 10 let c {
+        sc[[0, c]] ← ((c * 3 % 7) ↦ f32) * 0.4 - 1.2
+        # Row 1 sits below -3.0e38 to confirm max init comes from data, not a hardcoded floor.
+        sc[[1, c]] ← -3.2e38
+    }
+
+    # Case 1: pos = 6 (7 active cols, P = 4 -> 2, 2, 2, 1 elements per partition)
+    dsplit.softmax_part(spdom, sc, mut pm, mut ps, 6)
+    dsplit.softmax_fin(hdom, pm, ps, mut mx, mut sm)
+    dsplit.softmax_probabilities(sc, mx, sm, mut pr_split, 6)
+    ds.row_softmax_prefix(hdom, sc, mut pr_ref, 7)
+
+    for exclusive 2 let h {
+        mut f32 row_sum ← 0.0
+
+        for exclusive 10 let c {
+            assert close(pr_split[[h, c]], pr_ref[[h, c]])
+            row_sum ← row_sum + pr_split[[h, c]]
+
+            if c ≻ 6 {
+                assert pr_split[[h, c]] ≡ 0.0
+            }
+        }
+
+        assert close(row_sum, 1.0)
+    }
+
+    # Case 2: pos = 1 (2 active cols < P = 4 -> trailing partitions empty)
+    dsplit.softmax_part(spdom, sc, mut pm, mut ps, 1)
+    dsplit.softmax_fin(hdom, pm, ps, mut mx, mut sm)
+    dsplit.softmax_probabilities(sc, mx, sm, mut pr_split, 1)
+    ds.row_softmax_prefix(hdom, sc, mut pr_ref, 2)
+
+    for exclusive 2 let h {
+        mut f32 row_sum ← 0.0
+
+        for exclusive 10 let c {
+            assert close(pr_split[[h, c]], pr_ref[[h, c]])
+            row_sum ← row_sum + pr_split[[h, c]]
+
+            if c ≻ 1 {
+                assert pr_split[[h, c]] ≡ 0.0
+            }
+        }
+
+        assert close(row_sum, 1.0)
+    }
+
+    # Case 3: negative pos zeroes every output probability cleanly.
+    dsplit.softmax_part(spdom, sc, mut pm, mut ps, -1)
+    dsplit.softmax_fin(hdom, pm, ps, mut mx, mut sm)
+    dsplit.softmax_probabilities(sc, mx, sm, mut pr_split, -1)
+
+    for exclusive 2 let h {
+        for exclusive 10 let c {
+            assert pr_split[[h, c]] ≡ 0.0
+        }
+    }
+}
+
+test "decode_split matmul_nn_gemm matches hand-computed values and matmul_nt_gemm" {
+    mut tensor<f32, [4, 2]> x ← tf32[4, 2] {}
+    mut tensor<f32, [3, 2]> w_nt ← tf32[3, 2] {}
+    mut tensor<f32, [2, 3]> w_nn ← tf32[2, 3] {}
+    mut tensor<f32, [4, 3]> y_nt ← tf32[4, 3] {}
+    mut tensor<f32, [4, 3]> y_nn ← tf32[4, 3] {}
+
+    for exclusive 4 let b {
+        for exclusive 2 let k {
+            x[[b, k]] ← ((b * 2 + k + 1) ↦ f32) * 0.5
+        }
+    }
+
+    for exclusive 3 let n {
+        for exclusive 2 let k {
+            let f32 v ← ((n * 2 + k + 1) ↦ f32) * 0.5
+            w_nt[[n, k]] ← v
+            w_nn[[k, n]] ← v
+        }
+    }
+
+    ds.matmul_nt_gemm(w_nt, x, mut y_nt)
+    dsplit.matmul_nn_gemm(x, w_nn, mut y_nn)
+
+    for exclusive 4 let b {
+        for exclusive 3 let n {
+            assert close(y_nn[[b, n]], y_nt[[b, n]])
+        }
+    }
+
+    # Independent exact binary-dyadic checks:
+    # x[0]=[0.5, 1.0] . w[:,0]=[0.5, 1.0] = 1.25;
+    # x[3]=[3.5, 4.0] . w[:,2]=[2.5, 3.0] = 20.75.
+    assert close(y_nn[[0, 0]], 1.25)
+    assert close(y_nn[[3, 2]], 20.75)
+}
