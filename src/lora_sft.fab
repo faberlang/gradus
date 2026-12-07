@@ -518,8 +518,10 @@ fn model_backward_accum<size T, size V, size D, size QD, size KVD, size F, size 
     }
 }
 
-# Device-side squared L2 norm accumulation across all 14 * L LoRA adapter gradient tensors
-# into a single scalar device buffer (1 scalar readback instead of 14 * L tensor readbacks).
+# Device-side overflow-safe squared L2 norm across all 14 * L LoRA adapter gradient tensors:
+# Pass 1 finds global max_abs on device (mapping any NaN/+/-Inf to +Inf);
+# Pass 2 accumulates sum((g / max_abs)^2) in [0, N] on device and rescales in f64,
+# preventing f32 overflow on finite, clippable gradients whose squared sum exceeds f32 max.
 @ public
 fn grad_bank_sq_norm_device<size D, size QD, size KVD, size F, size R>(LoraGradBank<size D, size QD, size KVD, size F, size R> g, int num_layers, mut tensor<f32, [1]> sq_acc) → f64 ⇥ LoraSftError {
     require num_layers ≽ 1 throw variant InvalidConfig { message = "num_layers must be >= 1" }
@@ -532,25 +534,60 @@ fn grad_bank_sq_norm_device<size D, size QD, size KVD, size F, size R>(LoraGradB
         let _ lg ← g.layers[l]
 
         do device {
-            optimize.grad_sq_sum_accum(lg.daq, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dbq, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dak, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dbk, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dav, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dbv, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dao, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dbo, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dag, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dbg, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dau, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dbu, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dad, mut sq_acc)
-            optimize.grad_sq_sum_accum(lg.dbd, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.daq, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dbq, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dak, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dbk, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dav, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dbv, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dao, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dbo, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dag, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dbg, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dau, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dbu, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dad, mut sq_acc)
+            optimize.grad_abs_max_accum(lg.dbd, mut sq_acc)
         }
     }
 
-    let list<f32> out ↤ sq_acc
-    return out[0] ↦ f64
+    let list<f32> max_out ↤ sq_acc
+    let f32 scale ← max_out[0]
+
+    if not dtype.finite(scale) {
+        return 0.0 / 0.0
+    }
+
+    if scale ≡ 0.0 ∷ f32 {
+        return 0.0
+    }
+
+    optimize.zero_scalar_f32(mut sq_acc)
+
+    for exclusive num_layers let l {
+        let _ lg ← g.layers[l]
+
+        do device {
+            optimize.grad_scaled_sq_sum_accum(lg.daq, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dbq, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dak, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dbk, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dav, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dbv, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dao, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dbo, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dag, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dbg, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dau, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dbu, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dad, scale, mut sq_acc)
+            optimize.grad_scaled_sq_sum_accum(lg.dbd, scale, mut sq_acc)
+        }
+    }
+
+    let list<f32> sum_out ↤ sq_acc
+    let f64 s64 ← scale ↦ f64
+    return (sum_out[0] ↦ f64) * s64 * s64
 }
 
 # Sum of squared L2 norms across all 14 * L LoRA adapter gradient tensors.
@@ -913,6 +950,7 @@ test "lora_sft step-0 base preservation and fail-closed guards" {
 }
 
 test "lora_sft non-finite gradient rejection leaves adapters and moments unchanged" {
+    mut tf32[1] sq_acc ← tf32[1] {}
     let _ outcome ← trap {
         let random.Seed s0 ← random.construct_seed(99)
         let _ r ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(2, 1.0 ∷ f32, s0)
@@ -958,6 +996,25 @@ test "lora_sft non-finite gradient rejection leaves adapters and moments unchang
         for exclusive bd1_before.length() let i {
             assert bd1_after[i] ≡ bd1_before[i]
         }
+
+        # Two finite 1.4e19 gradients have squared sum 3.92e38 > f32 max,
+        # yet a finite clippable norm (~1.9799e19) that must not overflow to +Inf.
+        mut _ g_big ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        lora_sft.zero_grad_bank(mut g_big, 1)
+        g_big.layers[0].daq[[0, 0]] ← 14000000000000000000.0 ∷ f32
+        g_big.layers[0].daq[[1, 0]] ← 14000000000000000000.0 ∷ f32
+        let f64 big_sq ← lora_sft.grad_bank_sq_norm_device(g_big, 1, mut sq_acc)
+        let f64 big_norm ← big_sq.sqrt()
+        assert (big_norm ↦ f32).finite()
+        let f64 expected_sq ← 2.0 * 14000000000000000000.0 * 14000000000000000000.0
+        assert (big_sq - expected_sq).abs() ≺ expected_sq * 0.0001
+        let f32 clip_s ← 1.0 / big_norm ↦ f32
+        assert clip_s.finite() and clip_s ≻ 0.0 ∷ f32
+
+        # NaN in any element must still return non-finite squared norm via grad_bank_sq_norm_device
+        g_big.layers[0].dbd[[0, 0]] ← (0.0 ∷ f32) / (0.0 ∷ f32)
+        let f64 nan_sq ← lora_sft.grad_bank_sq_norm_device(g_big, 1, mut sq_acc)
+        assert not (nan_sq ↦ f32).finite()
     }
     match outcome {
         case returned let ? { }
