@@ -5,8 +5,7 @@ locale = "en"
 # Transformer architecture facade.
 #
 # Public import: import from "gradus:transformer" transformer
-# Depends on: gradus:tensor, gradus:math, gradus:nn, gradus:attention/rope,
-#             gradus:attention/gqa, gradus:cache/kv
+# Depends on: gradus:tensor, gradus:math, gradus:nn, gradus:rope
 #
 # Will split into nested leaves when ≽2 transformer components are
 # implemented:
@@ -18,15 +17,11 @@ locale = "en"
 # It does not own its training loop and must not depend on training-control
 # modules. No module owns a backend or device handle.
 #
-# The production block composes the gradus:nn / gradus:attention / gradus:math
-# families over the staged carrier. Exact architecture fixtures belong in the
-# co-located proba or in exempla, rather than in this public module.
+# The production block composes the gradus:nn / gradus:rope / gradus:math
+# families on typed tensors and @ kernels. Exact architecture fixtures belong
+# in the co-located proba or in exempla, rather than in this public module.
 
-import from "gradus:attention/rope"
-
-import from "gradus:attention/gqa"
-
-import from "gradus:cache/kv"
+import from "gradus:rope"
 
 import from "gradus:math"
 
@@ -35,49 +30,19 @@ import from "gradus:nn"
 import from "gradus:tensor"
 
 # =========================================================================
-# PML3-U3 — production surface (shape-generic transformer block, forward-only,
-# typed errors)
+# Typed surface — transformer block over pinned tensors and @ kernels.
 # =========================================================================
 #
-# --- Contract (pml3-delivery.md PML3-U3) ---------------------------------
-# A transformer block (attention + FFN + residual + norms) composes over the
-# primitive surface, is forward-only, and matches the CPU oracle for the
-# training row and the selected inference row; the block is usable by both
-# PML4 training and PML5 inference. The F32 row is the admitted row.
-#
-# --- Block structure (matching the accepted fragment arithmetic) ----------
-#   ln1 = layernorm(x, ln1_s, ln1_o)                    # pre-LN
-#   qb  = linear(ln1, wq, bq); kb = linear(ln1, wk, bk); vb = linear(ln1, wv, bv)
-#   ctx = attention(qb, kb, vb, scale [, positions, dim])   # mode-selected
-#   ao  = linear(ctx, wo, bo)
-#   r1  = x + ao                                        # residual 1
-#   ln2 = layernorm(r1, ln2_s, ln2_o)                   # post-LN
-#   h1  = linear(ln2, wf1, bf1); a1 = gelu(h1); h2 = linear(a1, wf2, bf2)
-#   r2  = r1 + h2                                       # residual 2 (residual stream + FFN)
-#   return ln3 = layernorm(r2, ln3_s, ln3_o)             # pre-loss LN -> block output
-# Residual-2 matches dense_block / llama GI2-1 (add to the residual stream).
-# The attention sub-block is mode-selected so the
-# same block serves the selected inference row (causal + RoPE, mode 2)
-# and the causal row (mode 1).
-#
-# Attention modes (mode): 0 = scaled_dot_product (plain — the training-row
-# proof), 1 = scaled_dot_product_causal, 2 = scaled_dot_product_causal_rope
-# (the inference row; positions + dim are the RoPE arguments).
+# --- Contract -------------------------------------------------------------
+# A transformer block (attention + FFN + residual + norms) forward-only, with
+# typed errors: dense_block_static over the attention, RoPE, score, softmax,
+# context, output-projection, fused add/norm and SwiGLU kernels below.
 #
 # --- Autograd independence (PML3 thesis, forward-without-autograd) --------
 # This module imports NO autograd surface (no gradus:gradient, no @ radix
-# backward, no companion ABI). The block is a pure value function over the
-# staged carrier; the co-located proba exercises it with no autograd import.
+# backward, no companion ABI). The block is a pure value function.
 #
 # --- Compiler-boundary notes ---------------------------------------------
-#   * Shape generics are not available in library context (SEM014 — the
-#     nn.fab posture); the staged carrier carries runtime shapes, so the
-#     block is shape-generic at runtime and R3-compliant (no one-row/one-
-#     shape narrowing in the public API).
-#   * The CPU reference evaluates the block in f64 (FMIR stepper — the
-#     pinned bert-tiny-fragment intermediates.json); this surface is f32
-#     self-hosted. Row tests compare with the documented 5e-4 tolerance
-#     (approx), not bit equality (the nn.fab / attention.fab posture).
 #   * Sub-call errors (NnError / AttentionError / MathError) are mapped into
 #     TransformerError by their documented message text, preserving the text
 #     (the nn.fab linear mapping pattern — cross-module enum variants are
@@ -223,157 +188,6 @@ fn from_attention_error(rope.AttentionError err) → TransformerError {
 # (the fragment's pre-LN / post-LN / pre-loss LN all use 1e-5).
 const f32 LAYERNORM_EPSILON = 0.00001 ∷ f32
 
-# -------------------------------------------------------------------------
-# Private helpers — each wraps a primitive sub-call and maps its typed error
-# into TransformerError preserving the documented message text (the nn.fab
-# linear mapping pattern).
-# -------------------------------------------------------------------------
-
-# linear wrapper — nn.linear_carrier → TransformerError.
-fn linear(tensor.NumericBlock x, tensor.NumericBlock w, tensor.NumericBlock b) → tensor.NumericBlock ⇥ TransformerError {
-    return nn.linear_carrier(x, w, b)
-}
-
-# gelu wrapper — nn.gelu_carrier → TransformerError.
-fn gelu(tensor.NumericBlock x) → tensor.NumericBlock ⇥ TransformerError {
-    return nn.gelu_carrier(x)
-}
-
-# layernorm wrapper — nn.layernorm_carrier → TransformerError (fixed 1e-5 epsilon).
-fn layernorm(tensor.NumericBlock x, tensor.NumericBlock s, tensor.NumericBlock o) → tensor.NumericBlock ⇥ TransformerError {
-    return nn.layernorm_carrier(x, s, o, LAYERNORM_EPSILON)
-}
-
-# add wrapper — math.add_carrier → TransformerError.
-fn add(tensor.NumericBlock a, tensor.NumericBlock b) → tensor.NumericBlock ⇥ TransformerError {
-    return math.add_carrier(a, b)
-}
-
-# attention wrapper — mode-selected attention → TransformerError.
-fn attention_for_mode(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, f32 scale, int mode, list<int> positions, int dim) → tensor.NumericBlock ⇥ TransformerError {
-    switch mode {
-        case 2 {
-            return gqa.scaled_dot_product_causal_rope(q, k, v, scale, positions, dim)
-        }
-        case 1 {
-            return gqa.scaled_dot_product_causal(q, k, v, scale)
-        }
-        default {
-            return gqa.scaled_dot_product(q, k, v, scale)
-        }
-    }
-}
-
-# -------------------------------------------------------------------------
-# transformer_block — the shape-generic transformer block. Composes the
-# primitive surface (nn + attention) over the staged carrier, forward-only.
-#
-#   x      [T,D] input
-#   ln1_s/o [D]  pre-LN affine
-#   wq/bq/wk/bk/wv/bv/wo/bo  attention projections ([D,D]/[D] per-channel)
-#   ln2_s/o [D]  post-LN affine
-#   wf1/bf1/wf2/bf2          FFN ([D,F]/[F]/[F,D]/[D] per-channel)
-#   ln3_s/o [D]  pre-loss LN affine
-#   scale    dk scaling factor (1/sqrt(dk))
-#   mode    attention mode: 0 plain (training row), 1 causal, 2 causal+rope
-#   positions RoPE positions (mode 2)
-#   dim      RoPE rotation width over the last axis (mode 2)
-#
-# Returns ln3 — the pre-loss LN output. Shape-generic at runtime (R3).
-# -------------------------------------------------------------------------
-
-@ public
-fn transformer_block(tensor.NumericBlock x, tensor.NumericBlock ln1_s, tensor.NumericBlock ln1_o, tensor.NumericBlock wq, tensor.NumericBlock bq, tensor.NumericBlock wk, tensor.NumericBlock bk, tensor.NumericBlock wv, tensor.NumericBlock bv, tensor.NumericBlock wo, tensor.NumericBlock bo, tensor.NumericBlock ln2_s, tensor.NumericBlock ln2_o, tensor.NumericBlock wf1, tensor.NumericBlock bf1, tensor.NumericBlock wf2, tensor.NumericBlock bf2, tensor.NumericBlock ln3_s, tensor.NumericBlock ln3_o, f32 scale, int mode, list<int> positions, int dim) → tensor.NumericBlock ⇥ TransformerError {
-    # --- attention mode (fail closed) -------------------------------------
-    reject mode ≺ 0 or mode ≻ 2 throw variant InvalidMode { message = "unknown attention mode" }
-
-    # --- pre-LN + Q/K/V projections ---------------------------------------
-    let tensor.NumericBlock ln1 ← layernorm(x, ln1_s, ln1_o)
-    let tensor.NumericBlock qb ← linear(ln1, wq, bq)
-    let tensor.NumericBlock kb ← linear(ln1, wk, bk)
-    let tensor.NumericBlock vb ← linear(ln1, wv, bv)
-
-    # --- attention + output projection + residual 1 -----------------------
-    let tensor.NumericBlock ctx ← attention_for_mode(qb, kb, vb, scale, mode, positions, dim)
-    let tensor.NumericBlock ao ← linear(ctx, wo, bo)
-    let tensor.NumericBlock r1 ← add(x, ao)
-
-    # --- post-LN + FFN (linear → GELU → linear) ---------------------------
-    let tensor.NumericBlock ln2 ← layernorm(r1, ln2_s, ln2_o)
-    let tensor.NumericBlock h1 ← linear(ln2, wf1, bf1)
-    let tensor.NumericBlock a1 ← gelu(h1)
-    let tensor.NumericBlock h2 ← linear(a1, wf2, bf2)
-
-    # --- residual 2 + pre-loss LN -----------------------------------------
-    let tensor.NumericBlock r2 ← add(r1, h2)
-    return layernorm(r2, ln3_s, ln3_o)
-}
-
-# =========================================================================
-# Generic dense transformer block (dense_block).
-# =========================================================================
-#
-# --- Contract -------------------------------------------------------------
-# The ordered dense transformer block in gradus:transformer:
-#   ln1  = rmsnorm(x, ln1_s, ε)                 # input RMSNorm (U1.1)
-#   qb   = linear(ln1, wq, bq)                  # [T, H*D]
-#   kb   = linear(ln1, wk, bk)                  # [T, K*D]
-#   vb   = linear(ln1, wv, bv)                  # [T, K*D]
-#   ctx  = multi_head_attention(qb, kb, vb, wo, n_h, n_kv, scale,
-#                               positions, rope_dim, cfg)   # GQA (U1.4)
-#   r1   = x + ctx                              # residual 1
-#   ln2  = rmsnorm(r1, ln2_s, ε)                # post-attn RMSNorm (U1.1)
-#   h    = swiglu(linear(ln2, wg, bg), linear(ln2, wu, bu), wd, bd)  # U1.2
-#   r2   = r1 + h                               # residual 2 -> block output
-# Composes the U1.1 (rmsnorm), U1.2 (swiglu), and U1.4
-# (multi_head_attention) rows over the staged f32 carrier; causal + RoPE
-# attention (the inference composition). No fixed-shape constants: every
-# shape derives from the runtime tensors and the head counts. The F32 row
-# is the admitted row (the composed rows' contract). The output is the
-# final residual r2 [T, D]; a final norm / output projection is model
-# assembly, not the block.
-#
-# --- Autograd independence (PML3 thesis, forward-without-autograd) --------
-# Same posture as transformer_block: no autograd import, no gradient path.
-#
-# --- Compiler-boundary notes ---------------------------------------------
-# Same posture as transformer_block: the staged carrier makes the block
-# shape-generic at runtime (R3); sub-call errors are mapped into
-# TransformerError by typed variant (the declared conversion functions
-# above).
-
-# rmsnorm wrapper — nn.rmsnorm_carrier → TransformerError.
-fn rmsnorm(tensor.NumericBlock x, tensor.NumericBlock s, f32 epsilon) → tensor.NumericBlock ⇥ TransformerError {
-    return nn.rmsnorm_carrier(x, s, epsilon)
-}
-
-# swiglu wrapper — nn.swiglu_carrier → TransformerError.
-fn swiglu(tensor.NumericBlock gate, tensor.NumericBlock up, tensor.NumericBlock down_w, tensor.NumericBlock down_b) → tensor.NumericBlock ⇥ TransformerError {
-    return nn.swiglu_carrier(gate, up, down_w, down_b)
-}
-
-# multi-head attention wrapper — gqa.multi_head_attention →
-# TransformerError.
-fn multi_attention(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, tensor.NumericBlock wo, int num_heads, int num_kv_heads, f32 scale, list<int> positions, int rope_dim, rope.RopeConfig cfg) → tensor.NumericBlock ⇥ TransformerError {
-    return gqa.multi_head_attention(q, k, v, wo, num_heads, num_kv_heads, scale, positions, rope_dim, cfg)
-}
-
-# -------------------------------------------------------------------------
-# Dense block grouped records. The records keep each natural parameter seam
-# named while runtime data remains positional at the block boundary.
-# -------------------------------------------------------------------------
-
-@ public
-class DenseAttentionWeights {
-    mut tensor.NumericBlock wq
-    mut tensor.NumericBlock bq
-    mut tensor.NumericBlock wk
-    mut tensor.NumericBlock bk
-    mut tensor.NumericBlock wv
-    mut tensor.NumericBlock bv
-    mut tensor.NumericBlock wo
-}
-
 @ public
 class DenseAttentionConfig {
     mut int num_heads
@@ -383,142 +197,15 @@ class DenseAttentionConfig {
     mut rope.RopeConfig rope_config
 }
 
-@ public
-class DenseMlpWeights {
-    mut tensor.NumericBlock wg
-    mut tensor.NumericBlock bg
-    mut tensor.NumericBlock wu
-    mut tensor.NumericBlock bu
-    mut tensor.NumericBlock wd
-    mut tensor.NumericBlock bd
-}
-
-@ public
-class DenseNormConfig {
-    mut tensor.NumericBlock ln1_s
-    mut tensor.NumericBlock ln2_s
-    mut f32 epsilon
-}
-
 # -------------------------------------------------------------------------
-# dense_block — the generic dense transformer block over the staged carrier.
-#
-#   x, positions                         runtime data (positional)
-#   attention_weights                    q/k/v and output projections
-#   attention_config                     GQA + the shared RopeConfig
-#   mlp_weights                          SwiGLU gate/up/down projections
-#   norm_config                          RMSNorm scales and epsilon
-#
-# Returns r2 — the block output [T, D]. Shape-generic at runtime (R3).
-# -------------------------------------------------------------------------
-
-@ public
-fn dense_block(tensor.NumericBlock x, list<int> positions, DenseAttentionWeights attention_weights, DenseAttentionConfig attention_config, DenseMlpWeights mlp_weights, DenseNormConfig norm_config) → tensor.NumericBlock ⇥ TransformerError {
-    # --- input RMSNorm + Q/K/V projections --------------------------------
-    let tensor.NumericBlock ln1 ← rmsnorm(x, norm_config.ln1_s, norm_config.epsilon)
-    let tensor.NumericBlock qb ← linear(ln1, attention_weights.wq, attention_weights.bq)
-    let tensor.NumericBlock kb ← linear(ln1, attention_weights.wk, attention_weights.bk)
-    let tensor.NumericBlock vb ← linear(ln1, attention_weights.wv, attention_weights.bv)
-
-    # --- multi-head attention (GQA + RoPE) --------------------------------
-    let tensor.NumericBlock ctx ← multi_attention(qb, kb, vb, attention_weights.wo, attention_config.num_heads, attention_config.num_kv_heads, attention_config.scale, positions, attention_config.rope_dim, attention_config.rope_config)
-
-    # --- residual 1 + post-attn RMSNorm -----------------------------------
-    let tensor.NumericBlock r1 ← add(x, ctx)
-    let tensor.NumericBlock ln2 ← rmsnorm(r1, norm_config.ln2_s, norm_config.epsilon)
-
-    # --- SwiGLU + residual 2 ----------------------------------------------
-    let tensor.NumericBlock gate ← linear(ln2, mlp_weights.wg, mlp_weights.bg)
-    let tensor.NumericBlock up ← linear(ln2, mlp_weights.wu, mlp_weights.bu)
-    let tensor.NumericBlock h ← swiglu(gate, up, mlp_weights.wd, mlp_weights.bd)
-    return add(r1, h)
-}
-
-# =========================================================================
-# GGUF-A5 — cached block: the same dense_block / transformer_block
-# arithmetic, threading one layer's KVCache through attention.
-# =========================================================================
-
-@ public
-class CachedBlock {
-    mut tensor.NumericBlock output
-    mut kv.KVCache state
-}
-
-@ public
-fn default_cached_block() → CachedBlock {
-    return CachedBlock { output = tensor.default(), state = kv.default() }
-}
-
-fn attention_cached(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, f32 scale, list<int> positions, int dim, mut kv.KVCache layer, list<int> tokens) → gqa.CachedAttention ⇥ TransformerError {
-    return gqa.scaled_dot_product_causal_rope_cached(q, k, v, scale, positions, dim, mut layer, tokens)
-}
-
-fn multi_attention_cached(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, tensor.NumericBlock wo, mut kv.KVCache layer, int num_heads, int num_kv_heads, f32 scale, list<int> positions, int rope_dim, rope.RopeConfig cfg, list<int> tokens) → gqa.CachedAttention ⇥ TransformerError {
-    return gqa.multi_head_attention_cached(q, k, v, wo, mut layer, num_heads, num_kv_heads, scale, positions, rope_dim, cfg, tokens)
-}
-
-# transformer_block_cached — inference mode 2 (causal + RoPE) only. The
-# one-block decode step reads/writes the layer cache.
-@ public
-fn transformer_block_cached(tensor.NumericBlock x, tensor.NumericBlock ln1_s, tensor.NumericBlock ln1_o, tensor.NumericBlock wq, tensor.NumericBlock bq, tensor.NumericBlock wk, tensor.NumericBlock bk, tensor.NumericBlock wv, tensor.NumericBlock bv, tensor.NumericBlock wo, tensor.NumericBlock bo, tensor.NumericBlock ln2_s, tensor.NumericBlock ln2_o, tensor.NumericBlock wf1, tensor.NumericBlock bf1, tensor.NumericBlock wf2, tensor.NumericBlock bf2, tensor.NumericBlock ln3_s, tensor.NumericBlock ln3_o, f32 scale, list<int> positions, int dim, mut kv.KVCache layer, list<int> tokens) → CachedBlock ⇥ TransformerError {
-    # --- pre-LN + Q/K/V projections ---------------------------------------
-    let tensor.NumericBlock ln1 ← layernorm(x, ln1_s, ln1_o)
-    let tensor.NumericBlock qb ← linear(ln1, wq, bq)
-    let tensor.NumericBlock kb ← linear(ln1, wk, bk)
-    let tensor.NumericBlock vb ← linear(ln1, wv, bv)
-
-    # --- cached attention (read/write layer) ------------------------------
-    let gqa.CachedAttention step ← attention_cached(qb, kb, vb, scale, positions, dim, mut layer, tokens)
-
-    # --- output projection + residual 1 -----------------------------------
-    let tensor.NumericBlock ao ← linear(step.context, wo, bo)
-    let tensor.NumericBlock r1 ← add(x, ao)
-
-    # --- post-LN + FFN (linear → GELU → linear) ---------------------------
-    let tensor.NumericBlock ln2 ← layernorm(r1, ln2_s, ln2_o)
-    let tensor.NumericBlock h1 ← linear(ln2, wf1, bf1)
-    let tensor.NumericBlock a1 ← gelu(h1)
-    let tensor.NumericBlock h2 ← linear(a1, wf2, bf2)
-
-    # --- residual 2 + pre-loss LN -----------------------------------------
-    let tensor.NumericBlock r2 ← add(r1, h2)
-    return CachedBlock { output = layernorm(r2, ln3_s, ln3_o), state = step.state }
-}
-
-# dense_block_cached — the U1.5 dense block with per-layer KV read/write.
-@ public
-fn dense_block_cached(tensor.NumericBlock x, list<int> positions, mut kv.KVCache layer, list<int> tokens, DenseAttentionWeights attention_weights, DenseAttentionConfig attention_config, DenseMlpWeights mlp_weights, DenseNormConfig norm_config) → CachedBlock ⇥ TransformerError {
-    # --- input RMSNorm + Q/K/V projections --------------------------------
-    let tensor.NumericBlock ln1 ← rmsnorm(x, norm_config.ln1_s, norm_config.epsilon)
-    let tensor.NumericBlock qb ← linear(ln1, attention_weights.wq, attention_weights.bq)
-    let tensor.NumericBlock kb ← linear(ln1, attention_weights.wk, attention_weights.bk)
-    let tensor.NumericBlock vb ← linear(ln1, attention_weights.wv, attention_weights.bv)
-
-    # --- cached multi-head attention (read/write layer) -------------------
-    let gqa.CachedAttention step ← multi_attention_cached(qb, kb, vb, attention_weights.wo, mut layer, attention_config.num_heads, attention_config.num_kv_heads, attention_config.scale, positions, attention_config.rope_dim, attention_config.rope_config, tokens)
-
-    # --- residual 1 + post-attn RMSNorm -----------------------------------
-    let tensor.NumericBlock r1 ← add(x, step.context)
-    let tensor.NumericBlock ln2 ← rmsnorm(r1, norm_config.ln2_s, norm_config.epsilon)
-
-    # --- SwiGLU + residual 2 ----------------------------------------------
-    let tensor.NumericBlock gate ← linear(ln2, mlp_weights.wg, mlp_weights.bg)
-    let tensor.NumericBlock up ← linear(ln2, mlp_weights.wu, mlp_weights.bu)
-    let tensor.NumericBlock h ← swiglu(gate, up, mlp_weights.wd, mlp_weights.bd)
-    return CachedBlock { output = add(r1, h), state = step.state }
-}
-
-# -------------------------------------------------------------------------
-# Typed dense_block twins — ordinary assemblers over pinned tensors, with
+# Typed dense_block — the ordinary assembler over pinned tensors, with
 # GQA + RoPE attention and the output projection on typed tensors and @
 # kernels end to end (issue 72: no per-step tensor ↔ list<f32> host
 # round-trip of Q/K/V or layer.wo). Size parameters beyond the layer
-# geometry: H = query heads, R = T * H flattened score rows, and (cached
-# twin only) C = cache prefix + T context rows. The head counts inside
-# DenseAttentionConfig stay runtime ints and are validated against the
-# static extents; the derived geometry (head width, GQA ratio) travels as
-# runtime kernel arguments, the decode_step posture.
+# geometry: H = query heads and R = T * H flattened score rows. The head
+# counts inside DenseAttentionConfig stay runtime ints and are validated
+# against the static extents; the derived geometry (head width, GQA ratio)
+# travels as runtime kernel arguments, the decode_step posture.
 # -------------------------------------------------------------------------
 
 @ public
@@ -538,12 +225,6 @@ class TypedDenseLayer<size D, size Q, size K, size F> {
     mut tensor<f32, [D, F]> wg
     mut tensor<f32, [D, F]> wu
     mut tensor<f32, [F, D]> wd
-}
-
-@ public
-class TypedCachedBlock<size T, size D> {
-    mut tensor<f32, [T, D]> output
-    mut kv.KVCache state
 }
 
 # Position pin for the typed RoPE kernel: one i32 slot per row (issue 72 —
@@ -580,7 +261,7 @@ fn rope_policy_flag(rope.RopeConfig cfg) → int {
 # zeros ONCE on the record — the typed literal zero tensor, host-built
 # (hazard-1 posture: never a fill kernel). The step path then reads
 # bq/bk/bv unconditionally; the has_* flags stay as the model-provenance
-# record. Call this at layer-assembly time; the block twins trust its
+# record. Call this at layer-assembly time; the block trusts its
 # result and never allocate bias zeros per step.
 @ public
 fn zeroed_biases<size D, size Q, size K, size F>(TypedDenseLayer<size D, size Q, size K, size F> layer) → TypedDenseLayer<size D, size Q, size K, size F> {
@@ -603,7 +284,7 @@ fn zeroed_biases<size D, size Q, size K, size F>(TypedDenseLayer<size D, size Q,
     return TypedDenseLayer<size D, size Q, size K, size F> {ln1 = layer.ln1, wq = layer.wq, bq = bq, has_bq = layer.has_bq, wk = layer.wk, bk = bk, has_bk = layer.has_bk, wv = layer.wv, bv = bv, has_bv = layer.has_bv, wo = layer.wo, ln2 = layer.ln2, wg = layer.wg, wu = layer.wu, wd = layer.wd}
 }
 
-# KRS-4 region — the shared QKV projection of both static twins. The bias
+# KRS-4 region — the shared QKV projection of the static twin. The bias
 # is ALWAYS added; the wrapper passes the real bias or a proven zero
 # (never `if has_*` inside a kernel). Tuple return per the card's exact
 # signature (card hazard 2 — first live tuple-returning @ kernel).
@@ -615,10 +296,10 @@ kernel dense_qkv<size T, size D, size Q, size K>(tensor<f32, [T, D]> ln1, tensor
     return tuple<tensor<f32, [T, Q]>, tensor<f32, [T, K]>, tensor<f32, [T, K]>> [q, k, v]
 }
 
-# Static-geometry validation shared by both typed twins: the runtime head
+# Static-geometry validation of the typed twin: the runtime head
 # counts of DenseAttentionConfig against the static extents, the packed
-# widths, the positions, and the rope dim (the gqa multi-head contract,
-# thrown through the same TransformerError variants the staged path maps
+# widths, the positions, and the rope dim (the multi-head contract,
+# thrown through the same TransformerError variants the typed path maps
 # to). Returns the head width.
 fn validate_static_geometry<size T, size R, size Q, size K, size H>(DenseAttentionConfig attention_config, list<int> positions, f32 epsilon) → int ⇥ TransformerError {
     let int num_heads ← attention_config.num_heads
@@ -832,141 +513,21 @@ kernel dense_mlp<size T, size D, size F>(tensor<f32, [T, D]> residual, tensor<f3
     return residual + h
 }
 
-# The valid region of a decoded KV view as a fresh list. The view's data
-# is the pre-allocated capacity-sized buffer; numel (count × dimension)
-# is the logical extent — stage exactly that, never the tail.
-fn valid_rows(tensor.NumericBlock view) → list<f32> {
-    mut list<f32> out ← empty
-
-    for exclusive view.numel let i {
-        out.append(view.data.get(i) coalesce 0.0 ∷ f32)
-    }
-
-    return out
-}
-
-@ public
-fn dense_block_cached_static<size T, size D, size Q, size K, size F, size H, size R, size C>(tensor<f32, [T, D]> x, list<int> positions, mut kv.KVCache cache, list<int> tokens, TypedDenseLayer<size D, size Q, size K, size F> layer, DenseAttentionConfig attention_config, f32 epsilon) → TypedCachedBlock<size T, size D> ⇥ TransformerError {
-    # --- geometry validation (fail closed) ---------------------------------
-    let int head_width ← validate_static_geometry<size T, size R, size Q, size K, size H>(attention_config, positions, epsilon)
-    let int num_heads ← attention_config.num_heads
-    let int ratio ← num_heads / attention_config.num_kv_heads
-    let int policy ← rope_policy_flag(attention_config.rope_config)
-    let f32 ln_theta ← attention_config.rope_config.base.ln()
-    let TypedDenseLayer<size D, size Q, size K, size F> safe_layer ← (layer.has_bq and layer.has_bk and layer.has_bv) ✓ layer ✗ zeroed_biases<size D, size Q, size K, size F>(layer)
-
-    # --- cache validation (the gqa cached-multi contract) ------------------
-    require kv.decoded_f32(cache) throw variant DtypeMismatch { message = "cached K/V are not decoded F32 storage" }
-    let int rows ← T ↦ int
-    require tokens.length() ≡ rows throw variant ShapeMismatch { message = "tokens must match the token count" }
-    require cache.dimension ≡ K ↦ int throw variant ShapeMismatch { message = "cache dimension must equal num_kv_heads * head dim" }
-    let int prefix ← cache.length()
-    let list<int> key_shape ← copy cache.key.shape
-    let list<int> value_shape ← copy cache.payload.shape
-    require key_shape.length() ≡ 2 throw variant GradusMismatch { message = "cache key must be rank-2" }
-    require key_shape.get(1) coalesce 0 ≡ K ↦ int throw variant ShapeMismatch { message = "cache key width must equal num_kv_heads * head dim" }
-    reject (value_shape.length() ≢ 2 or value_shape.get(1) coalesce 0 ≢ K ↦ int) throw variant ShapeMismatch { message = "cache value width must equal num_kv_heads * head dim" }
-    require key_shape.get(0) coalesce 0 ≡ prefix throw variant ShapeMismatch { message = "cache key rows must equal the prefix length" }
-    require value_shape.get(0) coalesce 0 ≡ prefix throw variant ShapeMismatch { message = "cache value rows must equal the prefix length" }
-    require (C ↦ int) ≡ prefix + rows throw variant Incompatible { message = "context extent must equal the cache prefix plus the new rows" }
-    for exclusive rows let i {
-        require positions.get(i) coalesce -1 ≡ prefix + i throw variant InvalidPosition { message = "position must be the absolute prefix row" }
-    }
-
-    # --- input RMSNorm + QKV region (always-add bias; absent biases zeroed) --
-    let tensor<f32, [T, D]> ln1 ← nn.rmsnorm(x, safe_layer.ln1, epsilon)
-    let tuple<tensor<f32, [T, Q]>, tensor<f32, [T, K]>, tensor<f32, [T, K]>> qkv ← dense_qkv(ln1, safe_layer.wq, safe_layer.bq, safe_layer.wk, safe_layer.bk, safe_layer.wv, safe_layer.bv)
-    let tensor<f32, [T, Q]> qb ← qkv[0]
-    let tensor<f32, [T, K]> kb ← qkv[1]
-    let tensor<f32, [T, K]> vb ← qkv[2]
-
-    # --- RoPE at the absolute row positions --------------------------------
-    let tensor<i32, [T]> pos ← pin_positions<size T>(positions)
-    mut tensor<f32, [T, Q]> qr ← tf32[T, Q] {}
-    mut tensor<f32, [T, K]> kr ← tf32[T, K] {}
-    dense_rope(qb, pos, mut qr, head_width, attention_config.rope_dim, policy, ln_theta, attention_config.rope_config.scale)
-    dense_rope(kb, pos, mut kr, head_width, attention_config.rope_dim, policy, ln_theta, attention_config.rope_config.scale)
-
-    # --- staged cache prefix -> typed context views (the KVCache seam
-    # stays staged until its own retirement; one concat per matrix per
-    # step, replacing the per-head concats of the host attention path) ----
-    mut list<f32> kdata ← valid_rows(cache.key)
-    for from (kr ↦ list<f32>) let e {
-        kdata.append(e)
-    }
-    mut list<f32> vdata ← valid_rows(cache.payload)
-    for from (vb ↦ list<f32>) let e {
-        vdata.append(e)
-    }
-    mut tensor<f32, [C, K]> k_all ← tf32[C, K] {}
-    mut tensor<f32, [C, K]> v_all ← tf32[C, K] {}
-    do {
-        k_all ← kdata ↦ tensor<f32, [C, K]>
-        v_all ← vdata ↦ tensor<f32, [C, K]>
-    }
-    catch conv {
-        throw variant ShapeMismatch { message = "attention context pin failed" }
-    }
-
-    # --- GQA causal attention over the full context ------------------------
-    let tensor<f32, [R, C]> domain ← tf32[R, C] {}
-    mut tensor<f32, [R, C]> scores ← tf32[R, C] {}
-    mut tensor<f32, [R, C]> weights ← tf32[R, C] {}
-    dense_scores<size T, size R, size C, size Q, size K>(domain, qr, k_all, mut scores, num_heads, prefix, ratio, head_width, attention_config.scale)
-    dense_softmax<size R, size C>(scores, mut weights)
-
-    let tensor<f32, [T, Q]> qdom ← tf32[T, Q] {}
-    mut tensor<f32, [T, Q]> context ← tf32[T, Q] {}
-    dense_context<size T, size R, size C, size Q, size K>(qdom, weights, v_all, mut context, num_heads, prefix, ratio, head_width)
-    let tensor<f32, [T, D]> projected ← dense_out(context, layer.wo)
-
-    # --- cache write + fused residual/RMSNorm + SwiGLU + residual 2 --------
-    let tensor.NumericBlock staged_k ← tensor.stage_f32([rows, K ↦ int], kr ↦ list<f32>)
-    let tensor.NumericBlock staged_v ← tensor.stage_f32([rows, K ↦ int], vb ↦ list<f32>)
-    do {
-        let kv.KVCache state ← kv.extend(mut cache, tokens, staged_k, staged_v)
-        let tuple<tensor<f32, [T, D]>, tensor<f32, [T, D]>> post ← dense_add_norm(x, projected, layer.ln2, epsilon)
-        let tensor<f32, [T, D]> r1 ← post[0]
-        let tensor<f32, [T, D]> ln2 ← post[1]
-        return TypedCachedBlock { output = dense_mlp(r1, ln2, layer.wg, layer.wu, layer.wd), state = state }
-    }
-    catch err {
-        throw variant Incompatible { message = err.message }
-    }
-}
-
 +++ faber test
-# Co-located package test for transformer.fab (PML3-U3 transformer block
-# production surface). Not importable; discovered only by the faber test
-# path.
+# Co-located package test for transformer.fab (typed dense block surface).
+# Not importable; discovered only by the faber test path.
 #
 # Proves, at compile level:
-#   * the training row: transformer_block with mode 0 (plain scaled
-#     dot-product attention) over the BERT-tiny fragment parameters. Residual-2
-#     is r1 + h2 (the residual stream, matching dense_block / llama GI2-1),
-#     not the fragment's accepted ln2 + h2b. The pinned ln3 values are the
-#     independent f64 evaluation of that documented composition (external
-#     Python). GI2-1 is llama/SwiGLU, not a GELU model — these pins are this
-#     row's own f64 of the same residual-stream structure.
-#   * the selected inference row: transformer_block with mode 2 (causal
-#     mask + RoPE — the scaled_dot_product_causal_rope composite shared by
-#     training and inference, GI3 CausalMaskedSoftmax + Rope recipes) over
-#     the same fragment parameters with positions [0,1] / dim 2. The pinned
-#     ln3 values are the f64 evaluation of the documented formulas (external
-#     Python), pinned within the same 5e-4 tolerance.
-#   * the typed-error contract of the block (message identity per validation),
-#     including the block's own InvalidMode gate and the mapped
-#     nn/attention/math errors (text preserved).
-#   * forward-only / autograd independence: the whole surface is exercised
-#     with NO autograd import (no gradus:gradient, no @ radix backward, no
-#     companion ABI) — the staged carrier carries plain values, and the
-#     block is a pure value function.
+#   * KRS-4 — the load-time absent-bias policy (zeroed_biases) and the
+#     always-add QKV region: the record-field bias policy, the tuple-shaped
+#     region, and the recorded f32 pins of both bias states.
+#   * zeroed_biases — absent biases become proven zeros, present biases and
+#     the other weights pass through byte-exact.
+#   * dense_rope — the geometry guard accepts whole-head width and rejects a
+#     partial-head launch.
 #
-# Numerics: the CPU reference evaluates the block formulas in f64 (FMIR
-# stepper); this surface is f32 self-hosted (exp via power; sin/cos via
-# range reduction + Taylor for RoPE; tanh via the e^{2t} identity for GELU;
-# Newton sqrt for layernorm). Rows compare with a documented 5e-4 absolute
-# tolerance (approx), matching the nn.proba / attention.proba posture.
+# The block-level twin calls (dense_block_static) stay blocked on the MIR
+# runner's @ kernel policy, the standing refusal family recorded at KRS-4.
 #
 # assert assertions run under the cargo-backed `faber test` harness
 # (auditor-owned); `faber check` proves the whole surface type-checks.
@@ -978,62 +539,8 @@ import from "gradus:transformer" transformer
 import from "gradus:tensor" tensor
 import from "gradus:dtype" dtype
 import from "gradus:math" math
-import from "gradus:attention/rope" rope
-import from "gradus:attention/gqa" gqa
-import from "gradus:cache/kv" kv
+import from "gradus:rope" rope
 
-
-# Absolute tolerance for f32-vs-f64 comparison (the nn.proba posture).
-const f32 TOLERANCE = (0.0005 ∷ f32)
-
-# ---- helpers (the attention.proba pattern)
-
-# Build a staged tensor, swallowing the never-firing construction errors
-# (test data is always valid; the cape fallback is unreachable).
-fn tene(list<f32> data, list<int> shape) → tensor.NumericBlock {
-    return tensor.construct(data, shape) ⊥ tensor.default()
-}
-
-# Build an i32-tagged staged tensor (dtype-mismatch probes).
-fn tene_i32(list<f32> data, list<int> shape) → tensor.NumericBlock {
-    let tensor.NumericBlock f ← tene(data, shape)
-    return tensor.NumericBlock {dtype = dtype.i32(), shape = f.shape, data = f.data, numel = f.numel, strides = f.strides}
-}
-
-# Validated consecutive-pair RopeConfig (dense.proba config_p shape).
-fn config_p() → rope.RopeConfig {
-    return rope.construct_rope_config((100000.0 ∷ f32), (1.0 ∷ f32), rope.consecutive_policy()) ⊥ rope.default()
-}
-
-# Staged-result element reads (swallow the never-firing access errors).
-# BLOCKER (class 3, scalar narrowing): the success arm is the f32 element —
-# narrowing a trap outcome to a scalar success type is blocked (routed
-# N2/N4a), and the or_default closure form adds new SEM010 rows here
-# (receiver-call closure wall). Kept on do/catch. Do not convert.
-fn e2(tensor.NumericBlock r, int i, int j) → f32 {
-    do {
-        return r.get([i, j])
-    }
-    catch err {
-        return (0.0 ∷ f32)
-    }
-}
-
-# Block error renderer: the typed error's message on failure, "no error"
-# otherwise. The message texts are the documented error identity.
-fn block_detail(tensor.NumericBlock x, tensor.NumericBlock ln1_s, tensor.NumericBlock ln1_o, tensor.NumericBlock wq, tensor.NumericBlock bq, tensor.NumericBlock wk, tensor.NumericBlock bk, tensor.NumericBlock wv, tensor.NumericBlock bv, tensor.NumericBlock wo, tensor.NumericBlock bo, tensor.NumericBlock ln2_s, tensor.NumericBlock ln2_o, tensor.NumericBlock wf1, tensor.NumericBlock bf1, tensor.NumericBlock wf2, tensor.NumericBlock bf2, tensor.NumericBlock ln3_s, tensor.NumericBlock ln3_o, f32 scale, int mode, list<int> positions, int dim) → string {
-    let _ outcome ← trap {
-        transformer.transformer_block(x, ln1_s, ln1_o, wq, bq, wk, bk, wv, bv, wo, bo, ln2_s, ln2_o, wf1, bf1, wf2, bf2, ln3_s, ln3_o, scale, mode, positions, dim)
-    }
-    match outcome {
-        case returned let value {
-            return "no error"
-        }
-        case thrown let err {
-            return err.message
-        }
-    }
-}
 
 # The fragment's initial parameters (bert-tiny-fragment capture.txt,
 # initial_* — the accepted GPU-training proof's row). Per-channel biases.
@@ -1047,7 +554,8 @@ const list<f32> DATA_BK = [0.0, 0.1, -0.1, 0.0, 0.2, -0.2, 0.1, -0.1]
 
 # Genuinely [8, 6] key projection and [6] bias (the first 48 / 6 values of
 # DATA_WK / DATA_BK) for the mismatched q/k row: DATA_WK holds 64 values, so
-# tene(DATA_WK, [8, 6]) fails the element count and yields the zero-shape default.
+# a [8, 6] construction of it fails the element count and yields the
+# zero-shape default.
 const list<f32> DATA_WK_NARROW = [-0.5, 0.4, -0.3, 0.8, -0.1, -0.7, 0.6, -0.4, 0.3, -0.8, -0.2, 0.5, -0.6, 0.2, -0.9, 0.1, -0.3, 0.6, -0.7, 0.0, 0.4, -0.5, 0.8, -0.2, 0.1, -0.4, 0.9, -0.6, -0.3, 0.7, -0.8, 0.5, 0.2, -0.9, 0.1, -0.5, 0.6, -0.2, 0.0, -0.7, -0.4, 0.8, -0.3, 0.4, -0.1, 0.5, -0.6, 0.0]
 const list<f32> DATA_BK_NARROW = [0.0, 0.1, -0.1, 0.0, 0.2, -0.2]
 
@@ -1063,386 +571,6 @@ const list<f32> DATA_WF2 = [-0.4, 0.7, -0.2, 0.5, -0.9, 0.3, -0.6, 0.1, 0.8, -0.
 const list<f32> DATA_BF2 = [-0.1, 0.1, 0.0, -0.1, 0.1, 0.0, -0.1, 0.1]
 const list<f32> DATA_LN3_S = [1.1, 0.9, 1.0, 1.2, 0.8, 1.0, 1.1, 0.9]
 const list<f32> DATA_LN3_O = [0.1, -0.1, 0.0, 0.1, -0.1, 0.0, 0.1, -0.1]
-
-# The fragment's dk scale = 1/sqrt(8) ≈ 0.35355339 (the dk_scale fill).
-const f32 DATA_SCALE = (0.3535533905932738 ∷ f32)
-
-# ---- training row oracle (mode 0 — plain scaled dot-product)
-# Pinned ln3 = independent f64 evaluation of the documented block formulas
-# with residual-2 r1 + h2 (the residual stream, matching dense_block /
-# llama GI2-1). Old ln2 + h2 pins reproduced to 2.6e-10 before the flip.
-# GI2-1 is a llama/SwiGLU reference, not a GELU model — these pins are
-# this row's own f64 of the same residual-stream structure.
-const f32 LN3_00 = (1.106439330967304 ∷ f32)
-const f32 LN3_01 = (0.2117269775884883 ∷ f32)
-const f32 LN3_02 = (1.292846813622155 ∷ f32)
-const f32 LN3_03 = ((-1.974663027097102) ∷ f32)
-const f32 LN3_04 = ((-0.5110035211623406) ∷ f32)
-const f32 LN3_05 = ((-0.2100516145962305) ∷ f32)
-const f32 LN3_06 = ((-1.074669910183833) ∷ f32)
-const f32 LN3_07 = (0.7697767760957988 ∷ f32)
-const f32 LN3_10 = (0.6547262154221837 ∷ f32)
-const f32 LN3_11 = ((-0.4457734715064318) ∷ f32)
-const f32 LN3_12 = (1.764507892724463 ∷ f32)
-const f32 LN3_13 = ((-1.389373545487935) ∷ f32)
-const f32 LN3_14 = ((-0.3435704002614814) ∷ f32)
-const f32 LN3_15 = ((-0.0900080745433993) ∷ f32)
-const f32 LN3_16 = ((-1.341350870547691) ∷ f32)
-const f32 LN3_17 = (0.8551906669290069 ∷ f32)
-
-# ---- inference row oracle (mode 2 — causal + RoPE, positions [0,1], dim 2)
-# Pinned ln3 = f64 evaluation of the documented formulas (external Python):
-# the same fragment parameters with RoPE on q/k (positions [0,1], dim 2)
-# and GI3 causal masked row softmax, then residual-2 r1 + h2.
-# Old ln2 + h2 pins reproduced to 1.9e-11 before the flip.
-const f32 IN_LN3_00 = (1.826722374371550 ∷ f32)
-const f32 IN_LN3_01 = (0.3837316530057250 ∷ f32)
-const f32 IN_LN3_02 = (0.8106253560901416 ∷ f32)
-const f32 IN_LN3_03 = ((-2.397951428147987) ∷ f32)
-const f32 IN_LN3_04 = ((-0.3275026447441925) ∷ f32)
-const f32 IN_LN3_05 = ((-0.3078889753724883) ∷ f32)
-const f32 IN_LN3_06 = ((-0.2103382589595627) ∷ f32)
-const f32 IN_LN3_07 = ((-0.0656500799950317) ∷ f32)
-const f32 IN_LN3_10 = (0.6547982357352096 ∷ f32)
-const f32 IN_LN3_11 = ((-0.4456167216204351) ∷ f32)
-const f32 IN_LN3_12 = (1.764394064938022 ∷ f32)
-const f32 IN_LN3_13 = ((-1.389390776876784) ∷ f32)
-const f32 IN_LN3_14 = ((-0.3436769224782267) ∷ f32)
-const f32 IN_LN3_15 = ((-0.0899870813270858) ∷ f32)
-const f32 IN_LN3_16 = ((-1.341433189818944) ∷ f32)
-const f32 IN_LN3_17 = (0.8552586556119687 ∷ f32)
-
-# ---- training row: transformer_block (mode 0) vs the accepted proof
-
-describe "transformer block — training row oracle vs the accepted GPU-training proof" {
-    test "mode 0 matches the independent f64 block evaluation (ln3, residual-2 r1 + h2)" {
-        let _ trap_result_1 ← trap {
-
-            let tensor.NumericBlock y ← transformer.transformer_block(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 0, [], 0)
-            assert y.shape ≡ ([2, 8] ↦ list<int>)
-            assert e2(y, 0, 0).approx(LN3_00, TOLERANCE)
-            assert e2(y, 0, 1).approx(LN3_01, TOLERANCE)
-            assert e2(y, 0, 2).approx(LN3_02, TOLERANCE)
-            assert e2(y, 0, 3).approx(LN3_03, TOLERANCE)
-            assert e2(y, 0, 4).approx(LN3_04, TOLERANCE)
-            assert e2(y, 0, 5).approx(LN3_05, TOLERANCE)
-            assert e2(y, 0, 6).approx(LN3_06, TOLERANCE)
-            assert e2(y, 0, 7).approx(LN3_07, TOLERANCE)
-            assert e2(y, 1, 0).approx(LN3_10, TOLERANCE)
-            assert e2(y, 1, 1).approx(LN3_11, TOLERANCE)
-            assert e2(y, 1, 2).approx(LN3_12, TOLERANCE)
-            assert e2(y, 1, 3).approx(LN3_13, TOLERANCE)
-            assert e2(y, 1, 4).approx(LN3_14, TOLERANCE)
-            assert e2(y, 1, 5).approx(LN3_15, TOLERANCE)
-            assert e2(y, 1, 6).approx(LN3_16, TOLERANCE)
-            assert e2(y, 1, 7).approx(LN3_17, TOLERANCE)
-            assert dtype.name(y.dtype) ≡ "f32"
-        }
-        match trap_result_1 {
-            case returned let ? { }
-            case thrown let ? { assert false }
-        }
-    }
-}
-
-# ---- selected inference row: transformer_block (mode 2) vs the f64 oracle
-
-describe "transformer block — selected inference row oracle (causal + RoPE)" {
-    test "mode 2 (positions [0,1], dim 2) matches the f64 evaluation of the documented formulas" {
-        let _ trap_result_2 ← trap {
-
-            let tensor.NumericBlock y ← transformer.transformer_block(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 2, [0, 1], 2)
-            assert y.shape ≡ ([2, 8] ↦ list<int>)
-            assert e2(y, 0, 0).approx(IN_LN3_00, TOLERANCE)
-            assert e2(y, 0, 1).approx(IN_LN3_01, TOLERANCE)
-            assert e2(y, 0, 2).approx(IN_LN3_02, TOLERANCE)
-            assert e2(y, 0, 3).approx(IN_LN3_03, TOLERANCE)
-            assert e2(y, 0, 4).approx(IN_LN3_04, TOLERANCE)
-            assert e2(y, 0, 5).approx(IN_LN3_05, TOLERANCE)
-            assert e2(y, 0, 6).approx(IN_LN3_06, TOLERANCE)
-            assert e2(y, 0, 7).approx(IN_LN3_07, TOLERANCE)
-            assert e2(y, 1, 0).approx(IN_LN3_10, TOLERANCE)
-            assert e2(y, 1, 1).approx(IN_LN3_11, TOLERANCE)
-            assert e2(y, 1, 2).approx(IN_LN3_12, TOLERANCE)
-            assert e2(y, 1, 3).approx(IN_LN3_13, TOLERANCE)
-            assert e2(y, 1, 4).approx(IN_LN3_14, TOLERANCE)
-            assert e2(y, 1, 5).approx(IN_LN3_15, TOLERANCE)
-            assert e2(y, 1, 6).approx(IN_LN3_16, TOLERANCE)
-            assert e2(y, 1, 7).approx(IN_LN3_17, TOLERANCE)
-        }
-        match trap_result_2 {
-            case returned let ? { }
-            case thrown let ? { assert false }
-        }
-    }
-}
-
-# ---- error contract
-
-describe "transformer block — typed error contract" {
-    test "rejects an unknown attention mode" {
-        assert block_detail(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 3, [], 0) ≡ "unknown attention mode"
-    }
-    test "rejects a negative attention mode" {
-        assert block_detail(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 0 - 1, [], 0) ≡ "unknown attention mode"
-    }
-    test "a rank-1 input fails closed (layernorm accepts rank >= 1, linear requires rank 2)" {
-        assert block_detail(tene([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 0, [], 0) ≡ "linear requires rank-2 input"
-    }
-    test "mismatched q/k projections fail closed (attention requires shared shape)" {
-        assert block_detail(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK_NARROW, [8, 6]), tene(DATA_BK_NARROW, [6]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 0, [], 0) ≡ "query, key, value must share shape"
-    }
-    test "a non-f32 input fails closed (only the F32 row is admitted)" {
-        assert block_detail(tene_i32(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 0, [], 0) ≡ "dtype mismatch"
-    }
-    test "a negative RoPE position fails closed (inference row)" {
-        assert block_detail(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 2, [0, 0 - 1], 2) ≡ "negative position"
-    }
-    test "a RoPE dim exceeding the head width fails closed (inference row)" {
-        assert block_detail(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 2, [0, 1], 10) ≡ "rope dim exceeds head width"
-    }
-}
-
-# ---- forward-only / autograd independence
-
-describe "transformer block — forward-only, autograd-independent" {
-    test "the block composes bare — no autograd import, no gradient path, no tape" {
-        let _ trap_result_3 ← trap {
-
-            let tensor.NumericBlock t ← transformer.transformer_block(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 1, [], 0)
-            let tensor.NumericBlock r ← transformer.transformer_block(tene(DATA_X, [2, 8]), tene(DATA_LN1_S, [8]), tene(DATA_LN1_O, [8]), tene(DATA_WQ, [8, 8]), tene(DATA_BQ, [8]), tene(DATA_WK, [8, 8]), tene(DATA_BK, [8]), tene(DATA_WV, [8, 8]), tene(DATA_BV, [8]), tene(DATA_WO, [8, 8]), tene(DATA_BO, [8]), tene(DATA_LN2_S, [8]), tene(DATA_LN2_O, [8]), tene(DATA_WF1, [8, 8]), tene(DATA_BF1, [8]), tene(DATA_WF2, [8, 8]), tene(DATA_BF2, [8]), tene(DATA_LN3_S, [8]), tene(DATA_LN3_O, [8]), DATA_SCALE, 2, [0, 1], 2)
-            assert t.valid()
-            assert r.valid()
-            assert t.shape ≡ ([2, 8] ↦ list<int>)
-            assert r.shape ≡ ([2, 8] ↦ list<int>)
-            assert dtype.name(t.dtype) ≡ "f32"
-            assert dtype.name(r.dtype) ≡ "f32"
-        }
-        match trap_result_3 {
-            case returned let ? { }
-            case thrown let ? { assert false }
-        }
-    }
-}
-# -------------------------------------------------------------------------
-# Generic dense transformer block over the staged f32 carrier.
-#   ln1  = rmsnorm(x, ln1_s, eps)
-#   q    = linear(ln1, wq, bq)     # [T, H*D]
-#   k    = linear(ln1, wk, bk)     # [T, K*D]
-#   v    = linear(ln1, wv, bv)     # [T, K*D]
-#   ctx  = multi_head_attention(q,k,v,wo,H,K,scale,positions,rope_dim,cfg)
-#          # U1.4 O-projection is concat ⋅ wo [K,N] row-major (do not
-#          # transpose). These pins evaluate that corrected composition.
-#   r1   = x + ctx
-#   ln2  = rmsnorm(r1, ln2_s, eps)
-#   gate = linear(ln2, wg, bg); up = linear(ln2, wu, bu)
-#   h    = swiglu(gate, up, wd, bd)   # silu(gate) * up -> linear(down)
-#   r2   = r1 + h                      # block output [T, D]
-# The pinned output below is the independent f64 evaluation of these
-# documented formulas (external Python/numpy, the PML3 transformer_block
-# pin precedent) for a small synthetic config — T=2, D=16, F=16,
-# num_heads=4, num_kv_heads=2, head_dim=4, positions [0,1], rope_dim 4,
-# consecutive-pair (llama NORM) freq_base 100000, scale 1.0, RMSNorm
-# epsilon 1e-5 — compared within the documented 5e-4 absolute tolerance.
-# No GI2-2 golden exists for this synthetic draw (GI2-2 is SmolLM2
-# 960-wide). Pins are the f64 evaluation of the corrected contract.
-# The same config is pinned element-wise (all 32 values) in
-# exempla/dense-block (the executed proof); this compile-level suite pins
-# the representative subset. Test bodies remain provider-blocked to
-# execute; `faber check` proves the surface type-checks.
-# -------------------------------------------------------------------------
-
-# The dense-block oracle literals (shared with exempla/dense-block).
-# data (shared by exempla and proba)
-# Why: a bare call in a static initializer is SEM060 by ruling, and the tensor
-# constructor is a provider call that `comptime` cannot run at build time, so
-# the block-valued fixtures below are zero-argument functions built per use
-# (same values). The negative f32 pins are the folded `((-N) ∷ f32)` form.
-
-fn x() → tensor.NumericBlock {
-    return tene([0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.9, 1.1, 1.3, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1], [2, 16])
-}
-fn ln1_s() → tensor.NumericBlock {
-    return tene([0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.1, 2.2, 2.3, 2.4], [16])
-}
-fn ln2_s() → tensor.NumericBlock {
-    return tene([1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25], [16])
-}
-fn wq() → tensor.NumericBlock {
-    return tene([0.03333333333, 0.04166666667, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.008333333333, 0.01666666667, 0.025, 0.03333333333, 0.04166666667, 0.05, 0.05833333333, 0.075, 0.09166666667, 0.1083333333, 0.01666666667, 0.03333333333, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.008333333333, 0.025, 0.04166666667, 0.05833333333, 0.075, 0.09166666667, 0.08333333333, 0.1083333333, 0.025, 0.05, 0.075, 0.1, 0.01666666667, 0.04166666667, 0.06666666667, 0.09166666667, 0.008333333333, 0.03333333333, 0.05833333333, 0.08333333333, 0.1083333333, 0.025, 0.1083333333, 0.03333333333, 0.06666666667, 0.1, 0.025, 0.05833333333, 0.09166666667, 0.01666666667, 0.05, 0.08333333333, 0.008333333333, 0.04166666667, 0.075, 0.1083333333, 0.03333333333, 0.06666666667, 0.025, 0.06666666667, 0.1083333333, 0.04166666667, 0.08333333333, 0.01666666667, 0.05833333333, 0.1, 0.03333333333, 0.075, 0.008333333333, 0.05, 0.09166666667, 0.025, 0.06666666667, 0.1083333333, 0.05, 0.1, 0.04166666667, 0.09166666667, 0.03333333333, 0.08333333333, 0.025, 0.075, 0.01666666667, 0.06666666667, 0.008333333333, 0.05833333333, 0.1083333333, 0.05, 0.1, 0.04166666667, 0.075, 0.025, 0.08333333333, 0.03333333333, 0.09166666667, 0.04166666667, 0.1, 0.05, 0.1083333333, 0.05833333333, 0.008333333333, 0.06666666667, 0.01666666667, 0.075, 0.025, 0.08333333333, 0.1, 0.05833333333, 0.01666666667, 0.08333333333, 0.04166666667, 0.1083333333, 0.06666666667, 0.025, 0.09166666667, 0.05, 0.008333333333, 0.075, 0.03333333333, 0.1, 0.05833333333, 0.01666666667, 0.01666666667, 0.09166666667, 0.05833333333, 0.025, 0.1, 0.06666666667, 0.03333333333, 0.1083333333, 0.075, 0.04166666667, 0.008333333333, 0.08333333333, 0.05, 0.01666666667, 0.09166666667, 0.05833333333, 0.04166666667, 0.01666666667, 0.1, 0.075, 0.05, 0.025, 0.1083333333, 0.08333333333, 0.05833333333, 0.03333333333, 0.008333333333, 0.09166666667, 0.06666666667, 0.04166666667, 0.01666666667, 0.1, 0.06666666667, 0.05, 0.03333333333, 0.01666666667, 0.1083333333, 0.09166666667, 0.075, 0.05833333333, 0.04166666667, 0.025, 0.008333333333, 0.1, 0.08333333333, 0.06666666667, 0.05, 0.03333333333, 0.09166666667, 0.08333333333, 0.075, 0.06666666667, 0.05833333333, 0.05, 0.04166666667, 0.03333333333, 0.025, 0.01666666667, 0.008333333333, 0.1083333333, 0.1, 0.09166666667, 0.08333333333, 0.075, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.008333333333, 0.03333333333, 0.04166666667, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.008333333333, 0.01666666667, 0.025, 0.03333333333, 0.04166666667, 0.05, 0.05833333333, 0.075, 0.09166666667, 0.1083333333, 0.01666666667, 0.03333333333, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.008333333333, 0.025, 0.04166666667, 0.05833333333, 0.075, 0.09166666667, 0.08333333333, 0.1083333333, 0.025, 0.05, 0.075, 0.1, 0.01666666667, 0.04166666667, 0.06666666667, 0.09166666667, 0.008333333333, 0.03333333333, 0.05833333333, 0.08333333333, 0.1083333333, 0.025], [16, 16])
-}
-fn bq() → tensor.NumericBlock {
-    return tene([0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2, 0.22, 0.24, 0.26, 0.28, 0.3, 0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2, 0.22, 0.24, 0.26, 0.28, 0.3], [2, 16])
-}
-fn wk() → tensor.NumericBlock {
-    return tene([0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.075, 0.09166666667, 0.1083333333, 0.125, 0.03333333333, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.125, 0.04166666667, 0.06666666667, 0.09166666667, 0.1166666667, 0.03333333333, 0.05833333333, 0.125, 0.05, 0.08333333333, 0.1166666667, 0.04166666667, 0.075, 0.1083333333, 0.03333333333, 0.04166666667, 0.08333333333, 0.125, 0.05833333333, 0.1, 0.03333333333, 0.075, 0.1166666667, 0.06666666667, 0.1166666667, 0.05833333333, 0.1083333333, 0.05, 0.1, 0.04166666667, 0.09166666667, 0.09166666667, 0.04166666667, 0.1, 0.05, 0.1083333333, 0.05833333333, 0.1166666667, 0.06666666667, 0.1166666667, 0.075, 0.03333333333, 0.1, 0.05833333333, 0.125, 0.08333333333, 0.04166666667, 0.03333333333, 0.1083333333, 0.075, 0.04166666667, 0.1166666667, 0.08333333333, 0.05, 0.125, 0.05833333333, 0.03333333333, 0.1166666667, 0.09166666667, 0.06666666667, 0.04166666667, 0.125, 0.1, 0.08333333333, 0.06666666667, 0.05, 0.03333333333, 0.125, 0.1083333333, 0.09166666667, 0.075, 0.1083333333, 0.1, 0.09166666667, 0.08333333333, 0.075, 0.06666666667, 0.05833333333, 0.05, 0.025, 0.025, 0.025, 0.025, 0.025, 0.025, 0.025, 0.025, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.075, 0.09166666667, 0.1083333333, 0.125, 0.03333333333, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.125, 0.04166666667, 0.06666666667, 0.09166666667, 0.1166666667, 0.03333333333, 0.05833333333], [16, 8])
-}
-fn bk() → tensor.NumericBlock {
-    return tene([-0.0, -0.02, -0.04, -0.06, -0.08, -0.1, -0.12, -0.14, -0.0, -0.02, -0.04, -0.06, -0.08, -0.1, -0.12, -0.14], [2, 8])
-}
-fn wv() → tensor.NumericBlock {
-    return tene([0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.1166666667, 0.125, 0.09166666667, 0.1083333333, 0.125, 0.1416666667, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.1166666667, 0.1416666667, 0.05833333333, 0.08333333333, 0.1083333333, 0.1333333333, 0.05, 0.075, 0.1416666667, 0.06666666667, 0.1, 0.1333333333, 0.05833333333, 0.09166666667, 0.125, 0.05, 0.05833333333, 0.1, 0.1416666667, 0.075, 0.1166666667, 0.05, 0.09166666667, 0.1333333333, 0.08333333333, 0.1333333333, 0.075, 0.125, 0.06666666667, 0.1166666667, 0.05833333333, 0.1083333333, 0.1083333333, 0.05833333333, 0.1166666667, 0.06666666667, 0.125, 0.075, 0.1333333333, 0.08333333333, 0.1333333333, 0.09166666667, 0.05, 0.1166666667, 0.075, 0.1416666667, 0.1, 0.05833333333, 0.05, 0.125, 0.09166666667, 0.05833333333, 0.1333333333, 0.1, 0.06666666667, 0.1416666667, 0.075, 0.05, 0.1333333333, 0.1083333333, 0.08333333333, 0.05833333333, 0.1416666667, 0.1166666667, 0.1, 0.08333333333, 0.06666666667, 0.05, 0.1416666667, 0.125, 0.1083333333, 0.09166666667, 0.125, 0.1166666667, 0.1083333333, 0.1, 0.09166666667, 0.08333333333, 0.075, 0.06666666667, 0.04166666667, 0.04166666667, 0.04166666667, 0.04166666667, 0.04166666667, 0.04166666667, 0.04166666667, 0.04166666667, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.1166666667, 0.125, 0.09166666667, 0.1083333333, 0.125, 0.1416666667, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.1166666667, 0.1416666667, 0.05833333333, 0.08333333333, 0.1083333333, 0.1333333333, 0.05, 0.075], [16, 8])
-}
-fn bv() → tensor.NumericBlock {
-    return tene([0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07], [2, 8])
-}
-fn wo() → tensor.NumericBlock {
-    return tene([0.07142857143, 0.07857142857, 0.08571428571, 0.09285714286, 0.1, 0.1071428571, 0.1142857143, 0.1214285714, 0.1285714286, 0.1357142857, 0.05, 0.05714285714, 0.06428571429, 0.07142857143, 0.07857142857, 0.08571428571, 0.09285714286, 0.1071428571, 0.1214285714, 0.1357142857, 0.05714285714, 0.07142857143, 0.08571428571, 0.1, 0.1142857143, 0.1285714286, 0.05, 0.06428571429, 0.07857142857, 0.09285714286, 0.1071428571, 0.1214285714, 0.1142857143, 0.1357142857, 0.06428571429, 0.08571428571, 0.1071428571, 0.1285714286, 0.05714285714, 0.07857142857, 0.1, 0.1214285714, 0.05, 0.07142857143, 0.09285714286, 0.1142857143, 0.1357142857, 0.06428571429, 0.1357142857, 0.07142857143, 0.1, 0.1285714286, 0.06428571429, 0.09285714286, 0.1214285714, 0.05714285714, 0.08571428571, 0.1142857143, 0.05, 0.07857142857, 0.1071428571, 0.1357142857, 0.07142857143, 0.1, 0.06428571429, 0.1, 0.1357142857, 0.07857142857, 0.1142857143, 0.05714285714, 0.09285714286, 0.1285714286, 0.07142857143, 0.1071428571, 0.05, 0.08571428571, 0.1214285714, 0.06428571429, 0.1, 0.1357142857, 0.08571428571, 0.1285714286, 0.07857142857, 0.1214285714, 0.07142857143, 0.1142857143, 0.06428571429, 0.1071428571, 0.05714285714, 0.1, 0.05, 0.09285714286, 0.1357142857, 0.08571428571, 0.1285714286, 0.07857142857, 0.1071428571, 0.06428571429, 0.1142857143, 0.07142857143, 0.1214285714, 0.07857142857, 0.1285714286, 0.08571428571, 0.1357142857, 0.09285714286, 0.05, 0.1, 0.05714285714, 0.1071428571, 0.06428571429, 0.1142857143, 0.1285714286, 0.09285714286, 0.05714285714, 0.1142857143, 0.07857142857, 0.1357142857, 0.1, 0.06428571429, 0.1214285714, 0.08571428571, 0.05, 0.1071428571, 0.07142857143, 0.1285714286, 0.09285714286, 0.05714285714, 0.05714285714, 0.1214285714, 0.09285714286, 0.06428571429, 0.1285714286, 0.1, 0.07142857143, 0.1357142857, 0.1071428571, 0.07857142857, 0.05, 0.1142857143, 0.08571428571, 0.05714285714, 0.1214285714, 0.09285714286, 0.07857142857, 0.05714285714, 0.1285714286, 0.1071428571, 0.08571428571, 0.06428571429, 0.1357142857, 0.1142857143, 0.09285714286, 0.07142857143, 0.05, 0.1214285714, 0.1, 0.07857142857, 0.05714285714, 0.1285714286, 0.1, 0.08571428571, 0.07142857143, 0.05714285714, 0.1357142857, 0.1214285714, 0.1071428571, 0.09285714286, 0.07857142857, 0.06428571429, 0.05, 0.1285714286, 0.1142857143, 0.1, 0.08571428571, 0.07142857143, 0.1214285714, 0.1142857143, 0.1071428571, 0.1, 0.09285714286, 0.08571428571, 0.07857142857, 0.07142857143, 0.06428571429, 0.05714285714, 0.05, 0.1357142857, 0.1285714286, 0.1214285714, 0.1142857143, 0.1071428571, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.07142857143, 0.07857142857, 0.08571428571, 0.09285714286, 0.1, 0.1071428571, 0.1142857143, 0.1214285714, 0.1285714286, 0.1357142857, 0.05, 0.05714285714, 0.06428571429, 0.07142857143, 0.07857142857, 0.08571428571, 0.09285714286, 0.1071428571, 0.1214285714, 0.1357142857, 0.05714285714, 0.07142857143, 0.08571428571, 0.1, 0.1142857143, 0.1285714286, 0.05, 0.06428571429, 0.07857142857, 0.09285714286, 0.1071428571, 0.1214285714, 0.1142857143, 0.1357142857, 0.06428571429, 0.08571428571, 0.1071428571, 0.1285714286, 0.05714285714, 0.07857142857, 0.1, 0.1214285714, 0.05, 0.07142857143, 0.09285714286, 0.1142857143, 0.1357142857, 0.06428571429], [16, 16])
-}
-fn wg() → tensor.NumericBlock {
-    return tene([0.04166666667, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.1166666667, 0.01666666667, 0.025, 0.03333333333, 0.04166666667, 0.05, 0.05833333333, 0.06666666667, 0.08333333333, 0.1, 0.1166666667, 0.025, 0.04166666667, 0.05833333333, 0.075, 0.09166666667, 0.1083333333, 0.01666666667, 0.03333333333, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.09166666667, 0.1166666667, 0.03333333333, 0.05833333333, 0.08333333333, 0.1083333333, 0.025, 0.05, 0.075, 0.1, 0.01666666667, 0.04166666667, 0.06666666667, 0.09166666667, 0.1166666667, 0.03333333333, 0.1166666667, 0.04166666667, 0.075, 0.1083333333, 0.03333333333, 0.06666666667, 0.1, 0.025, 0.05833333333, 0.09166666667, 0.01666666667, 0.05, 0.08333333333, 0.1166666667, 0.04166666667, 0.075, 0.03333333333, 0.075, 0.1166666667, 0.05, 0.09166666667, 0.025, 0.06666666667, 0.1083333333, 0.04166666667, 0.08333333333, 0.01666666667, 0.05833333333, 0.1, 0.03333333333, 0.075, 0.1166666667, 0.05833333333, 0.1083333333, 0.05, 0.1, 0.04166666667, 0.09166666667, 0.03333333333, 0.08333333333, 0.025, 0.075, 0.01666666667, 0.06666666667, 0.1166666667, 0.05833333333, 0.1083333333, 0.05, 0.08333333333, 0.03333333333, 0.09166666667, 0.04166666667, 0.1, 0.05, 0.1083333333, 0.05833333333, 0.1166666667, 0.06666666667, 0.01666666667, 0.075, 0.025, 0.08333333333, 0.03333333333, 0.09166666667, 0.1083333333, 0.06666666667, 0.025, 0.09166666667, 0.05, 0.1166666667, 0.075, 0.03333333333, 0.1, 0.05833333333, 0.01666666667, 0.08333333333, 0.04166666667, 0.1083333333, 0.06666666667, 0.025, 0.025, 0.1, 0.06666666667, 0.03333333333, 0.1083333333, 0.075, 0.04166666667, 0.1166666667, 0.08333333333, 0.05, 0.01666666667, 0.09166666667, 0.05833333333, 0.025, 0.1, 0.06666666667, 0.05, 0.025, 0.1083333333, 0.08333333333, 0.05833333333, 0.03333333333, 0.1166666667, 0.09166666667, 0.06666666667, 0.04166666667, 0.01666666667, 0.1, 0.075, 0.05, 0.025, 0.1083333333, 0.075, 0.05833333333, 0.04166666667, 0.025, 0.1166666667, 0.1, 0.08333333333, 0.06666666667, 0.05, 0.03333333333, 0.01666666667, 0.1083333333, 0.09166666667, 0.075, 0.05833333333, 0.04166666667, 0.1, 0.09166666667, 0.08333333333, 0.075, 0.06666666667, 0.05833333333, 0.05, 0.04166666667, 0.03333333333, 0.025, 0.01666666667, 0.1166666667, 0.1083333333, 0.1, 0.09166666667, 0.08333333333, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.01666666667, 0.04166666667, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.1166666667, 0.01666666667, 0.025, 0.03333333333, 0.04166666667, 0.05, 0.05833333333, 0.06666666667, 0.08333333333, 0.1, 0.1166666667, 0.025, 0.04166666667, 0.05833333333, 0.075, 0.09166666667, 0.1083333333, 0.01666666667, 0.03333333333, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.09166666667, 0.1166666667, 0.03333333333, 0.05833333333, 0.08333333333, 0.1083333333, 0.025, 0.05, 0.075, 0.1, 0.01666666667, 0.04166666667, 0.06666666667, 0.09166666667, 0.1166666667, 0.03333333333], [16, 16])
-}
-fn bg() → tensor.NumericBlock {
-    return tene([0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1, 0.11, 0.12, 0.13, 0.14, 0.15, 0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1, 0.11, 0.12, 0.13, 0.14, 0.15], [2, 16])
-}
-fn wu() → tensor.NumericBlock {
-    return tene([0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.1166666667, 0.125, 0.1333333333, 0.03333333333, 0.04166666667, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.1, 0.1166666667, 0.1333333333, 0.04166666667, 0.05833333333, 0.075, 0.09166666667, 0.1083333333, 0.125, 0.03333333333, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.1166666667, 0.1083333333, 0.1333333333, 0.05, 0.075, 0.1, 0.125, 0.04166666667, 0.06666666667, 0.09166666667, 0.1166666667, 0.03333333333, 0.05833333333, 0.08333333333, 0.1083333333, 0.1333333333, 0.05, 0.1333333333, 0.05833333333, 0.09166666667, 0.125, 0.05, 0.08333333333, 0.1166666667, 0.04166666667, 0.075, 0.1083333333, 0.03333333333, 0.06666666667, 0.1, 0.1333333333, 0.05833333333, 0.09166666667, 0.05, 0.09166666667, 0.1333333333, 0.06666666667, 0.1083333333, 0.04166666667, 0.08333333333, 0.125, 0.05833333333, 0.1, 0.03333333333, 0.075, 0.1166666667, 0.05, 0.09166666667, 0.1333333333, 0.075, 0.125, 0.06666666667, 0.1166666667, 0.05833333333, 0.1083333333, 0.05, 0.1, 0.04166666667, 0.09166666667, 0.03333333333, 0.08333333333, 0.1333333333, 0.075, 0.125, 0.06666666667, 0.1, 0.05, 0.1083333333, 0.05833333333, 0.1166666667, 0.06666666667, 0.125, 0.075, 0.1333333333, 0.08333333333, 0.03333333333, 0.09166666667, 0.04166666667, 0.1, 0.05, 0.1083333333, 0.125, 0.08333333333, 0.04166666667, 0.1083333333, 0.06666666667, 0.1333333333, 0.09166666667, 0.05, 0.1166666667, 0.075, 0.03333333333, 0.1, 0.05833333333, 0.125, 0.08333333333, 0.04166666667, 0.04166666667, 0.1166666667, 0.08333333333, 0.05, 0.125, 0.09166666667, 0.05833333333, 0.1333333333, 0.1, 0.06666666667, 0.03333333333, 0.1083333333, 0.075, 0.04166666667, 0.1166666667, 0.08333333333, 0.06666666667, 0.04166666667, 0.125, 0.1, 0.075, 0.05, 0.1333333333, 0.1083333333, 0.08333333333, 0.05833333333, 0.03333333333, 0.1166666667, 0.09166666667, 0.06666666667, 0.04166666667, 0.125, 0.09166666667, 0.075, 0.05833333333, 0.04166666667, 0.1333333333, 0.1166666667, 0.1, 0.08333333333, 0.06666666667, 0.05, 0.03333333333, 0.125, 0.1083333333, 0.09166666667, 0.075, 0.05833333333, 0.1166666667, 0.1083333333, 0.1, 0.09166666667, 0.08333333333, 0.075, 0.06666666667, 0.05833333333, 0.05, 0.04166666667, 0.03333333333, 0.1333333333, 0.125, 0.1166666667, 0.1083333333, 0.1, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.03333333333, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.1166666667, 0.125, 0.1333333333, 0.03333333333, 0.04166666667, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.1, 0.1166666667, 0.1333333333, 0.04166666667, 0.05833333333, 0.075, 0.09166666667, 0.1083333333, 0.125, 0.03333333333, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.1166666667, 0.1083333333, 0.1333333333, 0.05, 0.075, 0.1, 0.125, 0.04166666667, 0.06666666667, 0.09166666667, 0.1166666667, 0.03333333333, 0.05833333333, 0.08333333333, 0.1083333333, 0.1333333333, 0.05], [16, 16])
-}
-fn bu() → tensor.NumericBlock {
-    return tene([0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2, 0.22, 0.24, 0.26, 0.28, 0.3, 0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2, 0.22, 0.24, 0.26, 0.28, 0.3], [2, 16])
-}
-fn wd() → tensor.NumericBlock {
-    return tene([0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.1166666667, 0.125, 0.1333333333, 0.1416666667, 0.15, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1166666667, 0.1333333333, 0.15, 0.05833333333, 0.075, 0.09166666667, 0.1083333333, 0.125, 0.1416666667, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.1166666667, 0.1333333333, 0.125, 0.15, 0.06666666667, 0.09166666667, 0.1166666667, 0.1416666667, 0.05833333333, 0.08333333333, 0.1083333333, 0.1333333333, 0.05, 0.075, 0.1, 0.125, 0.15, 0.06666666667, 0.15, 0.075, 0.1083333333, 0.1416666667, 0.06666666667, 0.1, 0.1333333333, 0.05833333333, 0.09166666667, 0.125, 0.05, 0.08333333333, 0.1166666667, 0.15, 0.075, 0.1083333333, 0.06666666667, 0.1083333333, 0.15, 0.08333333333, 0.125, 0.05833333333, 0.1, 0.1416666667, 0.075, 0.1166666667, 0.05, 0.09166666667, 0.1333333333, 0.06666666667, 0.1083333333, 0.15, 0.09166666667, 0.1416666667, 0.08333333333, 0.1333333333, 0.075, 0.125, 0.06666666667, 0.1166666667, 0.05833333333, 0.1083333333, 0.05, 0.1, 0.15, 0.09166666667, 0.1416666667, 0.08333333333, 0.1166666667, 0.06666666667, 0.125, 0.075, 0.1333333333, 0.08333333333, 0.1416666667, 0.09166666667, 0.15, 0.1, 0.05, 0.1083333333, 0.05833333333, 0.1166666667, 0.06666666667, 0.125, 0.1416666667, 0.1, 0.05833333333, 0.125, 0.08333333333, 0.15, 0.1083333333, 0.06666666667, 0.1333333333, 0.09166666667, 0.05, 0.1166666667, 0.075, 0.1416666667, 0.1, 0.05833333333, 0.05833333333, 0.1333333333, 0.1, 0.06666666667, 0.1416666667, 0.1083333333, 0.075, 0.15, 0.1166666667, 0.08333333333, 0.05, 0.125, 0.09166666667, 0.05833333333, 0.1333333333, 0.1, 0.08333333333, 0.05833333333, 0.1416666667, 0.1166666667, 0.09166666667, 0.06666666667, 0.15, 0.125, 0.1, 0.075, 0.05, 0.1333333333, 0.1083333333, 0.08333333333, 0.05833333333, 0.1416666667, 0.1083333333, 0.09166666667, 0.075, 0.05833333333, 0.15, 0.1333333333, 0.1166666667, 0.1, 0.08333333333, 0.06666666667, 0.05, 0.1416666667, 0.125, 0.1083333333, 0.09166666667, 0.075, 0.1333333333, 0.125, 0.1166666667, 0.1083333333, 0.1, 0.09166666667, 0.08333333333, 0.075, 0.06666666667, 0.05833333333, 0.05, 0.15, 0.1416666667, 0.1333333333, 0.125, 0.1166666667, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1083333333, 0.1166666667, 0.125, 0.1333333333, 0.1416666667, 0.15, 0.05, 0.05833333333, 0.06666666667, 0.075, 0.08333333333, 0.09166666667, 0.1, 0.1166666667, 0.1333333333, 0.15, 0.05833333333, 0.075, 0.09166666667, 0.1083333333, 0.125, 0.1416666667, 0.05, 0.06666666667, 0.08333333333, 0.1, 0.1166666667, 0.1333333333, 0.125, 0.15, 0.06666666667, 0.09166666667, 0.1166666667, 0.1416666667, 0.05833333333, 0.08333333333, 0.1083333333, 0.1333333333, 0.05, 0.075, 0.1, 0.125, 0.15, 0.06666666667], [16, 16])
-}
-fn bd() → tensor.NumericBlock {
-    return tene([-0.0, -0.01, -0.02, -0.03, -0.04, -0.05, -0.06, -0.07, -0.08, -0.09, -0.1, -0.11, -0.12, -0.13, -0.14, -0.15, -0.0, -0.01, -0.02, -0.03, -0.04, -0.05, -0.06, -0.07, -0.08, -0.09, -0.1, -0.11, -0.12, -0.13, -0.14, -0.15], [2, 16])
-}
-
-# Raw [2,16] input data for the error rows (the module's tene/tene_i32
-# helpers).
-const list<f32> DATA_X_RAW = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.9, 1.1, 1.3, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1]
-const list<f32> DATA_X1_RAW = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
-
-# Pinned block output r2 (representative subset of the 32 elements).
-# Corrected composition: MHA O-projection is concat ⋅ wo, not concat ⋅ wo⊺.
-# Residual-2 is r1 + h (llama/GI2 residual stream), not ln2 + h.
-const f32 B_0_0 = (4.4230729457 ∷ f32)
-const f32 B_0_3 = (4.8076781059 ∷ f32)
-const f32 B_0_7 = (5.0903391102 ∷ f32)
-const f32 B_0_8 = (5.3216981122 ∷ f32)
-const f32 B_0_10 = (2.1302594328 ∷ f32)
-const f32 B_0_12 = (4.0617139438 ∷ f32)
-const f32 B_0_15 = (4.4475486544 ∷ f32)
-const f32 B_1_0 = (4.7821215305 ∷ f32)
-const f32 B_1_3 = (5.4853524802 ∷ f32)
-const f32 B_1_6 = (4.5606949981 ∷ f32)
-const f32 B_1_9 = (5.5028961329 ∷ f32)
-const f32 B_1_12 = (4.3234333994 ∷ f32)
-const f32 B_1_14 = (4.9545556870 ∷ f32)
-const f32 B_1_15 = (5.0173500569 ∷ f32)
-
-# A validated consecutive-pair RopeConfig for the error rows.
-fn rq_c() → rope.RopeConfig {
-    return config_p()
-}
-
-# A mismatched output projection [8, 8] for the output-width error row.
-fn wo_small() → tensor.NumericBlock {
-    return tene([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5], [8, 8])
-}
-
-fn dense_weights_p(tensor.NumericBlock wo_value) → transformer.DenseAttentionWeights {
-    return transformer.DenseAttentionWeights {wq = wq(), bq = bq(), wk = wk(), bk = bk(), wv = wv(), bv = bv(), wo = wo_value}
-}
-
-fn dense_config_p(int num_heads, int num_kv_heads, f32 scale, int rope_dim, rope.RopeConfig cfg) → transformer.DenseAttentionConfig {
-    return transformer.DenseAttentionConfig {num_heads = num_heads, num_kv_heads = num_kv_heads, scale = scale, rope_dim = rope_dim, rope_config = cfg}
-}
-
-fn dense_weights() → transformer.DenseAttentionWeights {
-    return dense_weights_p(wo())
-}
-fn dense_weights_small() → transformer.DenseAttentionWeights {
-    return dense_weights_p(wo_small())
-}
-fn dense_mlp_weights() → transformer.DenseMlpWeights {
-    return transformer.DenseMlpWeights {wg = wg(), bg = bg(), wu = wu(), bu = bu(), wd = wd(), bd = bd()}
-}
-fn dense_norm_config() → transformer.DenseNormConfig {
-    return transformer.DenseNormConfig {ln1_s = ln1_s(), ln2_s = ln2_s(), epsilon = (0.00001 ∷ f32)}
-}
-fn dense_attention_config() → transformer.DenseAttentionConfig {
-    return dense_config_p(4, 2, (0.5 ∷ f32), 4, rq_c())
-}
-
-# Dense-block error renderer: the typed error's message on failure,
-# "no error" otherwise (the block_detail pattern).
-fn dense_detail(tensor.NumericBlock x, list<int> positions, transformer.DenseAttentionWeights attention_weights, transformer.DenseAttentionConfig attention_config, transformer.DenseMlpWeights mlp_weights, transformer.DenseNormConfig norm_config) → string {
-    let _ outcome ← trap {
-        transformer.dense_block(x, positions, attention_weights, attention_config, mlp_weights, norm_config)
-    }
-    match outcome {
-        case returned let value {
-            return "no error"
-        }
-        case thrown let err {
-            return err.message
-        }
-    }
-}
-
-describe "dense block — synthetic dim config vs the independent f64 reference" {
-    test "block output matches the f64 evaluation of the documented formulas @ 5e-4" {
-        let _ trap_result_4 ← trap {
-
-            let tensor.NumericBlock y ← transformer.dense_block(x(), [0, 1], dense_weights(), dense_attention_config(), dense_mlp_weights(), dense_norm_config())
-            assert y.shape ≡ ([2, 16] ↦ list<int>)
-            assert dtype.name(y.dtype) ≡ "f32"
-            assert e2(y, 0, 0).approx(B_0_0, TOLERANCE)
-            assert e2(y, 0, 3).approx(B_0_3, TOLERANCE)
-            assert e2(y, 0, 7).approx(B_0_7, TOLERANCE)
-            assert e2(y, 0, 8).approx(B_0_8, TOLERANCE)
-            assert e2(y, 0, 10).approx(B_0_10, TOLERANCE)
-            assert e2(y, 0, 12).approx(B_0_12, TOLERANCE)
-            assert e2(y, 0, 15).approx(B_0_15, TOLERANCE)
-            assert e2(y, 1, 0).approx(B_1_0, TOLERANCE)
-            assert e2(y, 1, 3).approx(B_1_3, TOLERANCE)
-            assert e2(y, 1, 6).approx(B_1_6, TOLERANCE)
-            assert e2(y, 1, 9).approx(B_1_9, TOLERANCE)
-            assert e2(y, 1, 12).approx(B_1_12, TOLERANCE)
-            assert e2(y, 1, 14).approx(B_1_14, TOLERANCE)
-            assert e2(y, 1, 15).approx(B_1_15, TOLERANCE)
-        }
-        match trap_result_4 {
-            case returned let ? { }
-            case thrown let ? { assert false }
-        }
-    }
-}
-
-describe "dense block — typed error contract" {
-    test "rejects a non-f32 input (only the F32 row is admitted)" {
-        assert dense_detail(tene_i32(DATA_X_RAW, [2, 16]), [0, 1], dense_weights(), dense_attention_config(), dense_mlp_weights(), dense_norm_config()) ≡ "dtype mismatch"
-    }
-    test "a rank-1 input fails closed (rmsnorm accepts rank >= 1, linear requires rank 2)" {
-        assert dense_detail(tene(DATA_X1_RAW, [16]), [0, 1], dense_weights(), dense_attention_config(), dense_mlp_weights(), dense_norm_config()) ≡ "linear requires rank-2 input"
-    }
-    test "a GQA config with num_kv_heads > num_heads fails closed" {
-        assert dense_detail(x(), [0, 1], dense_weights(), dense_config_p(4, 8, (0.5 ∷ f32), 4, rq_c()), dense_mlp_weights(), dense_norm_config()) ≡ "num_kv_heads must not exceed num_heads"
-    }
-    test "an output projection with the wrong width fails closed" {
-        assert dense_detail(x(), [0, 1], dense_weights_small(), dense_attention_config(), dense_mlp_weights(), dense_norm_config()) ≡ "output projection must be [H*D, hidden]"
-    }
-    test "a negative RoPE position fails closed (the inference row)" {
-        assert dense_detail(x(), [0, 0 - 1], dense_weights(), dense_attention_config(), dense_mlp_weights(), dense_norm_config()) ≡ "negative position"
-    }
-}
-
-describe "dense block — forward-only, autograd-independent" {
-    test "the block composes bare — no autograd import, no gradient path" {
-        let _ trap_result_5 ← trap {
-
-            let tensor.NumericBlock t ← transformer.dense_block(x(), [0, 1], dense_weights(), dense_attention_config(), dense_mlp_weights(), dense_norm_config())
-            assert t.valid()
-            assert t.shape ≡ ([2, 16] ↦ list<int>)
-            assert dtype.name(t.dtype) ≡ "f32"
-        }
-        match trap_result_5 {
-            case returned let ? { }
-            case thrown let ? { assert false }
-        }
-    }
-}
 
 # -------------------------------------------------------------------------
 # KRS-4 — typed QKV always-add bias: oracle MATERIALIZED (MMG-C1 receipt,
@@ -1470,14 +598,13 @@ describe "dense block — forward-only, autograd-independent" {
 # added_bias is byte-exact against the explicit row-broadcast add.
 #
 # Remaining law (recorded, not forced): block-level rows that EXECUTE the
-# @ kernel twins (dense_block_static / dense_block_cached_static — including
-# the cached twin's output+state contract) refuse on the MIR runner's
+# @ kernel twins (dense_block_static) refuse on the MIR runner's
 # @ kernel policy ("runner refuses execution of @ kernel function") — the
 # same standing refusal family as model/dense.proba's four recorded
 # rows and the KRS-5 pinned-bytes row below. The card oracle's block-level
-# half (twin calls + cached output+state) arms when that device-runner law
-# lifts; this file's region contract does not depend on it. Consumer
-# proof: model/dense.proba absent-bias rows byte-identical.
+# half arms when that device-runner law lifts; this file's region contract
+# does not depend on it. Consumer proof: model/dense.proba absent-bias rows
+# byte-identical.
 # -------------------------------------------------------------------------
 
 # ---- KRS-4 recorded pins (f32 lists; scalar-exact strings under the MMG-F1
@@ -1662,196 +789,6 @@ describe "KRS-4 — zeroed_biases and always-add QKV formula equivalence (MMG-C1
     }
 }
 
-# -------------------------------------------------------------------------
-# Issue 72 — typed attention region oracle. The static twins' attention
-# kernels (dense_rope / dense_scores / dense_softmax / dense_context /
-# dense_out) execute here against the host staged gqa multi_head_attention
-# rows on the dense-block fixture config (T=2, D=16, Q=16, K=8, H=4 query
-# heads, 2 KV heads of width 4, scale 0.5): the kernels are called
-# directly with concrete sizes (the decode_step proba pattern), so these
-# rows run on the CPU device route even while block-level twin calls stay
-# blocked. Both rope policies are covered, including a partial rotation
-# width, and the cached row proves the prefix masking, the absolute
-# positions, and the cache write ordering over two steps.
-# -------------------------------------------------------------------------
-
-# Typed pins of the dense-block fixture (the pin_8 family, [16]/[8] widths).
-fn pin_2_16(list<f32> data) → tensor<f32, [2, 16]> {
-    do {
-        return data ↦ tensor<f32, [2, 16]>
-    }
-    catch conv {
-        return tf32[2, 16] {}
-    }
-}
-
-fn pin_16_16(list<f32> data) → tensor<f32, [16, 16]> {
-    do {
-        return data ↦ tensor<f32, [16, 16]>
-    }
-    catch conv {
-        return tf32[16, 16] {}
-    }
-}
-
-fn pin_16_8(list<f32> data) → tensor<f32, [16, 8]> {
-    do {
-        return data ↦ tensor<f32, [16, 8]>
-    }
-    catch conv {
-        return tf32[16, 8] {}
-    }
-}
-
-fn typed_x() → tensor<f32, [2, 16]> {
-    return pin_2_16(DATA_X_RAW)
-}
-
-fn typed_wq() → tensor<f32, [16, 16]> {
-    return pin_16_16(wq().data)
-}
-
-fn typed_wk() → tensor<f32, [16, 8]> {
-    return pin_16_8(wk().data)
-}
-
-fn typed_wv() → tensor<f32, [16, 8]> {
-    return pin_16_8(wv().data)
-}
-
-fn typed_wo() → tensor<f32, [16, 16]> {
-    return pin_16_16(wo().data)
-}
-
-# An interleaved-pair (qwen2) rope config for the second policy row.
-fn config_i() → rope.RopeConfig {
-    return rope.construct_rope_config((10000.0 ∷ f32), (1.0 ∷ f32), rope.interleaved_policy()) ⊥ rope.default()
-}
-
-# Element-wise [2, 16] compare of a typed result against a staged oracle.
-fn close_2_16(tensor<f32, [2, 16]> got, tensor.NumericBlock want) → bool {
-    for exclusive 2 let i {
-        for exclusive 16 let j {
-            if not got[[i, j]].approx(e2(want, i, j), TOLERANCE) {
-                return false
-            }
-        }
-    }
-    return true
-}
-
-# The typed attention region over fresh rows (prefix 0), kernels called
-# directly: rope q/k, flattened scores, softmax, context, output projection.
-fn typed_region_fresh(tensor<f32, [2, 16]> q, tensor<f32, [2, 8]> k, tensor<f32, [2, 8]> v, tensor<f32, [16, 16]> w_out, list<int> positions, int rope_width, int policy, f32 ln_theta) → tensor<f32, [2, 16]> {
-    mut list<i32> converted ← empty
-    for from positions let p {
-        converted.append(p ↦ i32 ⊥ 0)
-    }
-    mut tensor<i32, [2]> pos ← tensor<i32, [2]> {}
-    do {
-        pos ← converted ↦ tensor<i32, [2]>
-    }
-    catch conv {
-    }
-    mut tensor<f32, [2, 16]> qr ← tf32[2, 16] {}
-    mut tensor<f32, [2, 8]> kr ← tf32[2, 8] {}
-    transformer.dense_rope(q, pos, mut qr, 4, rope_width, policy, ln_theta, 1.0 ∷ f32)
-    transformer.dense_rope(k, pos, mut kr, 4, rope_width, policy, ln_theta, 1.0 ∷ f32)
-    let tensor<f32, [8, 2]> domain ← tf32[8, 2] {}
-    mut tensor<f32, [8, 2]> scores ← tf32[8, 2] {}
-    mut tensor<f32, [8, 2]> weights ← tf32[8, 2] {}
-    transformer.dense_scores(domain, qr, kr, mut scores, 4, 0, 2, 4, 0.5 ∷ f32)
-    transformer.dense_softmax(scores, mut weights)
-    let tensor<f32, [2, 16]> qdom ← tf32[2, 16] {}
-    mut tensor<f32, [2, 16]> context ← tf32[2, 16] {}
-    transformer.dense_context(qdom, weights, v, mut context, 4, 0, 2, 4)
-    return transformer.dense_out(context, w_out)
-}
-
-describe "typed static attention — issue 72 kernels vs the staged gqa oracle" {
-    test "consecutive-pair rope region matches gqa.multi_head_attention @ 5e-4" {
-        let tensor<f32, [2, 16]> x ← typed_x()
-        let tensor<f32, [2, 16]> q ← x ⋅ typed_wq()
-        let tensor<f32, [2, 8]> k ← x ⋅ typed_wk()
-        let tensor<f32, [2, 8]> v ← x ⋅ typed_wv()
-        let tensor.NumericBlock oracle ← gqa.multi_head_attention(tene((q ↦ list<f32>), [2, 16]), tene((k ↦ list<f32>), [2, 8]), tene((v ↦ list<f32>), [2, 8]), wo(), 4, 2, (0.5 ∷ f32), [0, 1], 4, config_p()) ⊥ tensor.default()
-        let tensor<f32, [2, 16]> got ← typed_region_fresh(q, k, v, typed_wo(), [0, 1], 4, 0, (100000.0 ∷ f32).ln())
-        assert close_2_16(got, oracle)
-    }
-    test "interleaved-pair rope region at partial width matches the oracle @ 5e-4" {
-        let tensor<f32, [2, 16]> x ← typed_x()
-        let tensor<f32, [2, 16]> q ← x ⋅ typed_wq()
-        let tensor<f32, [2, 8]> k ← x ⋅ typed_wk()
-        let tensor<f32, [2, 8]> v ← x ⋅ typed_wv()
-        let tensor.NumericBlock oracle ← gqa.multi_head_attention(tene((q ↦ list<f32>), [2, 16]), tene((k ↦ list<f32>), [2, 8]), tene((v ↦ list<f32>), [2, 8]), wo(), 4, 2, (0.5 ∷ f32), [0, 1], 2, config_i()) ⊥ tensor.default()
-        let tensor<f32, [2, 16]> got ← typed_region_fresh(q, k, v, typed_wo(), [0, 1], 2, 1, (10000.0 ∷ f32).ln())
-        assert close_2_16(got, oracle)
-    }
-}
-
-describe "typed cached attention — prefix masking and absolute positions" {
-    test "two cached steps match gqa.multi_head_attention_cached @ 5e-4" {
-        let tensor<f32, [2, 16]> x ← typed_x()
-        let tensor<f32, [2, 16]> q ← x ⋅ typed_wq()
-        let tensor<f32, [2, 8]> k ← x ⋅ typed_wk()
-        let tensor<f32, [2, 8]> v ← x ⋅ typed_wv()
-        mut kv.KVCache fresh ← kv.empty_cache("proba", "1.0.0", "causal-rope-d4", "synthetic", 1, 8) ⊥ kv.default()
-        let gqa.CachedAttention step1 ← gqa.multi_head_attention_cached(tene((q ↦ list<f32>), [2, 16]), tene((k ↦ list<f32>), [2, 8]), tene((v ↦ list<f32>), [2, 8]), wo(), mut fresh, 4, 2, (0.5 ∷ f32), [0, 1], 4, config_p(), [5, 9]) ⊥ gqa.default_cached()
-        mut kv.KVCache state1 ← copy step1.state
-        let gqa.CachedAttention step2 ← gqa.multi_head_attention_cached(tene((q ↦ list<f32>), [2, 16]), tene((k ↦ list<f32>), [2, 8]), tene((v ↦ list<f32>), [2, 8]), wo(), mut state1, 4, 2, (0.5 ∷ f32), [2, 3], 4, config_p(), [1, 2]) ⊥ gqa.default_cached()
-        # typed step 1: fresh rows, prefix 0
-        let tensor<f32, [2, 16]> got1 ← typed_region_fresh(q, k, v, typed_wo(), [0, 1], 4, 0, (100000.0 ∷ f32).ln())
-        assert close_2_16(got1, step1.context)
-        # typed step 2: prefix 2, absolute positions [2, 3], staged prefix
-        # pinned into the [4, 8] context view (the cached twin's seam)
-        mut list<i32> pos2 ← empty
-        pos2.append(2)
-        pos2.append(3)
-        mut tensor<i32, [2]> pt2 ← tensor<i32, [2]> {}
-        do {
-            pt2 ← pos2 ↦ tensor<i32, [2]>
-        }
-        catch conv {
-        }
-        mut tensor<f32, [2, 16]> qr2 ← tf32[2, 16] {}
-        mut tensor<f32, [2, 8]> kr2 ← tf32[2, 8] {}
-        transformer.dense_rope(q, pt2, mut qr2, 4, 4, 0, (100000.0 ∷ f32).ln(), 1.0 ∷ f32)
-        transformer.dense_rope(k, pt2, mut kr2, 4, 4, 0, (100000.0 ∷ f32).ln(), 1.0 ∷ f32)
-        mut list<f32> kdata ← empty
-        for exclusive step1.state.key.numel let i {
-            kdata.append(step1.state.key.data.get(i) coalesce 0.0 ∷ f32)
-        }
-        for from (kr2 ↦ list<f32>) let e {
-            kdata.append(e)
-        }
-        mut list<f32> vdata ← empty
-        for exclusive step1.state.payload.numel let i {
-            vdata.append(step1.state.payload.data.get(i) coalesce 0.0 ∷ f32)
-        }
-        for from (v ↦ list<f32>) let e {
-            vdata.append(e)
-        }
-        mut tensor<f32, [4, 8]> k_all ← tf32[4, 8] {}
-        mut tensor<f32, [4, 8]> v_all ← tf32[4, 8] {}
-        do {
-            k_all ← kdata ↦ tensor<f32, [4, 8]>
-            v_all ← vdata ↦ tensor<f32, [4, 8]>
-        }
-        catch conv {
-        }
-        let tensor<f32, [8, 4]> dom2 ← tf32[8, 4] {}
-        mut tensor<f32, [8, 4]> sc2 ← tf32[8, 4] {}
-        mut tensor<f32, [8, 4]> w2 ← tf32[8, 4] {}
-        transformer.dense_scores(dom2, qr2, k_all, mut sc2, 4, 2, 2, 4, 0.5 ∷ f32)
-        transformer.dense_softmax(sc2, mut w2)
-        let tensor<f32, [2, 16]> cd2 ← tf32[2, 16] {}
-        mut tensor<f32, [2, 16]> c2 ← tf32[2, 16] {}
-        transformer.dense_context(cd2, w2, v_all, mut c2, 4, 2, 2, 4)
-        let tensor<f32, [2, 16]> got2 ← transformer.dense_out(c2, typed_wo())
-        assert close_2_16(got2, step2.context)
-        assert step2.state.length() ≡ 4
-    }
-}
 
 describe "zeroed_biases — the load-time absent-bias policy" {
     test "absent biases become proven zeros; present biases are kept byte-exact" {

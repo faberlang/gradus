@@ -8,47 +8,6 @@ This reference reports declarations from the live source. Private `_`-prefixed h
 
 ---
 
-## gradus:attention
-
-Scaled dot-product attention, causal masking, RoPE configuration, multi-head attention, and cached attention.
-
-**Source**: `src/attention.fab`
-
-### Public types
-
-- `union AttentionError` — NegativeDimension, DimensionAboveLimit, ProductAboveLimit, GradusMismatch, ShapeMismatch, Incompatible, DtypeMismatch, ElementMismatch, InvalidPosition, InvalidDimension, InvalidConfig
-- `union RopePolicy` — Consecutive, Interleaved
-- `class RopeConfig`
-  - fields: f32 base, f32 scale, RopePolicy policy
-  - methods:
-    - `fn base() → f32`
-    - `fn scale() → f32`
-    - `fn policy() → RopePolicy`
-- `class CachedAttention`
-  - fields: tensor.NumericBlock context, kv.KVCache state
-  - methods:
-    - `fn context() → tensor.NumericBlock`
-    - `fn state() → kv.KVCache`
-
-### Public functions
-
-- `fn scaled_dot_product_static<size B, size D>(tensor<f32, [B, D]> qb, tensor<f32, [B, D]> kb, tensor<f32, [B, D]> vb, tensor<f32, [B, B]> scale) → tensor<f32, [B, D]>`
-- `fn message(AttentionError e) → string`
-- `fn consecutive_policy() → RopePolicy`
-- `fn interleaved_policy() → RopePolicy`
-- `fn policy_name(RopePolicy p) → string`
-- `fn construct_rope_config(f32 base, f32 scale, RopePolicy policy) → RopeConfig ⇥ AttentionError`
-- `fn default() → RopeConfig`
-- `fn rotary_position_embedding(tensor.NumericBlock x, list<int> positions, int dim) → tensor.NumericBlock ⇥ AttentionError`
-- `fn rotary_position_embedding_config(tensor.NumericBlock x, list<int> positions, int dim, RopeConfig config) → tensor.NumericBlock ⇥ AttentionError`
-- `fn scaled_dot_product(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, f32 scale) → tensor.NumericBlock ⇥ AttentionError`
-- `fn scaled_dot_product_causal(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, f32 scale) → tensor.NumericBlock ⇥ AttentionError`
-- `fn scaled_dot_product_causal_rope(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, f32 scale, list<int> positions, int dim) → tensor.NumericBlock ⇥ AttentionError`
-- `fn multi_head_attention(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, tensor.NumericBlock wo, int num_heads, int num_kv_heads, f32 scale, list<int> positions, int rope_dim, RopeConfig rope_config) → tensor.NumericBlock ⇥ AttentionError`
-- `fn default_cached() → CachedAttention`
-- `fn scaled_dot_product_causal_rope_cached(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, f32 scale, list<int> positions, int dim, kv.KVCache layer, list<int> tokens) → CachedAttention ⇥ AttentionError`
-- `fn multi_head_attention_cached(tensor.NumericBlock q, tensor.NumericBlock k, tensor.NumericBlock v, tensor.NumericBlock wo, kv.KVCache layer, int num_heads, int num_kv_heads, f32 scale, list<int> positions, int rope_dim, RopeConfig rope_config, list<int> tokens) → CachedAttention ⇥ AttentionError`
-
 ## gradus:cache
 
 KV-cache values, mutation rules, cache identity, identity serialization, and KV structure descriptors.
@@ -828,36 +787,6 @@ Qwen35MoE frozen configuration, canonical tensor map, and admission checks.
 - `fn admission_message(Qwen35moeAdmissionError e) → string`
 - `fn admit(gguf_manifest.GgufCorpus corpus, string expected_digest, int expected_length) → Qwen35moeAdmission ⇥ Qwen35moeAdmissionError`
 
-## gradus:model/moe
-
-Carrier-tier mixture-of-experts routing, rank-3 expert dispatch, weighted
-accumulation, and gated shared-expert FFN composition for the MODEL-02 surface.
-The adapter owns bounded tensor windows and fails closed on malformed carriers,
-windows, configuration, and non-finite values. Routed experts are accumulated
-in ascending expert-index order for deterministic f32 results.
-
-**Source**: `src/model/moe.fab`
-
-### Public types
-
-- `union MoeError` — BadConfig, BadShape, BadWindow, NonFinite (each carries a `string message`)
-- `class MoeConfig`
-  - fields: int expert_count, int expert_used_count, int expert_ffn_length, int shared_ffn_length, int embedding_length
-- `class MoeSelection`
-  - fields: list<int> indices, list<f32> weights, list<f32> logits, list<f32> probabilities
-  - methods:
-    - `fn indices() → list<int>`
-    - `fn weights() → list<f32>`
-    - `fn logits() → list<f32>`
-    - `fn probabilities() → list<f32>`
-
-### Public functions
-
-- `fn message(MoeError e) → string`
-- `fn route(tensor.NumericBlock x, int layer, (string, int, int) → tensor.NumericBlock ⇥ MoeError source, MoeConfig cfg) → MoeSelection ⇥ MoeError`
-- `fn expert_out(tensor.NumericBlock x, int layer, int expert_index, (string, int, int) → tensor.NumericBlock ⇥ MoeError source, MoeConfig cfg) → tensor.NumericBlock ⇥ MoeError`
-- `fn ffn_moe(tensor.NumericBlock x, int layer, (string, int, int) → tensor.NumericBlock ⇥ MoeError source, MoeConfig cfg) → tensor.NumericBlock ⇥ MoeError`
-
 ## gradus:model/qwen35moe_state
 
 Hybrid SSM/attention state and execution for the Qwen3.6 trunk (MODEL-03):
@@ -1173,6 +1102,32 @@ Canonical prepared identity, typed prepared state, and wire v2 arena round-tripp
 - `fn bind_hybrid_session<size C, size W, size KVD, size ConvRows, size ConvCh, size RecRows, size RecCols>(PreparedHybridSession<C, W, KVD, ConvRows, ConvCh, RecRows, RecCols> s, PreparedIdentity request) → PreparedHybridSession<C, W, KVD, ConvRows, ConvCh, RecRows, RecCols> ⇥ PreparedStateError`
 - `fn deserialize_hybrid_session_bound<size C, size W, size KVD, size ConvRows, size ConvCh, size RecRows, size RecCols>(list<b8> wire, PreparedIdentity expected) → PreparedHybridSession<C, W, KVD, ConvRows, ConvCh, RecRows, RecCols> ⇥ PreparedStateError`
 
+## gradus:rope
+
+RoPE configuration and the attention error vocabulary.
+
+**Source**: `src/rope.fab`
+
+### Public types
+
+- `union AttentionError` — NegativeDimension, DimensionAboveLimit, ProductAboveLimit, GradusMismatch, ShapeMismatch, Incompatible, DtypeMismatch, ElementMismatch, InvalidPosition, InvalidDimension, InvalidConfig, MathFailure, CacheFailure
+- `union RopePolicy` — Consecutive, Interleaved
+- `class RopeConfig`
+  - fields: f32 base, f32 scale, RopePolicy policy
+  - methods:
+    - `fn base() → f32`
+    - `fn scale() → f32`
+    - `fn policy() → RopePolicy`
+
+### Public functions
+
+- `fn consecutive_policy() → RopePolicy`
+- `fn interleaved_policy() → RopePolicy`
+- `fn policy_name(RopePolicy p) → string`
+- `fn construct_rope_config(f32 θ, f32 scale, RopePolicy policy) → RopeConfig ⇥ AttentionError`
+- `fn construct_consecutive_rope_config(f32 base, f32 scale) → RopeConfig ⇥ AttentionError`
+- `fn default() → RopeConfig`
+
 ## gradus:sampling
 
 Deterministic greedy/filtering/sampling pipeline and sampler configuration.
@@ -1470,36 +1425,32 @@ optimizer-state wire carried verbatim.
 
 ## gradus:transformer
 
-Generic runtime-carrier and typed transformer blocks, including block
-evaluation and optional cached routes.
+Typed dense transformer block: pinned-tensor records, the GQA + RoPE
+attention kernels, the fused residual/RMSNorm, and the SwiGLU FFN, composed
+by `dense_block_static`.
 
 **Source**: `src/transformer.fab`
 
 ### Public types
 
-- `union TransformerError` — NegativeDimension, DimensionAboveLimit, ProductAboveLimit, GradusMismatch, ShapeMismatch, Incompatible, DtypeMismatch, ElementMismatch, EpsilonInvalida, InvalidPosition, InvalidDimension, InvalidMode
-- `class DenseAttentionWeights`
-  - fields: tensor.NumericBlock wq, tensor.NumericBlock bq, tensor.NumericBlock wk, tensor.NumericBlock bk, tensor.NumericBlock wv, tensor.NumericBlock bv, tensor.NumericBlock wo
+- `union TransformerError` — NegativeDimension, DimensionAboveLimit, ProductAboveLimit, GradusMismatch, ShapeMismatch, Incompatible, DtypeMismatch, ElementMismatch, InvalidEpsilon, InvalidPosition, InvalidDimension, InvalidMode
 - `class DenseAttentionConfig`
-  - fields: int num_heads, int num_kv_heads, f32 scale, int rope_dim, attention.RopeConfig rope_config
-- `class DenseMlpWeights`
-  - fields: tensor.NumericBlock wg, tensor.NumericBlock bg, tensor.NumericBlock wu, tensor.NumericBlock bu, tensor.NumericBlock wd, tensor.NumericBlock bd
-- `class DenseNormConfig`
-  - fields: tensor.NumericBlock ln1_s, tensor.NumericBlock ln2_s, f32 epsilon
-- `class CachedBlock`
-  - fields: tensor.NumericBlock output, kv.KVCache state
-  - methods:
-    - `fn output() → tensor.NumericBlock`
-    - `fn state() → kv.KVCache`
+  - fields: int num_heads, int num_kv_heads, f32 scale, int rope_dim, rope.RopeConfig rope_config
+- `class TypedDenseLayer<size D, size Q, size K, size F>`
+  - fields: tensor<f32, [D]> ln1, tensor<f32, [D, Q]> wq, tensor<f32, [Q]> bq, bool has_bq, tensor<f32, [D, K]> wk, tensor<f32, [K]> bk, bool has_bk, tensor<f32, [D, K]> wv, tensor<f32, [K]> bv, bool has_bv, tensor<f32, [Q, D]> wo, tensor<f32, [D]> ln2, tensor<f32, [D, F]> wg, tensor<f32, [D, F]> wu, tensor<f32, [F, D]> wd
 
 ### Public functions
 
-- `fn message(TransformerError e) → string`
-- `fn transformer_block(tensor.NumericBlock x, tensor.NumericBlock ln1_s, tensor.NumericBlock ln1_o, tensor.NumericBlock wq, tensor.NumericBlock bq, tensor.NumericBlock wk, tensor.NumericBlock bk, tensor.NumericBlock wv, tensor.NumericBlock bv, tensor.NumericBlock wo, tensor.NumericBlock bo, tensor.NumericBlock ln2_s, tensor.NumericBlock ln2_o, tensor.NumericBlock wf1, tensor.NumericBlock bf1, tensor.NumericBlock wf2, tensor.NumericBlock bf2, tensor.NumericBlock ln3_s, tensor.NumericBlock ln3_o, f32 scale, int mode, list<int> positions, int dim) → tensor.NumericBlock ⇥ TransformerError`
-- `fn dense_block(tensor.NumericBlock x, list<int> positions, DenseAttentionWeights attention_weights, DenseAttentionConfig attention_config, DenseMlpWeights mlp_weights, DenseNormConfig norm_config) → tensor.NumericBlock ⇥ TransformerError`
-- `fn default_cached_block() → CachedBlock`
-- `fn transformer_block_cached(tensor.NumericBlock x, tensor.NumericBlock ln1_s, tensor.NumericBlock ln1_o, tensor.NumericBlock wq, tensor.NumericBlock bq, tensor.NumericBlock wk, tensor.NumericBlock bk, tensor.NumericBlock wv, tensor.NumericBlock bv, tensor.NumericBlock wo, tensor.NumericBlock bo, tensor.NumericBlock ln2_s, tensor.NumericBlock ln2_o, tensor.NumericBlock wf1, tensor.NumericBlock bf1, tensor.NumericBlock wf2, tensor.NumericBlock bf2, tensor.NumericBlock ln3_s, tensor.NumericBlock ln3_o, f32 scale, list<int> positions, int dim, kv.KVCache layer, list<int> tokens) → CachedBlock ⇥ TransformerError`
-- `fn dense_block_cached(tensor.NumericBlock x, list<int> positions, kv.KVCache layer, list<int> tokens, DenseAttentionWeights attention_weights, DenseAttentionConfig attention_config, DenseMlpWeights mlp_weights, DenseNormConfig norm_config) → CachedBlock ⇥ TransformerError`
+- `fn zeroed_biases<size D, size Q, size K, size F>(TypedDenseLayer<size D, size Q, size K, size F> layer) → TypedDenseLayer<size D, size Q, size K, size F>`
+- `kernel dense_qkv<size T, size D, size Q, size K>(tensor<f32, [T, D]> ln1, tensor<f32, [D, Q]> wq, tensor<f32, [Q]> bq, tensor<f32, [D, K]> wk, tensor<f32, [K]> bk, tensor<f32, [D, K]> wv, tensor<f32, [K]> bv) → tuple<tensor<f32, [T, Q]>, tensor<f32, [T, K]>, tensor<f32, [T, K]>>`
+- `kernel dense_rope<size T, size N>(tensor<f32, [T, N]> input, tensor<i32, [T]> positions, mut tensor<f32, [T, N]> output, i32 head_width, i32 rot_width, i32 policy, f32 ln_theta, f32 pos_scale) → void`
+- `kernel dense_scores<size T, size R, size C, size Q, size K>(tensor<f32, [R, C]> domain, tensor<f32, [T, Q]> q, tensor<f32, [C, K]> k, mut tensor<f32, [R, C]> scores, i32 heads, i32 prefix, i32 ratio, i32 head_width, f32 scale) → void`
+- `kernel dense_softmax<size R, size C>(tensor<f32, [R, C]> scores, mut tensor<f32, [R, C]> weights) → void`
+- `kernel dense_context<size T, size R, size C, size Q, size K>(tensor<f32, [T, Q]> domain, tensor<f32, [R, C]> weights, tensor<f32, [C, K]> v, mut tensor<f32, [T, Q]> context, i32 heads, i32 prefix, i32 ratio, i32 head_width) → void`
+- `kernel dense_out<size T, size Q, size D>(tensor<f32, [T, Q]> context, tensor<f32, [Q, D]> wo) → tensor<f32, [T, D]>`
+- `kernel dense_add_norm<size T, size D>(tensor<f32, [T, D]> left, tensor<f32, [T, D]> right, tensor<f32, [D]> weight, f32 epsilon) → tuple<tensor<f32, [T, D]>, tensor<f32, [T, D]>>`
+- `fn dense_block_static<size T, size D, size Q, size K, size F, size H, size R>(tensor<f32, [T, D]> x, list<int> positions, TypedDenseLayer<size D, size Q, size K, size F> layer, DenseAttentionConfig attention_config, f32 epsilon) → tensor<f32, [T, D]> ⇥ TransformerError`
+- `kernel dense_mlp<size T, size D, size F>(tensor<f32, [T, D]> residual, tensor<f32, [T, D]> ln2, tensor<f32, [D, F]> wg, tensor<f32, [D, F]> wu, tensor<f32, [F, D]> wd) → tensor<f32, [T, D]>`
 
 ## gradus:test_util
 

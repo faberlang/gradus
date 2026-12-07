@@ -58,14 +58,13 @@ One `.fab` file → one import path. Nested dirs for packages.
 | `gradus:parameter` | Parameter identity and traversal |
 | `gradus:nn` | Differentiable primitives, train/eval mode, and dropout |
 | `gradus:mlp` | Two-layer MLP forward + training-path companion |
-| `gradus:transformer` | Transformer block, positional encoding, output head |
+| `gradus:transformer` | Typed dense transformer block (GQA + RoPE kernels, fused residual/RMSNorm, SwiGLU) |
 | `gradus:calibration` | Residual-energy calibration bake |
 | `gradus:checkpoint` | Checkpoint envelope and versioned save/load wire |
 | `gradus:data` | Batching, shuffling, tokenization |
 | `gradus:random` | Deterministic seed state, RNG draws, and serialization |
 | **Attention, decode, and cache** | |
-| `gradus:attention/rope` | RoPE configuration and attention error vocabulary |
-| `gradus:attention/gqa` | Scaled dot-product, causal attention, RoPE apply, GQA multi-head |
+| `gradus:rope` | RoPE configuration and attention error vocabulary |
 | `gradus:decode_step` | Device kernel set for one decode step (rmsnorm, fused QKV/gate-up, RoPE, full + ring KV writes, attention, GEMVs, SwiGLU, bias add, argmax, topm) |
 | `gradus:decode_token` | Record-typed single-token decode contract (`LayerWeights` / `SlotView` / `LayerParams` / `Workspace`) over `decode_step` |
 | `gradus:decode` | Decode loop semantics (production inference computation layer) |
@@ -90,7 +89,7 @@ One `.fab` file → one import path. Nested dirs for packages.
 | `gradus:model/tensor_view` | Typed tensor views over admitted payloads |
 | `gradus:model/dequant` | CPU decoding of the currently supported GGML block types |
 | `gradus:model/dense_llama`, `dense_qwen2` | Dense architecture adapters resolved from `TensorDirectory` + admitted config |
-| `gradus:model/moe`, `qwen35moe`, `qwen35moe_state` (+ `full_attn` / `linear_attn` / `schedule` / `session`) | MoE and Qwen3.5-MoE state families |
+| `gradus:model/qwen35moe`, `qwen35moe_state` (+ `full_attn` / `linear_attn` / `schedule` / `session`) | MoE and Qwen3.5-MoE state families |
 | `gradus:quant/q8_0`, `q5_0`, `q4_1`, `iq4_nl` | GGML block genera with host decoders |
 | `gradus:quant/group_affine` | Group-affine quantized weight representation and device GEMV |
 | **Generation and speculation** | |
@@ -108,7 +107,7 @@ One `.fab` file → one import path. Nested dirs for packages.
 | `gradus:tokenizer/bpe` | Tokenizer runtime, encode/decode |
 | `gradus:gradus` | Facade map only (no genera) |
 
-Package-map root files (`src/attention.fab`, `src/cache.fab`,
+Package-map root files (`src/cache.fab`,
 `src/generation.fab`, `src/tokenizer.fab`) re-export their nested packages.
 Test-only modules: `src/generation_test.fab`
 (`+++ faber test` only) and `src/test_util.fab` (shared test helpers).
@@ -210,12 +209,13 @@ mode, never a full sweep.
 | --- | --- | --- | --- | --- | --- |
 | 1 smoke | `smoke` / `1` | 1 | 1/3 | ≤ 1 min | iteration signal |
 | 2 dev **(default)** | `dev` / `2` | 2 | 1/3 | ~2–3 min | iteration signal |
-| 3 rough | `rough` / `3` | all 7 | 1/2 | ~7–8 min | iteration signal |
-| 4 full | `full` / `4` / `--full` | all 7 | 3/10 | ~35–40 min | **only gate-comparable shape** |
+| 3 rough | `rough` / `3` | all 5 | 1/2 | ~7–8 min | iteration signal |
+| 4 full | `full` / `4` / `--full` | all 5 | 3/10 | ~35–40 min | **only gate-comparable shape** |
 
 - Comparability is keyed on **protocol identity**: only stage full — 3
-  warmups, 10 samples, all 7 manifest labels — is eligible as baseline
-  capture or gate input. Lesser stages, `--label` subsets, and any
+  warmups, 10 samples, all 5 manifest labels — is eligible as baseline
+  capture or gate input. Earlier seven-label full runs are not comparable
+  to this five-label protocol. Lesser stages, `--label` subsets, and any
   protocol override are **iteration-signal only**.
 - Per-case iterations K is fixed across the ladder; no lower stage's
   protocol exceeds 3/10.
