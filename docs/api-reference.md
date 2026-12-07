@@ -282,10 +282,10 @@ Dtype tags, promotion, narrowing, serialization, and finite/cast checks.
 
 ## gradus:generation
 
-Generation configuration, sampling projection, serialized config, cursor limits, and dense generate routes.
+Generation configuration, sampling projection, serialized config, and cursor limits.
 
 **Source**: `src/generation.fab` facade; leaves `src/generation/config.fab`,
-`src/generation/decoder.fab`, and `src/generation/dense.fab`
+and `src/generation/decoder.fab`
 
 ### Public types
 
