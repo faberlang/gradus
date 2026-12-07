@@ -1,0 +1,660 @@
++++ toml
+locale = "en"
+
++++ faber
+# Native Gradus Metal SmolLM2-360M-Instruct LoRA inference and evaluation runner.
+#
+# Closes the native Train -> Save -> Load -> Merge -> Generate loop with zero
+# external inference frameworks:
+#   1. Admits SmolLM2-360M config.json and BF16 model.safetensors directly into
+#      out-major `gradus:decode_dense.DenseLayerBank` via `widen_bf16_u32_*`.
+#   2. Optionally loads a trained F32 LoRA adapter `.safetensors` via
+#      `gradus:lora_sft.decode_adapter_bank_safetensors` and merges it on device
+#      into `DenseLayerBank` via `gradus:lora_sft.merge_adapter_into_dense_bank`.
+#   3. Loads `tokenizer.json` into `gradus:tokenizer/bpe` and runs greedy decode
+#      via `gradus:decode_dense.step_token` over either a tokenized JSONL eval
+#      file (`EVAL_PROMPTS_JSONL`) or explicit token IDs (`EVAL_PROMPT_IDS`).
+
+import from "gradus:decode_dense" let dd
+import from "gradus:decode_token" let dt
+import from "gradus:dtype"
+import from "gradus:lora_sft"
+import from "gradus:model/artifact" let artifact
+import from "gradus:model/capsule" let capsule
+import from "gradus:model/config" let cfg
+import from "gradus:model/safetensors" let st
+import from "gradus:tokenizer/bpe" let bpe
+import from "norma:fs"
+import from "norma:json"
+import from "norma:process"
+import from "norma:time"
+
+const int SMOL_LAYERS = 32
+const size SMOL_V = 49152
+const size SMOL_D = 960
+const size SMOL_QD = 960
+const size SMOL_KVD = 320
+const size SMOL_F = 2560
+const size SMOL_H = 15
+const size SMOL_HKV = 5
+const size SMOL_DH = 64
+const size SMOL_D_H = 480
+const size SMOL_QD_H = 480
+const size SMOL_F_H = 1280
+const size SMOL_R = 8
+const size EVAL_C = 1280
+const size EVAL_P = 32
+const size EVAL_SPAN = 32
+
+class EvalConfig {
+    let string model_dir
+    let string adapter_path
+    let string prompts_jsonl
+    let string prompt_ids_csv
+    let f32 alpha
+    let int max_new
+    let int limit
+    let int eos_id
+}
+
+class PromptCase {
+    let int index
+    let string tag
+    let string label
+    let list<int> prompt_ids
+}
+
+class LoadedEvalModel {
+    let dd.DenseModelSpec spec
+    let dd.DenseHeadWeights<size SMOL_V, size SMOL_D> head
+    let dd.DenseLayerBank<size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F> bank
+}
+
+fn env_str(string name, string fallback) → string {
+    let string ∪ none v ← process.read_env(name)
+    if v is string then return v
+    return fallback
+}
+
+fn env_int(string name, int fallback) → int ⇥ string {
+    let string ∪ none v ← process.read_env(name)
+    if v is string {
+        if v.length() ≡ 0 then return fallback
+        do {
+            return v ↦ int
+        }
+        catch err {
+            throw "lora_eval_smollm2: invalid integer for §=§"(name, v)
+        }
+    }
+    return fallback
+}
+
+fn env_f32(string name, f32 fallback) → f32 ⇥ string {
+    let string ∪ none v ← process.read_env(name)
+    if v is string {
+        if v.length() ≡ 0 then return fallback
+        do {
+            let f64 parsed ← v ↦ f64
+            let f32 val ← parsed ↦ f32
+            if not dtype.finite(val) then throw "non-finite"
+            return val
+        }
+        catch err {
+            throw "lora_eval_smollm2: invalid float for §=§"(name, v)
+        }
+    }
+    return fallback
+}
+
+fn read_config() → EvalConfig ⇥ string {
+    let EvalConfig c ← EvalConfig {
+        model_dir = env_str("SMOL_MODEL_DIR", ""),
+        adapter_path = env_str("LORA_ADAPTER_PATH", ""),
+        prompts_jsonl = env_str("EVAL_PROMPTS_JSONL", ""),
+        prompt_ids_csv = env_str("EVAL_PROMPT_IDS", ""),
+        alpha = env_f32("LORA_ALPHA", 16.0 ∷ f32),
+        max_new = env_int("EVAL_MAX_NEW", 160),
+        limit = env_int("EVAL_LIMIT", 0),
+        eos_id = env_int("EVAL_EOS_ID", 2)
+    }
+
+    if c.model_dir.length() ≡ 0 then throw "lora_eval_smollm2: SMOL_MODEL_DIR is required"
+    if c.prompts_jsonl.length() ≡ 0 and c.prompt_ids_csv.length() ≡ 0 then throw "lora_eval_smollm2: set EVAL_PROMPTS_JSONL or EVAL_PROMPT_IDS"
+    if c.alpha ≼ 0.0 ∷ f32 then throw "lora_eval_smollm2: LORA_ALPHA must be positive"
+    if c.max_new ≺ 0 or c.limit ≺ 0 then throw "lora_eval_smollm2: EVAL_MAX_NEW and EVAL_LIMIT must be non-negative"
+    return c
+}
+
+fn build_tensor_index(list<capsule.SafetensorsTensorDescriptor> tensors) → map<string, int> {
+    mut map<string, int> idx ← empty
+    for exclusive tensors.length() let i {
+        idx[tensors[i].name] ← i
+    }
+    return idx
+}
+
+fn read_st_range(string st_path, int total, int offset, int len) → list<b8> ⇥ st.SafetensorError {
+    if offset ≺ 0 or len ≺ 0 or offset + len ≻ total {
+        throw variant st.SafetensorError.BadOffset { message = "safetensors range out of bounds" }
+    }
+    do {
+        return fs.read_range(st_path, offset, len)
+    }
+    catch err {
+        throw variant st.SafetensorError.BadFormat { message = "fs.read_range failed" }
+    }
+}
+
+fn read_bf16_tensor_bytes(string st_path, int data_start, list<capsule.SafetensorsTensorDescriptor> tensors, map<string, int> tidx, string name, list<int> expected_shape) → list<b8> ⇥ string {
+    let int ∪ none hit ← tidx.get(name)
+    if hit is none then throw "lora_eval_smollm2: missing base tensor §"(name)
+    let capsule.SafetensorsTensorDescriptor d ← tensors[hit]
+    if d.dtype ≢ "BF16" then throw "lora_eval_smollm2: tensor § has dtype §, expected BF16"(name, d.dtype)
+    if d.shape.length() ≢ expected_shape.length() then throw "lora_eval_smollm2: tensor § rank mismatch"(name)
+    for exclusive d.shape.length() let i {
+        if d.shape[i] ≢ expected_shape[i] then throw "lora_eval_smollm2: tensor § shape mismatch"(name)
+    }
+    do {
+        return fs.read_range(st_path, data_start + d.start, d.end - d.start)
+    }
+    catch err {
+        throw "lora_eval_smollm2: failed reading tensor §"(name)
+    }
+}
+
+fn load_bf16_1d<size NH, size N>(string st_path, int data_start, list<capsule.SafetensorsTensorDescriptor> tensors, map<string, int> tidx, string name) → tensor<f32, [N]> ⇥ string {
+    let list<b8> slice ← read_bf16_tensor_bytes(st_path, data_start, tensors, tidx, name, [N ↦ int])
+    if slice.length() ≢ (NH ↦ int) * 4 then throw "lora_eval_smollm2: byte length mismatch for §"(name)
+    let tensor<u32, [NH]> packed ← slice ↦ tensor<u32, [NH]> via le ⊥ tensor<u32, [NH]> {}
+    mut tensor<f32, [N]> dst ← tf32[N] {}
+    lora_sft.widen_bf16_u32_1d(packed, mut dst)
+    return dst
+}
+
+fn load_bf16_2d<size R, size CH, size C>(string st_path, int data_start, list<capsule.SafetensorsTensorDescriptor> tensors, map<string, int> tidx, string name) → tensor<f32, [R, C]> ⇥ string {
+    let list<b8> slice ← read_bf16_tensor_bytes(st_path, data_start, tensors, tidx, name, [R ↦ int, C ↦ int])
+    if slice.length() ≢ (R ↦ int) * (CH ↦ int) * 4 then throw "lora_eval_smollm2: byte length mismatch for §"(name)
+    let tensor<u32, [R, CH]> packed ← slice ↦ tensor<u32, [R, CH]> via le ⊥ tensor<u32, [R, CH]> {}
+    mut tensor<f32, [R, C]> dst ← tf32[R, C] {}
+    lora_sft.widen_bf16_u32_2d(packed, mut dst)
+    return dst
+}
+
+fn load_model_and_merge(EvalConfig conf) → LoadedEvalModel ⇥ string {
+    mut list<b8> cfg_bytes ← empty
+    do {
+        cfg_bytes ← fs.read_bytes("§/config.json"(conf.model_dir))
+    }
+    catch err {
+        throw "lora_eval_smollm2: cannot read config.json from §"(conf.model_dir)
+    }
+
+    mut cfg.ModelConfig ∪ none maybe_mc ← null
+    do {
+        maybe_mc ← cfg.parse_bytes(cfg_bytes)
+    }
+    catch err {
+        throw "lora_eval_smollm2: config.json parse failed: §"(err.message)
+    }
+    if maybe_mc is none then throw "lora_eval_smollm2: config.json parse failed"
+    let cfg.ModelConfig mc ← maybe_mc
+
+    if mc.num_hidden_layers ≢ SMOL_LAYERS or mc.hidden_size ≢ (SMOL_D ↦ int) or mc.num_attention_heads ≢ (SMOL_H ↦ int) or mc.num_key_value_heads ≢ (SMOL_HKV ↦ int) or mc.head_dim ≢ (SMOL_DH ↦ int) or mc.intermediate_size ≢ (SMOL_F ↦ int) or mc.vocab_size ≢ (SMOL_V ↦ int) {
+        throw "lora_eval_smollm2: config.json dimensions do not match SmolLM2-360M"
+    }
+    if not mc.tie_word_embeddings then throw "lora_eval_smollm2: untied word embeddings are not supported"
+
+    let dd.DenseModelSpec spec ← dd.DenseModelSpec {
+        model_type = mc.model_type,
+        num_layers = mc.num_hidden_layers,
+        hidden_size = mc.hidden_size,
+        num_attention_heads = mc.num_attention_heads,
+        num_kv_heads = mc.num_key_value_heads,
+        head_dim = mc.head_dim,
+        q_dim = mc.num_attention_heads * mc.head_dim,
+        kv_dim = mc.num_key_value_heads * mc.head_dim,
+        intermediate_size = mc.intermediate_size,
+        vocab_size = mc.vocab_size,
+        max_position_embeddings = mc.max_position_embeddings,
+        rms_norm_eps = mc.rms_norm_eps,
+        rope_theta = mc.rope_theta,
+        tie_word_embeddings = true,
+        has_qkv_bias = false,
+        rope_kind = variant dt.RopeKind.Half
+    }
+
+    let string st_path ← "§/model.safetensors"(conf.model_dir)
+    mut int st_len ← 0
+    do {
+        st_len ← fs.byte_length(st_path)
+    }
+    catch err {
+        throw "lora_eval_smollm2: cannot stat model.safetensors in §"(conf.model_dir)
+    }
+
+    mut artifact.ContentIdentity ∪ none maybe_id ← null
+    do {
+        maybe_id ← artifact.identity("sha-256", "0000000000000000000000000000000000000000000000000000000000000000", st_len)
+    }
+    catch err {
+        throw "lora_eval_smollm2: identity creation failed"
+    }
+    if maybe_id is none then throw "lora_eval_smollm2: identity creation failed"
+    let artifact.ContentIdentity st_id ← maybe_id
+
+    mut capsule.Capsule ∪ none maybe_cap ← null
+    do {
+        maybe_cap ← st.inspect((int o, int n) capture → list<b8> ⇥ st.SafetensorError ∴ read_st_range(st_path, st_len, o, n), st_len, st_id)
+    }
+    catch err {
+        throw "lora_eval_smollm2: failed inspecting model.safetensors: §"(err.message)
+    }
+    if maybe_cap is none then throw "lora_eval_smollm2: failed inspecting model.safetensors"
+    let capsule.Capsule cap ← maybe_cap
+    let capsule.SafetensorsManifest ∪ none maybe_m ← cap.safetensors_manifest()
+    if maybe_m is none then throw "lora_eval_smollm2: expected safetensors manifest"
+    let capsule.SafetensorsManifest sm ← maybe_m
+    let int data_start ← sm.artifact_length - sm.data_length
+    let map<string, int> tidx ← build_tensor_index(sm.tensors)
+
+    let tensor<f32, [SMOL_V, SMOL_D]> embed ← load_bf16_2d<size SMOL_V, size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "model.embed_tokens.weight")
+    let tensor<f32, [SMOL_D]> onorm ← load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "model.norm.weight")
+    let _ head ← dd.make_head_weights<size SMOL_V, size SMOL_D>(embed, onorm, true, embed)
+
+    mut list<tensor<f32, [SMOL_D]>> anorms ← empty
+    mut list<tensor<f32, [SMOL_QD, SMOL_D]>> wqs ← empty
+    mut list<tensor<f32, [SMOL_KVD, SMOL_D]>> wks ← empty
+    mut list<tensor<f32, [SMOL_KVD, SMOL_D]>> wvs ← empty
+    mut list<tensor<f32, [SMOL_D, SMOL_QD]>> wos ← empty
+    mut list<tensor<f32, [SMOL_D]>> fnorms ← empty
+    mut list<tensor<f32, [SMOL_F, SMOL_D]>> wgs ← empty
+    mut list<tensor<f32, [SMOL_F, SMOL_D]>> wus ← empty
+    mut list<tensor<f32, [SMOL_D, SMOL_F]>> wds ← empty
+
+    for exclusive SMOL_LAYERS let l {
+        let string pfx ← "model.layers.§"(l ↦ string)
+        anorms.append(load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "§.input_layernorm.weight"(pfx)))
+        wqs.append(load_bf16_2d<size SMOL_QD, size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "§.self_attn.q_proj.weight"(pfx)))
+        wks.append(load_bf16_2d<size SMOL_KVD, size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "§.self_attn.k_proj.weight"(pfx)))
+        wvs.append(load_bf16_2d<size SMOL_KVD, size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "§.self_attn.v_proj.weight"(pfx)))
+        wos.append(load_bf16_2d<size SMOL_D, size SMOL_QD_H, size SMOL_QD>(st_path, data_start, sm.tensors, tidx, "§.self_attn.o_proj.weight"(pfx)))
+        fnorms.append(load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "§.post_attention_layernorm.weight"(pfx)))
+        wgs.append(load_bf16_2d<size SMOL_F, size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "§.mlp.gate_proj.weight"(pfx)))
+        wus.append(load_bf16_2d<size SMOL_F, size SMOL_D_H, size SMOL_D>(st_path, data_start, sm.tensors, tidx, "§.mlp.up_proj.weight"(pfx)))
+        wds.append(load_bf16_2d<size SMOL_D, size SMOL_F_H, size SMOL_F>(st_path, data_start, sm.tensors, tidx, "§.mlp.down_proj.weight"(pfx)))
+    }
+
+    mut _ bank ← dd.make_layer_bank<size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F>(anorms, wqs, wks, wvs, wos, fnorms, wgs, wus, wds, empty, empty, empty)
+
+    if conf.adapter_path.length() ≻ 0 {
+        let int t_m0 ← time.monotonic()
+        mut list<b8> adp_raw ← empty
+        do {
+            adp_raw ← fs.read_bytes(conf.adapter_path)
+        }
+        catch err {
+            throw "lora_eval_smollm2: cannot read LoRA adapter §"(conf.adapter_path)
+        }
+
+        do {
+            let _ adp ← lora_sft.decode_adapter_bank_safetensors<size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F, size SMOL_R>(adp_raw, SMOL_LAYERS, conf.alpha)
+            bank ← lora_sft.merge_adapter_into_dense_bank(bank, adp, SMOL_LAYERS)
+        }
+        catch err {
+            throw "lora_eval_smollm2: failed loading/merging LoRA adapter: §"(err.message)
+        }
+
+        let int merge_ms ← (time.monotonic() - t_m0) / 1000000
+        print "merged_adapter=§ alpha=§ merge_ms=§"(conf.adapter_path, conf.alpha ↦ string, merge_ms ↦ string)
+    }
+
+    return LoadedEvalModel { spec = spec, head = head, bank = bank }
+}
+
+fn load_hf_tokenizer(string model_dir) → bpe.Tokenizer ⇥ string {
+    mut list<b8> raw ← empty
+    do {
+        raw ← fs.read_bytes("§/tokenizer.json"(model_dir))
+    }
+    catch err {
+        throw "lora_eval_smollm2: cannot read tokenizer.json from §"(model_dir)
+    }
+
+    mut string text ← ""
+    do {
+        text ← raw ↦ string
+    }
+    catch err {
+        throw "lora_eval_smollm2: tokenizer.json is not valid UTF-8"
+    }
+
+    mut map<string, value> root ← empty
+    do {
+        let json doc ← json.parse(text)
+        let value tree ← doc ↦ value
+        let map<string, value> m ↤ tree
+        root ← m
+    }
+    catch err {
+        throw "lora_eval_smollm2: tokenizer.json parse failed"
+    }
+
+    let value ∪ none maybe_model ← root.get("model")
+    if maybe_model is none then throw "lora_eval_smollm2: tokenizer.json missing model object"
+    mut map<string, value> model_obj ← empty
+    do {
+        let map<string, value> m ↤ maybe_model
+        model_obj ← m
+    }
+    catch err {
+        throw "lora_eval_smollm2: tokenizer.json model must be an object"
+    }
+
+    let value ∪ none maybe_vocab ← model_obj.get("vocab")
+    if maybe_vocab is none then throw "lora_eval_smollm2: tokenizer.json missing model.vocab"
+    mut map<string, value> vocab_obj ← empty
+    do {
+        let map<string, value> m ↤ maybe_vocab
+        vocab_obj ← m
+    }
+    catch err {
+        throw "lora_eval_smollm2: tokenizer.json vocab must be an object"
+    }
+
+    mut list<int> ids ← empty
+    mut list<string> tokens ← empty
+    let list<string> vkeys ← vocab_obj.keys()
+    for from vkeys let tok_str {
+        let value ∪ none maybe_id ← vocab_obj.get(tok_str)
+        if maybe_id not is none {
+            let value id_v ← maybe_id
+            let int id_i ← id_v ↦ int ⊥ -1
+            if id_i ≽ 0 {
+                ids.append(id_i)
+                tokens.append(tok_str)
+            }
+        }
+    }
+
+    do {
+        return bpe.build_tables(ids, tokens, empty, [0, 1, 2])
+    }
+    catch err {
+        throw "lora_eval_smollm2: bpe.build_tables failed"
+    }
+}
+
+fn parse_prompt_ids_csv(string csv) → list<int> ⇥ string {
+    mut list<int> out ← empty
+    let list<string> parts ← csv.split(",")
+    for from parts let p {
+        let string t ← p.trim()
+        if t.length() ≻ 0 {
+            do {
+                out.append(t ↦ int)
+            }
+            catch err {
+                throw "lora_eval_smollm2: invalid token id in EVAL_PROMPT_IDS: §"(t)
+            }
+        }
+    }
+    if out.length() ≡ 0 then throw "lora_eval_smollm2: EVAL_PROMPT_IDS is empty"
+    return out
+}
+
+fn load_jsonl_prompts(string path, int limit) → list<PromptCase> ⇥ string {
+    mut list<b8> raw ← empty
+    do {
+        raw ← fs.read_bytes(path)
+    }
+    catch err {
+        throw "lora_eval_smollm2: cannot read EVAL_PROMPTS_JSONL §"(path)
+    }
+
+    mut string text ← ""
+    do {
+        text ← raw ↦ string
+    }
+    catch err {
+        throw "lora_eval_smollm2: EVAL_PROMPTS_JSONL is not valid UTF-8"
+    }
+
+    let list<string> lines ← text.split("\n")
+    mut list<PromptCase> cases ← empty
+
+    for from lines let line {
+        let string trimmed ← line.trim()
+        if trimmed.length() ≡ 0 then continue
+        if limit ≻ 0 and cases.length() ≽ limit then break
+
+        mut map<string, value> obj ← empty
+        do {
+            let json doc ← json.parse(trimmed)
+            let value tree ← doc ↦ value
+            let map<string, value> m ↤ tree
+            obj ← m
+        }
+        catch err {
+            throw "lora_eval_smollm2: invalid JSON line in EVAL_PROMPTS_JSONL"
+        }
+
+        let value ∪ none maybe_ids ← obj.get("input_ids")
+        if maybe_ids is none then throw "lora_eval_smollm2: JSONL record missing input_ids"
+        mut list<value> raw_ids ← empty
+        do {
+            let list<value> lv ↤ maybe_ids
+            raw_ids ← lv
+        }
+        catch err {
+            throw "lora_eval_smollm2: JSONL input_ids must be an array"
+        }
+
+        mut int prompt_len ← raw_ids.length()
+        let value ∪ none maybe_plen ← obj.get("prompt_len")
+        if maybe_plen not is none {
+            let value pv ← maybe_plen
+            let int p_i ← pv ↦ int ⊥ -1
+            if p_i ≻ 0 and p_i ≼ raw_ids.length() {
+                prompt_len ← p_i
+            }
+        }
+
+        mut list<int> pids ← empty
+        for exclusive prompt_len let i {
+            let int tid ← raw_ids[i] ↦ int ⊥ -1
+            if tid ≺ 0 or tid ≽ (SMOL_V ↦ int) then throw "lora_eval_smollm2: token id out of vocab range"
+            pids.append(tid)
+        }
+
+        mut string label ← ""
+        let value ∪ none maybe_lbl ← obj.get("label")
+        if maybe_lbl not is none {
+            let value lv ← maybe_lbl
+            if lv is string {
+                label ← lv ↦ string ⊥ ""
+            }
+        }
+
+        mut string tag ← "prompt_§"(cases.length() ↦ string)
+        let value ∪ none maybe_path ← obj.get("path")
+        if maybe_path not is none {
+            let value path_v ← maybe_path
+            if path_v is string {
+                tag ← path_v ↦ string ⊥ tag
+            }
+        }
+
+        cases.append(PromptCase { index = cases.length(), tag = tag, label = label, prompt_ids = pids })
+    }
+
+    if cases.length() ≡ 0 then throw "lora_eval_smollm2: no prompts found in EVAL_PROMPTS_JSONL"
+    return cases
+}
+
+fn parse_verdict(string text) → string {
+    let list<string> lines ← text.split("\n")
+    for from lines let ln {
+        let string t ← ln.trim()
+        if t.length() ≻ 0 {
+            if t.starts_with("VERDICT: blocking") then return "blocking"
+            if t.starts_with("VERDICT: clean") then return "clean"
+            break
+        }
+    }
+    if text.contains("VERDICT: blocking") then return "blocking"
+    if text.contains("VERDICT: clean") then return "clean"
+    return "invalid"
+}
+
+fn first_line_preview(string text) → string {
+    let list<string> lines ← text.split("\n")
+    for from lines let ln {
+        let string t ← ln.trim()
+        if t.length() ≻ 0 then return t
+    }
+    return ""
+}
+
+fn run_eval() → void ⇥ string {
+    let EvalConfig conf ← read_config()
+    let int t_load0 ← time.monotonic()
+    let LoadedEvalModel model ← load_model_and_merge(conf)
+    let bpe.Tokenizer tok ← load_hf_tokenizer(conf.model_dir)
+    let int load_ms ← (time.monotonic() - t_load0) / 1000000
+    print "lora_eval_smollm2: ready layers=32 cache=§ max_new=§ load_ms=§"((EVAL_C ↦ int) ↦ string, conf.max_new ↦ string, load_ms ↦ string)
+
+    mut list<PromptCase> cases ← empty
+    if conf.prompts_jsonl.length() ≻ 0 {
+        cases ← load_jsonl_prompts(conf.prompts_jsonl, conf.limit)
+    }
+    else {
+        let list<int> pids ← parse_prompt_ids_csv(conf.prompt_ids_csv)
+        cases.append(PromptCase { index = 0, tag = "inline", label = "", prompt_ids = pids })
+    }
+
+    mut tensor<f32, [1]> sink ← tf32[1] {}
+    mut tensor<f32, [EVAL_SPAN]> rtcos ← tf32[EVAL_SPAN] {}
+    mut tensor<f32, [EVAL_SPAN]> rtsin ← tf32[EVAL_SPAN] {}
+    mut tensor<f32, [SMOL_V]> logits ← tf32[SMOL_V] {}
+
+    mut list<dt.Workspace<size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F, size SMOL_H, size EVAL_C, size EVAL_P>> wss ← empty
+    do {
+        let _ sched ← dd.build_schedule(model.spec)
+        wss.append(dd.make_workspace<size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F, size SMOL_H, size EVAL_C, size EVAL_P>(model.spec, mut sink))
+        let _ ? ← sched
+    }
+    catch err {
+        throw "lora_eval_smollm2: workspace init failed: §"(err.message)
+    }
+    let _ ws ← wss[0]
+
+    mut int n_labeled ← 0
+    mut int format_ok ← 0
+    mut int tp ← 0
+    mut int fp ← 0
+    mut int fn_cnt ← 0
+    mut int tn ← 0
+    mut int total_gen_toks ← 0
+    mut int total_decode_ms ← 0
+
+    for from cases let pc {
+        if pc.prompt_ids.length() + conf.max_new ≻ (EVAL_C ↦ int) {
+            throw "lora_eval_smollm2: prompt_len + max_new exceeds EVAL_C for §"(pc.tag)
+        }
+
+        let int t_p0 ← time.monotonic()
+        mut list<int> gen_ids ← empty
+        mut int prefill_ms ← 0
+        mut int decode_ms ← 0
+
+        do {
+            let _ sched ← dd.build_schedule(model.spec)
+            mut _ session ← dd.make_session<size EVAL_C, size 1, size SMOL_KVD>(sched)
+            mut int pos ← 0
+            mut int next_tok ← 0
+
+            for from pc.prompt_ids let pid {
+                next_tok ← dd.step_token<size SMOL_V, size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F, size SMOL_H, size EVAL_C, size 1, size EVAL_P, size EVAL_SPAN>(model.spec, model.head, model.bank, mut session, ws, mut rtcos, mut rtsin, pid, pos, mut logits)
+                pos ← pos + 1
+            }
+
+            prefill_ms ← (time.monotonic() - t_p0) / 1000000
+            let int t_d0 ← time.monotonic()
+
+            if conf.max_new ≻ 0 {
+                if next_tok ≢ conf.eos_id {
+                    gen_ids.append(next_tok)
+                    mut int cur_tok ← next_tok
+
+                    for exclusive (conf.max_new - 1) let ? {
+                        cur_tok ← dd.step_token<size SMOL_V, size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F, size SMOL_H, size EVAL_C, size 1, size EVAL_P, size EVAL_SPAN>(model.spec, model.head, model.bank, mut session, ws, mut rtcos, mut rtsin, cur_tok, pos, mut logits)
+                        pos ← pos + 1
+                        if cur_tok ≡ conf.eos_id then break
+                        gen_ids.append(cur_tok)
+                    }
+                }
+            }
+
+            decode_ms ← (time.monotonic() - t_d0) / 1000000
+        }
+        catch err {
+            throw "lora_eval_smollm2: decode failed on §: §"(pc.tag, err.message)
+        }
+
+        mut string decoded ← ""
+        do {
+            decoded ← bpe.decode(tok, gen_ids)
+        }
+        catch err {
+            throw "lora_eval_smollm2: bpe.decode failed on §"(pc.tag)
+        }
+
+        total_gen_toks ← total_gen_toks + gen_ids.length()
+        total_decode_ms ← total_decode_ms + decode_ms
+
+        let string pred ← parse_verdict(decoded)
+        if pc.label.length() ≻ 0 {
+            n_labeled ← n_labeled + 1
+            if pred ≢ "invalid" {
+                format_ok ← format_ok + 1
+            }
+            if pc.label ≡ "blocking" and pred ≡ "blocking" {
+                tp ← tp + 1
+            }
+            elif pc.label ≢ "blocking" and pred ≡ "blocking" {
+                fp ← fp + 1
+            }
+            elif pc.label ≡ "blocking" and pred ≢ "blocking" {
+                fn_cnt ← fn_cnt + 1
+            }
+            elif pc.label ≡ "clean" and pred ≡ "clean" {
+                tn ← tn + 1
+            }
+        }
+
+        print "case=§ tag=§ label=§ pred=§ prompt_toks=§ gen_toks=§ prefill_ms=§ decode_ms=§ preview=§"(pc.index ↦ string, pc.tag, pc.label, pred, pc.prompt_ids.length() ↦ string, gen_ids.length() ↦ string, prefill_ms ↦ string, decode_ms ↦ string, first_line_preview(decoded))
+    }
+
+    let f64 dec_tok_s ← total_decode_ms ≻ 0 ✓ ((total_gen_toks ↦ f64) * 1000.0 / (total_decode_ms ↦ f64)) ✗ 0.0
+    print "summary cases=§ gen_toks=§ decode_ms=§ decode_tok_s=§"(cases.length() ↦ string, total_gen_toks ↦ string, total_decode_ms ↦ string, dec_tok_s ↦ string)
+
+    if n_labeled ≻ 0 {
+        let f64 fmt_rate ← (format_ok ↦ f64) / (n_labeled ↦ f64)
+        let f64 acc ← ((tp + tn) ↦ f64) / (n_labeled ↦ f64)
+        let f64 prec ← (tp + fp) ≻ 0 ✓ ((tp ↦ f64) / ((tp + fp) ↦ f64)) ✗ 0.0
+        let f64 rec ← (tp + fn_cnt) ≻ 0 ✓ ((tp ↦ f64) / ((tp + fn_cnt) ↦ f64)) ✗ 0.0
+        let f64 f1 ← (prec + rec) ≻ 0.0 ✓ (2.0 * prec * rec / (prec + rec)) ✗ 0.0
+        print "verdict_metrics n=§ format_rate=§ accuracy=§ precision=§ recall=§ f1=§ tp=§ fp=§ fn=§ tn=§"(n_labeled ↦ string, fmt_rate ↦ string, acc ↦ string, prec ↦ string, rec ↦ string, f1 ↦ string, tp ↦ string, fp ↦ string, fn_cnt ↦ string, tn ↦ string)
+    }
+}
+
+main {
+    do {
+        run_eval()
+    }
+    catch err {
+        print err
+        process.exit_process(1)
+    }
+}

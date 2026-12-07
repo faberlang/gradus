@@ -1144,6 +1144,269 @@ fn inspect((int, int) capture → list<b8> ⇥ SafetensorError source, int artif
     return admit_header_parts(header_len, header_wire, artifact_length, identity)
 }
 
+@ public
+class MetadataField {
+    let string key
+    let string payload
+}
+
+@ public
+class F32TensorEntry {
+    let string name
+    let list<int> shape
+    let list<f32> payload
+}
+
+@ public
+class DecodedSafetensors {
+    let list<MetadataField> metadata
+    let int data_start
+    let list<capsule.SafetensorsTensorDescriptor> tensors
+}
+
+fn hex_digit_lower(int nib) → b8 {
+    if nib ≺ 10 {
+        return ((48 + nib) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8
+    }
+
+    return ((87 + nib) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8
+}
+
+fn json_escape_bytes(string s) → list<b8> {
+    let list<b8> raw ↤ s
+    mut list<b8> out ← empty
+
+    for from raw let b {
+        let int c ← (b ↦ u8) ↦ int
+
+        if c ≡ 34 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((34 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 92 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((92 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 8 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((98 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 12 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((102 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 10 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((110 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 13 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((114 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 9 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((116 ∷ u8) ↦ b8)
+        }
+        elif c ≺ 32 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((117 ∷ u8) ↦ b8)
+            out.append((48 ∷ u8) ↦ b8)
+            out.append((48 ∷ u8) ↦ b8)
+            out.append(hex_digit_lower((c ⇒ 4) ∧ 15))
+            out.append(hex_digit_lower(c ∧ 15))
+        }
+        else {
+            out.append(b)
+        }
+    }
+
+    return out
+}
+
+fn json_quote(string s) → string {
+    let list<b8> esc ← json_escape_bytes(s)
+    let string body ← esc ↦ string ⊥ ""
+    return "\"§\""(body)
+}
+
+fn append_u64_le_bytes(mut list<b8> dst, int v) → void {
+    mut int cur ← v
+
+    for exclusive 8 {
+        let int lo ← cur ∧ 255
+        dst.append((lo ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        cur ← cur ⇒ 8
+    }
+}
+
+fn append_f32_le_bytes(mut list<b8> dst, f32 x) → void {
+    let u32 bits ← (x ↦ b32) ↦ u32
+    let u32 m ← 255 ∷ u32
+    dst.append(((bits ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (8 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (16 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (24 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+}
+
+fn validate_metadata_fields(list<MetadataField> meta) → void ⇥ SafetensorError {
+    let int mlen ← meta.length()
+
+    require mlen ≼ KV_LIMIT throw variant BadBounds { message = "metadata count exceeds ceiling" }
+
+    mut list<string> keys ← empty
+
+    for exclusive mlen let i {
+        let string k ← meta[i].key
+
+        require k.length() ≽ 1 throw variant BadMetadata { message = "metadata key must be non-empty" }
+
+        require k.length() ≼ NAME_LIMIT throw variant BadBounds { message = "metadata key length exceeds ceiling" }
+
+        keys.append(k)
+    }
+
+    let list<string> sorted_keys ← keys.sorted()
+
+    for range 1 ‥ mlen let i {
+        let string prev ← sorted_keys.get(i - 1) coalesce ""
+        let string cur ← sorted_keys.get(i) coalesce ""
+
+        reject prev ≡ cur throw variant BadMetadata { message = "duplicate metadata key: §"(cur) }
+    }
+}
+
+fn format_shape_json(list<int> shape) → string {
+    mut string out ← "["
+
+    for exclusive shape.length() let i {
+        if i ≻ 0 {
+            out ← out + ","
+        }
+
+        out ← out + (shape[i] ↦ string)
+    }
+
+    return out + "]"
+}
+
+# Encode a validated set of F32 tensors and optional string metadata into a
+# standards-compliant Safetensors container (`8-byte u64 LE header_len || JSON || data`).
+@ public
+fn encode_f32_tensors(list<MetadataField> meta, list<F32TensorEntry> tensors) → list<b8> ⇥ SafetensorError {
+    let int n ← tensors.length()
+
+    require n ≽ 1 throw variant BadFormat { message = "safetensors container must contain at least one tensor" }
+
+    require n ≼ TENSOR_LIMIT throw variant BadBounds { message = "tensor count exceeds ceiling" }
+
+    validate_metadata_fields(meta)
+
+    mut list<string> names ← empty
+
+    for exclusive n let i {
+        let string nm ← tensors[i].name
+
+        require nm.length() ≽ 1 throw variant BadFormat { message = "tensor name must be non-empty" }
+
+        require nm.length() ≼ NAME_LIMIT throw variant BadBounds { message = "tensor name length exceeds ceiling" }
+
+        reject nm ≡ "__metadata__" throw variant BadFormat { message = "tensor name cannot be __metadata__" }
+
+        names.append(nm)
+    }
+
+    let list<string> sorted_names ← names.sorted()
+
+    for range 1 ‥ n let i {
+        let string prev ← sorted_names.get(i - 1) coalesce ""
+        let string cur ← sorted_names.get(i) coalesce ""
+
+        reject prev ≡ cur throw variant BadOffset { message = "duplicate tensor name: §"(cur) }
+    }
+
+    mut string hdr ← "{"
+    mut bool need_comma ← false
+
+    if meta.length() ≻ 0 {
+        hdr ← hdr + "\"__metadata__\":{"
+
+        for exclusive meta.length() let i {
+            if i ≻ 0 {
+                hdr ← hdr + ","
+            }
+
+            hdr ← hdr + "§:§"(json_quote(meta[i].key), json_quote(meta[i].payload))
+        }
+
+        hdr ← hdr + "}"
+        need_comma ← true
+    }
+
+    mut int byte_off ← 0
+    mut list<b8> payload_bytes ← empty
+
+    for exclusive n let i {
+        let F32TensorEntry entry ← tensors[i]
+
+        require entry.shape.length() ≼ ARRAY_LIMIT throw variant BadBounds { message = "tensor shape rank exceeds ceiling" }
+
+        let int elems ← numel(entry.shape)
+
+        require elems ≡ entry.payload.length() throw variant BadShape { message = "tensor payload length does not match shape for §"(entry.name) }
+
+        let int nbytes ← mul(elems, 4)
+        let int end_off ← add(byte_off, nbytes)
+
+        if need_comma {
+            hdr ← hdr + ","
+        }
+
+        hdr ← hdr + "§:{\"dtype\":\"F32\",\"shape\":§,\"data_offsets\":[§,§]}"(json_quote(entry.name), format_shape_json(entry.shape), byte_off ↦ string, end_off ↦ string)
+        need_comma ← true
+        byte_off ← end_off
+
+        for from entry.payload let v {
+            append_f32_le_bytes(mut payload_bytes, v)
+        }
+    }
+
+    hdr ← hdr + "}"
+    let list<b8> hdr_bytes ↤ hdr
+
+    require hdr_bytes.length() ≽ 1 and hdr_bytes.length() ≼ HEADER_LIMIT throw variant BadBounds { message = "encoded header size out of bounds" }
+
+    mut list<b8> out ← empty
+    append_u64_le_bytes(mut out, hdr_bytes.length())
+    out.extend(hdr_bytes)
+    out.extend(payload_bytes)
+    return out
+}
+
+# Parse and structurally validate a raw Safetensors byte buffer, returning
+# its metadata key-value pairs, data region offset (`8 + header_len`), and
+# validated tensor descriptors without requiring an external digest.
+@ public
+fn parse_container(list<b8> raw) → DecodedSafetensors ⇥ SafetensorError {
+    let list<u8> corpus ← raw ↦ list<u8>
+    let HeaderCursor cc ← header(corpus)
+    let artifact.ContentIdentity id ← artifact.ContentIdentity { algorithm = DIGEST_SHA256, digest = "0000000000000000000000000000000000000000000000000000000000000000", length = corpus.length() }
+    let capsule.Capsule cap ← admit_header_parts(cc.header, cc.text, corpus.length(), id)
+    let capsule.SafetensorsManifest ∪ none maybe_m ← cap.safetensors_manifest()
+
+    if maybe_m is none {
+        throw variant BadAdmission { message = "expected safetensors manifest" }
+    }
+
+    let capsule.SafetensorsManifest m ← maybe_m
+    mut list<MetadataField> meta_out ← empty
+
+    for from m.metadata let entry {
+        meta_out.append(MetadataField { key = entry.key, payload = entry.payload })
+    }
+
+    return DecodedSafetensors { metadata = meta_out, data_start = 8 + cc.header, tensors = m.tensors }
+}
+
 # Parse one whole Safetensors member into the generic schema-2 capsule. The
 # manifest preserves metadata and every descriptor but applies no model,
 # tokenizer, or naming policy.
@@ -1651,5 +1914,118 @@ test "admit_selected supports U32, F8_E4M3, I8, and 0-D scalars without compute-
     }
     catch err {
         assert err.message ≡ "selected tensor range does not match its shape"
+    }
+}
+
+test "encode_f32_tensors round-trips through admit and parse_container with JSON escaping and fail-closed guards" {
+    let list<safetensors.MetadataField> meta ← [
+        safetensors.MetadataField { key = "schema", payload = "gradus/test/1.0.0" },
+        safetensors.MetadataField { key = "note\"\\k", payload = "line1\nline2\t\"quoted\"\\slash" }
+    ]
+    let list<safetensors.F32TensorEntry> entries ← [
+        safetensors.F32TensorEntry { name = "layer.0.w", shape = [2, 2], payload = [1.5 ∷ f32, -0.25 ∷ f32, 0.0 ∷ f32, 3.25 ∷ f32] },
+        safetensors.F32TensorEntry { name = "layer.0.s", shape = [], payload = [-42.5 ∷ f32] }
+    ]
+
+    mut list<b8> w_slice ← empty
+
+    do {
+        let list<b8> wire ← safetensors.encode_f32_tensors(meta, entries)
+        let list<u8> corpus ← wire ↦ list<u8>
+        let capsule.Capsule cap ← safetensors.admit(corpus, ALT_DIGEST)
+        assert cap.tensor_count() ≡ 2
+
+        let safetensors.DecodedSafetensors dec ← safetensors.parse_container(wire)
+        assert dec.metadata.length() ≡ 2
+        assert dec.metadata[0].key ≡ "schema"
+        assert dec.metadata[0].payload ≡ "gradus/test/1.0.0"
+        assert dec.metadata[1].key ≡ "note\"\\k"
+        assert dec.metadata[1].payload ≡ "line1\nline2\t\"quoted\"\\slash"
+        assert dec.tensors.length() ≡ 2
+        assert dec.tensors[0].name ≡ "layer.0.w"
+        assert dec.tensors[0].dtype ≡ "F32"
+        assert dec.tensors[0].start ≡ 0
+        assert dec.tensors[0].end ≡ 16
+        assert dec.tensors[1].name ≡ "layer.0.s"
+        assert dec.tensors[1].shape.length() ≡ 0
+        assert dec.tensors[1].start ≡ 16
+        assert dec.tensors[1].end ≡ 20
+
+        w_slice ← wire[dec.data_start ‥ dec.data_start + 16]
+    }
+    catch err {
+        assert false
+    }
+
+    # Verify exact IEEE-754 LE payload round-trip
+    do {
+        let tensor<f32, [2, 2]> w_t ← w_slice ↦ tensor<f32, [2, 2]> via le
+        assert w_t[[0, 0]] ≡ 1.5 ∷ f32
+        assert w_t[[0, 1]] ≡ -0.25 ∷ f32
+        assert w_t[[1, 0]] ≡ 0.0 ∷ f32
+        assert w_t[[1, 1]] ≡ 3.25 ∷ f32
+    }
+    catch err {
+        assert false
+    }
+
+    # Empty tensors fails closed
+    do {
+        let list<safetensors.F32TensorEntry> no_t ← empty
+        let list<b8> ? ← safetensors.encode_f32_tensors(meta, no_t)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Duplicate tensor name fails closed
+    do {
+        let list<safetensors.F32TensorEntry> dup_t ← [
+            safetensors.F32TensorEntry { name = "dup", shape = [1], payload = [1.0 ∷ f32] },
+            safetensors.F32TensorEntry { name = "dup", shape = [1], payload = [2.0 ∷ f32] }
+        ]
+        let list<b8> ? ← safetensors.encode_f32_tensors(empty, dup_t)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Shape/payload mismatch fails closed
+    do {
+        let list<safetensors.F32TensorEntry> bad_s ← [
+            safetensors.F32TensorEntry { name = "w", shape = [2, 2], payload = [1.0 ∷ f32] }
+        ]
+        let list<b8> ? ← safetensors.encode_f32_tensors(empty, bad_s)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Reserved __metadata__ tensor name fails closed
+    do {
+        let list<safetensors.F32TensorEntry> bad_n ← [
+            safetensors.F32TensorEntry { name = "__metadata__", shape = [1], payload = [1.0 ∷ f32] }
+        ]
+        let list<b8> ? ← safetensors.encode_f32_tensors(empty, bad_n)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Duplicate metadata key fails closed
+    do {
+        let list<safetensors.MetadataField> dup_m ← [
+            safetensors.MetadataField { key = "k", payload = "1" },
+            safetensors.MetadataField { key = "k", payload = "2" }
+        ]
+        let list<b8> ? ← safetensors.encode_f32_tensors(dup_m, entries)
+        assert false
+    }
+    catch err {
+        assert true
     }
 }

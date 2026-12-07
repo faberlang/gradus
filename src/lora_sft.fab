@@ -22,6 +22,8 @@ locale = "en"
 #      gradient norm (`grad_bank_sq_norm` / `model_grad_sq_norm`), and clipped
 #      decoupled AdamW step (`step_adapter_bank_adamw`).
 
+import from "gradus:decode_dense" let dd
+
 import from "gradus:dtype"
 
 import from "gradus:lora"
@@ -29,6 +31,10 @@ import from "gradus:lora"
 import from "gradus:lora_block"
 
 import from "gradus:loss"
+
+import from "gradus:model/capsule" let capsule
+
+import from "gradus:model/safetensors" let st
 
 import from "gradus:optimize"
 
@@ -45,6 +51,8 @@ union LoraSftError {
     InvalidTarget,
     InvalidMask,
     NonFiniteGradient,
+    NonFiniteWeight,
+    InvalidCheckpoint,
     LoraFailure {
         lora.LoraError inner
     }
@@ -800,7 +808,701 @@ fn run_microbatch_step<size T, size V, size D, size QD, size KVD, size F, size H
     return StepOutcome { train_loss = loss_sum / (total_valid ↦ f64), grad_norm = grad_norm, valid_tokens = total_valid }
 }
 
+# -------------------------------------------------------------------------
+# Safetensors adapter bank & resumable training checkpoint I/O
+# -------------------------------------------------------------------------
+
+const string ADAPTER_SCHEMA = "gradus/lora-adapter/1.0.0"
+
+const string CHECKPOINT_SCHEMA = "gradus/lora-checkpoint/1.0.0"
+
+@ public
+class AdapterMetadata {
+    let string architecture
+    let f32 alpha
+    let int steps
+    let f64 val_loss
+}
+
+@ public
+class LoraCheckpointMeta {
+    let string architecture
+    let f32 alpha
+    let int step
+    let int epoch
+    let int cursor
+    let int rng_state
+    let f32 beta1_pow
+    let f32 beta2_pow
+    let f64 last_val_loss
+    let list<int> order
+}
+
+@ public
+class LoraCheckpointState<size D, size QD, size KVD, size F, size R> {
+    let LoraCheckpointMeta meta
+    let LoraAdapterBank<size D, size QD, size KVD, size F, size R> adapters
+    let LoraGradBank<size D, size QD, size KVD, size F, size R> first_moment
+    let LoraGradBank<size D, size QD, size KVD, size F, size R> second_moment
+}
+
+fn f32_to_bits_str(f32 x) → string {
+    let u32 bits ← (x ↦ b32) ↦ u32
+    return (bits ↦ int) ↦ string
+}
+
+fn parse_f32_from_bits_str(string s, string field_name) → f32 ⇥ LoraSftError {
+    mut int raw ← -1
+    do {
+        raw ← s ↦ int
+    }
+    catch err {
+        throw variant InvalidCheckpoint { message = "invalid u32 bits for §"(field_name) }
+    }
+
+    require raw ≽ 0 and raw ≼ 4294967295 throw variant InvalidCheckpoint { message = "u32 bits out of range for §"(field_name) }
+
+    let u32 bits ← raw ↦ u32 ⊥ (0 ∷ u32)
+    return (bits ↦ b32) ↦ f32
+}
+
+fn parse_int_meta(map<string, string> mm, string key) → int ⇥ LoraSftError {
+    let string ∪ none hit ← mm.get(key)
+    if hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint metadata key: §"(key) }
+    let string s ← hit
+    do {
+        return s ↦ int
+    }
+    catch err {
+        throw variant InvalidCheckpoint { message = "invalid integer metadata for §"(key) }
+    }
+}
+
+fn parse_f64_meta(map<string, string> mm, string key) → f64 ⇥ LoraSftError {
+    let string ∪ none hit ← mm.get(key)
+    if hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint metadata key: §"(key) }
+    let string s ← hit
+    mut f64 v ← 0.0
+    do {
+        v ← s ↦ f64
+    }
+    catch err {
+        throw variant InvalidCheckpoint { message = "invalid float metadata for §"(key) }
+    }
+
+    require not v.nan() and not v.infinite() throw variant InvalidCheckpoint { message = "non-finite metadata for §"(key) }
+
+    return v
+}
+
+fn encode_order_csv(list<int> order) → string ⇥ LoraSftError {
+    mut string out ← ""
+
+    for exclusive order.length() let i {
+        require order[i] ≽ 0 throw variant InvalidCheckpoint { message = "checkpoint order index must be non-negative" }
+
+        if i ≻ 0 {
+            out ← out + ","
+        }
+
+        out ← out + (order[i] ↦ string)
+    }
+
+    return out
+}
+
+fn decode_order_csv(string csv) → list<int> ⇥ LoraSftError {
+    mut list<int> out ← empty
+
+    if csv.length() ≡ 0 then return out
+
+    let list<string> parts ← csv.split(",")
+
+    for from parts let part {
+        mut int v ← -1
+        do {
+            v ← part ↦ int
+        }
+        catch err {
+            throw variant InvalidCheckpoint { message = "invalid integer in checkpoint order" }
+        }
+
+        require v ≽ 0 throw variant InvalidCheckpoint { message = "negative index in checkpoint order" }
+
+        out.append(v)
+    }
+
+    return out
+}
+
+fn append_checked_f32_2d<size Rows, size Cols>(mut list<st.F32TensorEntry> dst, string name, tensor<f32, [Rows, Cols]> t, bool require_nonneg) → void ⇥ LoraSftError {
+    let list<f32> flat ↤ t
+
+    for from flat let v {
+        require dtype.finite(v) throw variant InvalidCheckpoint { message = "non-finite value in tensor §"(name) }
+
+        if require_nonneg {
+            require v ≽ 0.0 ∷ f32 throw variant InvalidCheckpoint { message = "negative second-moment value in tensor §"(name) }
+        }
+    }
+
+    dst.append(st.F32TensorEntry { name = name, shape = [Rows ↦ int, Cols ↦ int], payload = flat })
+}
+
+fn append_adapter_entries<size D, size QD, size KVD, size F, size R>(mut list<st.F32TensorEntry> dst, LoraAdapterBank<size D, size QD, size KVD, size F, size R> adp, string prefix, f32 expected_scale) → void ⇥ LoraSftError {
+    for exclusive adp.layers.length() let l {
+        let _ la ← adp.layers[l]
+
+        require dtype.finite(la.scale) and la.scale ≡ expected_scale throw variant InvalidCheckpoint { message = "adapter layer § scale does not match alpha / rank"(l ↦ string) }
+
+        let string pfx ← "§model.layers.§"(prefix, l ↦ string)
+        append_checked_f32_2d(mut dst, "§.self_attn.q_proj.lora_a"(pfx), la.aq, false)
+        append_checked_f32_2d(mut dst, "§.self_attn.q_proj.lora_b"(pfx), la.bq, false)
+        append_checked_f32_2d(mut dst, "§.self_attn.k_proj.lora_a"(pfx), la.ak, false)
+        append_checked_f32_2d(mut dst, "§.self_attn.k_proj.lora_b"(pfx), la.bk, false)
+        append_checked_f32_2d(mut dst, "§.self_attn.v_proj.lora_a"(pfx), la.av, false)
+        append_checked_f32_2d(mut dst, "§.self_attn.v_proj.lora_b"(pfx), la.bv, false)
+        append_checked_f32_2d(mut dst, "§.self_attn.o_proj.lora_a"(pfx), la.ao, false)
+        append_checked_f32_2d(mut dst, "§.self_attn.o_proj.lora_b"(pfx), la.bo, false)
+        append_checked_f32_2d(mut dst, "§.mlp.gate_proj.lora_a"(pfx), la.ag, false)
+        append_checked_f32_2d(mut dst, "§.mlp.gate_proj.lora_b"(pfx), la.bg, false)
+        append_checked_f32_2d(mut dst, "§.mlp.up_proj.lora_a"(pfx), la.au, false)
+        append_checked_f32_2d(mut dst, "§.mlp.up_proj.lora_b"(pfx), la.bu, false)
+        append_checked_f32_2d(mut dst, "§.mlp.down_proj.lora_a"(pfx), la.ad, false)
+        append_checked_f32_2d(mut dst, "§.mlp.down_proj.lora_b"(pfx), la.bd, false)
+    }
+}
+
+fn append_grad_bank_entries<size D, size QD, size KVD, size F, size R>(mut list<st.F32TensorEntry> dst, LoraGradBank<size D, size QD, size KVD, size F, size R> bank, string prefix, bool require_nonneg) → void ⇥ LoraSftError {
+    for exclusive bank.layers.length() let l {
+        let _ lg ← bank.layers[l]
+        let string pfx ← "§model.layers.§"(prefix, l ↦ string)
+        append_checked_f32_2d(mut dst, "§.self_attn.q_proj.lora_a"(pfx), lg.daq, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.self_attn.q_proj.lora_b"(pfx), lg.dbq, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.self_attn.k_proj.lora_a"(pfx), lg.dak, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.self_attn.k_proj.lora_b"(pfx), lg.dbk, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.self_attn.v_proj.lora_a"(pfx), lg.dav, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.self_attn.v_proj.lora_b"(pfx), lg.dbv, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.self_attn.o_proj.lora_a"(pfx), lg.dao, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.self_attn.o_proj.lora_b"(pfx), lg.dbo, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.mlp.gate_proj.lora_a"(pfx), lg.dag, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.mlp.gate_proj.lora_b"(pfx), lg.dbg, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.mlp.up_proj.lora_a"(pfx), lg.dau, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.mlp.up_proj.lora_b"(pfx), lg.dbu, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.mlp.down_proj.lora_a"(pfx), lg.dad, require_nonneg)
+        append_checked_f32_2d(mut dst, "§.mlp.down_proj.lora_b"(pfx), lg.dbd, require_nonneg)
+    }
+}
+
+fn build_meta_map(list<st.MetadataField> fields) → map<string, string> {
+    mut map<string, string> out ← empty
+
+    for from fields let f {
+        out[f.key] ← f.payload
+    }
+
+    return out
+}
+
+fn build_tensor_index(list<capsule.SafetensorsTensorDescriptor> tensors) → map<string, int> {
+    mut map<string, int> idx ← empty
+
+    for exclusive tensors.length() let i {
+        idx[tensors[i].name] ← i
+    }
+
+    return idx
+}
+
+fn decode_f32_le_at(list<b8> raw, int off) → f32 {
+    let u32 b0 ← (raw[off] ↦ u8) ↦ u32 ⊥ (0 ∷ u32)
+    let u32 b1 ← (raw[off + 1] ↦ u8) ↦ u32 ⊥ (0 ∷ u32)
+    let u32 b2 ← (raw[off + 2] ↦ u8) ↦ u32 ⊥ (0 ∷ u32)
+    let u32 b3 ← (raw[off + 3] ↦ u8) ↦ u32 ⊥ (0 ∷ u32)
+    let u32 bits ← b0 ∨ (b1 ⇐ (8 ∷ u32)) ∨ (b2 ⇐ (16 ∷ u32)) ∨ (b3 ⇐ (24 ∷ u32))
+    return (bits ↦ b32) ↦ f32
+}
+
+fn decode_checked_f32_2d<size Rows, size Cols>(list<b8> raw, st.DecodedSafetensors dec, map<string, int> tidx, string name, bool require_nonneg) → tensor<f32, [Rows, Cols]> ⇥ LoraSftError {
+    let int ∪ none hit ← tidx.get(name)
+    if hit is none then throw variant InvalidCheckpoint { message = "missing tensor §"(name) }
+    let capsule.SafetensorsTensorDescriptor d ← dec.tensors[hit]
+
+    require d.dtype ≡ "F32" throw variant InvalidCheckpoint { message = "tensor § must have dtype F32, got §"(name, d.dtype) }
+
+    let int rows ← Rows ↦ int
+    let int cols ← Cols ↦ int
+
+    require d.shape.length() ≡ 2 and d.shape[0] ≡ rows and d.shape[1] ≡ cols throw variant InvalidCheckpoint { message = "tensor § shape mismatch"(name) }
+
+    let int expected_bytes ← rows * cols * 4
+
+    require d.end - d.start ≡ expected_bytes throw variant InvalidCheckpoint { message = "tensor § byte length mismatch"(name) }
+
+    let int abs_start ← dec.data_start + d.start
+
+    require abs_start ≽ 0 and abs_start + expected_bytes ≼ raw.length() throw variant InvalidCheckpoint { message = "tensor § byte range out of bounds"(name) }
+
+    mut tensor<f32, [Rows, Cols]> t ← tf32[Rows, Cols] {}
+
+    for exclusive rows let r {
+        let int row_base ← abs_start + r * cols * 4
+
+        for exclusive cols let c {
+            let f32 v ← decode_f32_le_at(raw, row_base + c * 4)
+
+            require dtype.finite(v) throw variant InvalidCheckpoint { message = "non-finite value in decoded tensor §"(name) }
+
+            if require_nonneg {
+                require v ≽ 0.0 ∷ f32 throw variant InvalidCheckpoint { message = "negative second-moment value in decoded tensor §"(name) }
+            }
+
+            t[[r, c]] ← v
+        }
+    }
+
+    return t
+}
+
+fn decode_adapter_layers<size D, size QD, size KVD, size F, size R>(list<b8> raw, st.DecodedSafetensors dec, map<string, int> tidx, int num_layers, string prefix, f32 scale) → LoraAdapterBank<size D, size QD, size KVD, size F, size R> ⇥ LoraSftError {
+    mut list<lora_block.LoraBlockAdapters<size D, size QD, size KVD, size F, size R>> layers ← empty
+
+    for exclusive num_layers let l {
+        let string pfx ← "§model.layers.§"(prefix, l ↦ string)
+        let tensor<f32, [D, R]> aq ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.self_attn.q_proj.lora_a"(pfx), false)
+        let tensor<f32, [R, QD]> bq ← decode_checked_f32_2d<size R, size QD>(raw, dec, tidx, "§.self_attn.q_proj.lora_b"(pfx), false)
+        let tensor<f32, [D, R]> ak ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.self_attn.k_proj.lora_a"(pfx), false)
+        let tensor<f32, [R, KVD]> bk ← decode_checked_f32_2d<size R, size KVD>(raw, dec, tidx, "§.self_attn.k_proj.lora_b"(pfx), false)
+        let tensor<f32, [D, R]> av ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.self_attn.v_proj.lora_a"(pfx), false)
+        let tensor<f32, [R, KVD]> bv ← decode_checked_f32_2d<size R, size KVD>(raw, dec, tidx, "§.self_attn.v_proj.lora_b"(pfx), false)
+        let tensor<f32, [QD, R]> ao ← decode_checked_f32_2d<size QD, size R>(raw, dec, tidx, "§.self_attn.o_proj.lora_a"(pfx), false)
+        let tensor<f32, [R, D]> bo ← decode_checked_f32_2d<size R, size D>(raw, dec, tidx, "§.self_attn.o_proj.lora_b"(pfx), false)
+        let tensor<f32, [D, R]> ag ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.mlp.gate_proj.lora_a"(pfx), false)
+        let tensor<f32, [R, F]> bg ← decode_checked_f32_2d<size R, size F>(raw, dec, tidx, "§.mlp.gate_proj.lora_b"(pfx), false)
+        let tensor<f32, [D, R]> au ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.mlp.up_proj.lora_a"(pfx), false)
+        let tensor<f32, [R, F]> bu ← decode_checked_f32_2d<size R, size F>(raw, dec, tidx, "§.mlp.up_proj.lora_b"(pfx), false)
+        let tensor<f32, [F, R]> ad ← decode_checked_f32_2d<size F, size R>(raw, dec, tidx, "§.mlp.down_proj.lora_a"(pfx), false)
+        let tensor<f32, [R, D]> bd ← decode_checked_f32_2d<size R, size D>(raw, dec, tidx, "§.mlp.down_proj.lora_b"(pfx), false)
+        layers.append(lora_block.LoraBlockAdapters<size D, size QD, size KVD, size F, size R> { aq = aq, bq = bq, ak = ak, bk = bk, av = av, bv = bv, ao = ao, bo = bo, ag = ag, bg = bg, au = au, bu = bu, ad = ad, bd = bd, scale = scale })
+    }
+
+    return LoraAdapterBank<size D, size QD, size KVD, size F, size R> { layers = layers }
+}
+
+fn decode_grad_layers<size D, size QD, size KVD, size F, size R>(list<b8> raw, st.DecodedSafetensors dec, map<string, int> tidx, int num_layers, string prefix, bool require_nonneg) → LoraGradBank<size D, size QD, size KVD, size F, size R> ⇥ LoraSftError {
+    mut list<lora_block.LoraBlockGrads<size D, size QD, size KVD, size F, size R>> layers ← empty
+
+    for exclusive num_layers let l {
+        let string pfx ← "§model.layers.§"(prefix, l ↦ string)
+        let tensor<f32, [D, R]> daq ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.self_attn.q_proj.lora_a"(pfx), require_nonneg)
+        let tensor<f32, [R, QD]> dbq ← decode_checked_f32_2d<size R, size QD>(raw, dec, tidx, "§.self_attn.q_proj.lora_b"(pfx), require_nonneg)
+        let tensor<f32, [D, R]> dak ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.self_attn.k_proj.lora_a"(pfx), require_nonneg)
+        let tensor<f32, [R, KVD]> dbk ← decode_checked_f32_2d<size R, size KVD>(raw, dec, tidx, "§.self_attn.k_proj.lora_b"(pfx), require_nonneg)
+        let tensor<f32, [D, R]> dav ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.self_attn.v_proj.lora_a"(pfx), require_nonneg)
+        let tensor<f32, [R, KVD]> dbv ← decode_checked_f32_2d<size R, size KVD>(raw, dec, tidx, "§.self_attn.v_proj.lora_b"(pfx), require_nonneg)
+        let tensor<f32, [QD, R]> dao ← decode_checked_f32_2d<size QD, size R>(raw, dec, tidx, "§.self_attn.o_proj.lora_a"(pfx), require_nonneg)
+        let tensor<f32, [R, D]> dbo ← decode_checked_f32_2d<size R, size D>(raw, dec, tidx, "§.self_attn.o_proj.lora_b"(pfx), require_nonneg)
+        let tensor<f32, [D, R]> dag ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.mlp.gate_proj.lora_a"(pfx), require_nonneg)
+        let tensor<f32, [R, F]> dbg ← decode_checked_f32_2d<size R, size F>(raw, dec, tidx, "§.mlp.gate_proj.lora_b"(pfx), require_nonneg)
+        let tensor<f32, [D, R]> dau ← decode_checked_f32_2d<size D, size R>(raw, dec, tidx, "§.mlp.up_proj.lora_a"(pfx), require_nonneg)
+        let tensor<f32, [R, F]> dbu ← decode_checked_f32_2d<size R, size F>(raw, dec, tidx, "§.mlp.up_proj.lora_b"(pfx), require_nonneg)
+        let tensor<f32, [F, R]> dad ← decode_checked_f32_2d<size F, size R>(raw, dec, tidx, "§.mlp.down_proj.lora_a"(pfx), require_nonneg)
+        let tensor<f32, [R, D]> dbd ← decode_checked_f32_2d<size R, size D>(raw, dec, tidx, "§.mlp.down_proj.lora_b"(pfx), require_nonneg)
+        layers.append(lora_block.LoraBlockGrads<size D, size QD, size KVD, size F, size R> { daq = daq, dbq = dbq, dak = dak, dbk = dbk, dav = dav, dbv = dbv, dao = dao, dbo = dbo, dag = dag, dbg = dbg, dau = dau, dbu = dbu, dad = dad, dbd = dbd })
+    }
+
+    return LoraGradBank<size D, size QD, size KVD, size F, size R> { layers = layers }
+}
+
+# Encode an arbitrary-depth LoRA adapter bank (14 * L F32 tensors) into a Safetensors container.
+@ public
+fn encode_adapter_bank_safetensors<size D, size QD, size KVD, size F, size R>(LoraAdapterBank<size D, size QD, size KVD, size F, size R> adp, AdapterMetadata meta) → list<b8> ⇥ LoraSftError {
+    let int num_layers ← adp.layers.length()
+
+    require num_layers ≽ 1 throw variant InvalidConfig { message = "adapter bank must have at least one layer" }
+
+    require dtype.finite(meta.alpha) and meta.alpha ≻ 0.0 ∷ f32 throw variant InvalidConfig { message = "adapter alpha must be finite and positive" }
+
+    require meta.steps ≽ 0 throw variant InvalidConfig { message = "adapter steps must be non-negative" }
+
+    require not meta.val_loss.nan() and not meta.val_loss.infinite() throw variant InvalidConfig { message = "adapter val_loss must be finite" }
+
+    let int r_int ← R ↦ int
+    let f32 expected_scale ← meta.alpha / (r_int ↦ f32)
+
+    let list<st.MetadataField> fields ← [
+        st.MetadataField { key = "schema", payload = ADAPTER_SCHEMA },
+        st.MetadataField { key = "architecture", payload = meta.architecture },
+        st.MetadataField { key = "num_layers", payload = num_layers ↦ string },
+        st.MetadataField { key = "rank", payload = r_int ↦ string },
+        st.MetadataField { key = "alpha", payload = meta.alpha ↦ string },
+        st.MetadataField { key = "steps", payload = meta.steps ↦ string },
+        st.MetadataField { key = "val_loss", payload = meta.val_loss ↦ string }
+    ]
+
+    mut list<st.F32TensorEntry> entries ← empty
+    append_adapter_entries(mut entries, adp, "", expected_scale)
+
+    do {
+        return st.encode_f32_tensors(fields, entries)
+    }
+    catch err {
+        throw variant InvalidCheckpoint { message = "safetensors encode failed: §"(err.message) }
+    }
+}
+
+# Decode and fail-closed validate an F32 LoRA adapter bank (14 * L tensors) from Safetensors bytes.
+@ public
+fn decode_adapter_bank_safetensors<size D, size QD, size KVD, size F, size R>(list<b8> raw, int num_layers, f32 alpha) → LoraAdapterBank<size D, size QD, size KVD, size F, size R> ⇥ LoraSftError {
+    require num_layers ≽ 1 throw variant InvalidConfig { message = "num_layers must be >= 1" }
+
+    require dtype.finite(alpha) and alpha ≻ 0.0 ∷ f32 throw variant InvalidConfig { message = "alpha must be finite and positive" }
+
+    mut st.DecodedSafetensors ∪ none maybe_dec ← null
+    do {
+        maybe_dec ← st.parse_container(raw)
+    }
+    catch err {
+        throw variant InvalidCheckpoint { message = "invalid adapter safetensors container: §"(err.message) }
+    }
+
+    if maybe_dec is none then throw variant InvalidCheckpoint { message = "invalid adapter safetensors container" }
+    let st.DecodedSafetensors dec ← maybe_dec
+    let map<string, string> mm ← build_meta_map(dec.metadata)
+
+    let string ∪ none schema ← mm.get("schema")
+    if schema is string {
+        require schema ≡ ADAPTER_SCHEMA throw variant InvalidCheckpoint { message = "unsupported adapter schema: §"(schema) }
+    }
+
+    let int r_int ← R ↦ int
+    let string ∪ none meta_rank ← mm.get("rank")
+    if meta_rank is string {
+        let int parsed_r ← parse_int_meta(mm, "rank")
+        require parsed_r ≡ r_int throw variant InvalidCheckpoint { message = "adapter rank metadata mismatch" }
+    }
+
+    let string ∪ none meta_layers ← mm.get("num_layers")
+    if meta_layers is string {
+        let int parsed_l ← parse_int_meta(mm, "num_layers")
+        require parsed_l ≡ num_layers throw variant InvalidCheckpoint { message = "adapter num_layers metadata mismatch" }
+    }
+
+    let string ∪ none meta_alpha ← mm.get("alpha")
+    if meta_alpha is string {
+        let f64 parsed_a ← parse_f64_meta(mm, "alpha")
+        let f32 parsed_a32 ← parsed_a ↦ f32
+        require dtype.finite(parsed_a32) and (parsed_a32 - alpha).abs() ≼ 0.0001 ∷ f32 throw variant InvalidCheckpoint { message = "adapter alpha metadata mismatch" }
+    }
+
+    require dec.tensors.length() ≡ num_layers * 14 throw variant InvalidCheckpoint { message = "unexpected tensor count in adapter safetensors" }
+
+    let map<string, int> tidx ← build_tensor_index(dec.tensors)
+    let f32 scale ← alpha / (r_int ↦ f32)
+    return decode_adapter_layers<size D, size QD, size KVD, size F, size R>(raw, dec, tidx, num_layers, "", scale)
+}
+
+fn validate_checkpoint_meta(LoraCheckpointMeta m) → void ⇥ LoraSftError {
+    require dtype.finite(m.alpha) and m.alpha ≻ 0.0 ∷ f32 throw variant InvalidCheckpoint { message = "checkpoint alpha must be finite and positive" }
+
+    require m.step ≽ 0 and m.epoch ≽ 0 and m.cursor ≽ 0 throw variant InvalidCheckpoint { message = "checkpoint step/epoch/cursor must be non-negative" }
+
+    require m.rng_state ≢ 0 throw variant InvalidCheckpoint { message = "checkpoint rng_state must be non-zero" }
+
+    require dtype.finite(m.beta1_pow) and m.beta1_pow ≻ 0.0 ∷ f32 and m.beta1_pow ≼ 1.0 ∷ f32 throw variant InvalidCheckpoint { message = "checkpoint beta1_pow must be in (0, 1]" }
+
+    require dtype.finite(m.beta2_pow) and m.beta2_pow ≻ 0.0 ∷ f32 and m.beta2_pow ≼ 1.0 ∷ f32 throw variant InvalidCheckpoint { message = "checkpoint beta2_pow must be in (0, 1]" }
+
+    require not m.last_val_loss.nan() and not m.last_val_loss.infinite() throw variant InvalidCheckpoint { message = "checkpoint last_val_loss must be finite" }
+
+    if m.order.length() ≡ 0 {
+        require m.cursor ≡ 0 throw variant InvalidCheckpoint { message = "checkpoint cursor must be 0 when order is empty" }
+    }
+    else {
+        require m.cursor ≼ m.order.length() throw variant InvalidCheckpoint { message = "checkpoint cursor exceeds order length" }
+    }
+}
+
+# Encode a full resumable LoRA training checkpoint (adapter weights + AdamW m/v moments +
+# exact step/epoch/cursor/RNG/bias-correction/order metadata) as one versioned Safetensors file.
+@ public
+fn encode_training_checkpoint<size D, size QD, size KVD, size F, size R>(LoraCheckpointState<size D, size QD, size KVD, size F, size R> state) → list<b8> ⇥ LoraSftError {
+    let LoraCheckpointMeta m ← state.meta
+    validate_checkpoint_meta(m)
+
+    let int num_layers ← state.adapters.layers.length()
+
+    require num_layers ≽ 1 throw variant InvalidConfig { message = "checkpoint must contain at least one layer" }
+
+    require state.first_moment.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "checkpoint first_moment bank length mismatch" }
+
+    require state.second_moment.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "checkpoint second_moment bank length mismatch" }
+
+    let int r_int ← R ↦ int
+    let f32 expected_scale ← m.alpha / (r_int ↦ f32)
+    let string order_csv ← encode_order_csv(m.order)
+
+    let list<st.MetadataField> fields ← [
+        st.MetadataField { key = "schema", payload = CHECKPOINT_SCHEMA },
+        st.MetadataField { key = "architecture", payload = m.architecture },
+        st.MetadataField { key = "num_layers", payload = num_layers ↦ string },
+        st.MetadataField { key = "d", payload = (D ↦ int) ↦ string },
+        st.MetadataField { key = "qd", payload = (QD ↦ int) ↦ string },
+        st.MetadataField { key = "kvd", payload = (KVD ↦ int) ↦ string },
+        st.MetadataField { key = "f", payload = (F ↦ int) ↦ string },
+        st.MetadataField { key = "rank", payload = r_int ↦ string },
+        st.MetadataField { key = "alpha", payload = m.alpha ↦ string },
+        st.MetadataField { key = "alpha_bits", payload = f32_to_bits_str(m.alpha) },
+        st.MetadataField { key = "step", payload = m.step ↦ string },
+        st.MetadataField { key = "epoch", payload = m.epoch ↦ string },
+        st.MetadataField { key = "cursor", payload = m.cursor ↦ string },
+        st.MetadataField { key = "rng_state", payload = m.rng_state ↦ string },
+        st.MetadataField { key = "beta1_pow", payload = m.beta1_pow ↦ string },
+        st.MetadataField { key = "beta1_pow_bits", payload = f32_to_bits_str(m.beta1_pow) },
+        st.MetadataField { key = "beta2_pow", payload = m.beta2_pow ↦ string },
+        st.MetadataField { key = "beta2_pow_bits", payload = f32_to_bits_str(m.beta2_pow) },
+        st.MetadataField { key = "last_val_loss", payload = m.last_val_loss ↦ string },
+        st.MetadataField { key = "order", payload = order_csv }
+    ]
+
+    mut list<st.F32TensorEntry> entries ← empty
+    append_adapter_entries(mut entries, state.adapters, "", expected_scale)
+    append_grad_bank_entries(mut entries, state.first_moment, "opt.m.", false)
+    append_grad_bank_entries(mut entries, state.second_moment, "opt.v.", true)
+
+    do {
+        return st.encode_f32_tensors(fields, entries)
+    }
+    catch err {
+        throw variant InvalidCheckpoint { message = "checkpoint safetensors encode failed: §"(err.message) }
+    }
+}
+
+# Decode and fail-closed validate a resumable LoRA training checkpoint from Safetensors bytes.
+@ public
+fn decode_training_checkpoint<size D, size QD, size KVD, size F, size R>(list<b8> raw, int num_layers) → LoraCheckpointState<size D, size QD, size KVD, size F, size R> ⇥ LoraSftError {
+    require num_layers ≽ 1 throw variant InvalidConfig { message = "num_layers must be >= 1" }
+
+    mut st.DecodedSafetensors ∪ none maybe_dec ← null
+    do {
+        maybe_dec ← st.parse_container(raw)
+    }
+    catch err {
+        throw variant InvalidCheckpoint { message = "invalid training checkpoint container: §"(err.message) }
+    }
+
+    if maybe_dec is none then throw variant InvalidCheckpoint { message = "invalid training checkpoint container" }
+    let st.DecodedSafetensors dec ← maybe_dec
+    let map<string, string> mm ← build_meta_map(dec.metadata)
+
+    let string ∪ none schema ← mm.get("schema")
+    if schema is none then throw variant InvalidCheckpoint { message = "missing checkpoint schema metadata" }
+    require schema ≡ CHECKPOINT_SCHEMA throw variant InvalidCheckpoint { message = "unsupported checkpoint schema: §"(schema) }
+
+    require parse_int_meta(mm, "num_layers") ≡ num_layers throw variant InvalidCheckpoint { message = "checkpoint num_layers mismatch" }
+    require parse_int_meta(mm, "d") ≡ (D ↦ int) throw variant InvalidCheckpoint { message = "checkpoint D mismatch" }
+    require parse_int_meta(mm, "qd") ≡ (QD ↦ int) throw variant InvalidCheckpoint { message = "checkpoint QD mismatch" }
+    require parse_int_meta(mm, "kvd") ≡ (KVD ↦ int) throw variant InvalidCheckpoint { message = "checkpoint KVD mismatch" }
+    require parse_int_meta(mm, "f") ≡ (F ↦ int) throw variant InvalidCheckpoint { message = "checkpoint F mismatch" }
+    require parse_int_meta(mm, "rank") ≡ (R ↦ int) throw variant InvalidCheckpoint { message = "checkpoint rank mismatch" }
+
+    let string ∪ none arch_hit ← mm.get("architecture")
+    if arch_hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint architecture metadata" }
+
+    let string ∪ none ab_hit ← mm.get("alpha_bits")
+    if ab_hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint alpha_bits metadata" }
+    let f32 alpha ← parse_f32_from_bits_str(ab_hit, "alpha_bits")
+
+    let string ∪ none b1_hit ← mm.get("beta1_pow_bits")
+    if b1_hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint beta1_pow_bits metadata" }
+    let f32 beta1_pow ← parse_f32_from_bits_str(b1_hit, "beta1_pow_bits")
+
+    let string ∪ none b2_hit ← mm.get("beta2_pow_bits")
+    if b2_hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint beta2_pow_bits metadata" }
+    let f32 beta2_pow ← parse_f32_from_bits_str(b2_hit, "beta2_pow_bits")
+
+    let int step ← parse_int_meta(mm, "step")
+    let int epoch ← parse_int_meta(mm, "epoch")
+    let int cursor ← parse_int_meta(mm, "cursor")
+    let int rng_state ← parse_int_meta(mm, "rng_state")
+    let f64 last_val_loss ← parse_f64_meta(mm, "last_val_loss")
+
+    let string ∪ none ord_hit ← mm.get("order")
+    if ord_hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint order metadata" }
+    let list<int> order ← decode_order_csv(ord_hit)
+
+    let LoraCheckpointMeta meta ← LoraCheckpointMeta { architecture = arch_hit, alpha = alpha, step = step, epoch = epoch, cursor = cursor, rng_state = rng_state, beta1_pow = beta1_pow, beta2_pow = beta2_pow, last_val_loss = last_val_loss, order = order }
+    validate_checkpoint_meta(meta)
+
+    require dec.tensors.length() ≡ num_layers * 42 throw variant InvalidCheckpoint { message = "unexpected tensor count in training checkpoint" }
+
+    let map<string, int> tidx ← build_tensor_index(dec.tensors)
+    let f32 scale ← alpha / ((R ↦ int) ↦ f32)
+    let _ adapters ← decode_adapter_layers<size D, size QD, size KVD, size F, size R>(raw, dec, tidx, num_layers, "", scale)
+    let _ m_bank ← decode_grad_layers<size D, size QD, size KVD, size F, size R>(raw, dec, tidx, num_layers, "opt.m.", false)
+    let _ v_bank ← decode_grad_layers<size D, size QD, size KVD, size F, size R>(raw, dec, tidx, num_layers, "opt.v.", true)
+
+    return LoraCheckpointState<size D, size QD, size KVD, size F, size R> { meta = meta, adapters = adapters, first_moment = m_bank, second_moment = v_bank }
+}
+
+# -------------------------------------------------------------------------
+# LoRA merge bridge into gradus:decode_dense (`DenseLayerBank` [out, in])
+# -------------------------------------------------------------------------
+
+# Merge an in-major training `LoraBaseBank` + `LoraAdapterBank` directly into
+# `decode_dense.DenseLayerBank` (out-major [out, in] inference layout) on device.
+@ public
+fn merge_into_dense_layer_bank<size D, size QD, size KVD, size F, size R>(LoraBaseBank<size D, size QD, size KVD, size F> base, LoraAdapterBank<size D, size QD, size KVD, size F, size R> adp, int num_layers) → dd.DenseLayerBank<size D, size QD, size KVD, size F> ⇥ LoraSftError {
+    require num_layers ≽ 1 throw variant InvalidConfig { message = "num_layers must be >= 1" }
+
+    require base.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "base bank length mismatch" }
+
+    require adp.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "adapter bank length mismatch" }
+
+    mut list<tensor<f32, [D]>> anorms ← empty
+    mut list<tensor<f32, [QD, D]>> wqs ← empty
+    mut list<tensor<f32, [KVD, D]>> wks ← empty
+    mut list<tensor<f32, [KVD, D]>> wvs ← empty
+    mut list<tensor<f32, [D, QD]>> wos ← empty
+    mut list<tensor<f32, [D]>> fnorms ← empty
+    mut list<tensor<f32, [F, D]>> wgs ← empty
+    mut list<tensor<f32, [F, D]>> wus ← empty
+    mut list<tensor<f32, [D, F]>> wds ← empty
+
+    mut tensor<f32, [D, QD]> dq_buf ← tf32[D, QD] {}
+    mut tensor<f32, [D, KVD]> dk_buf ← tf32[D, KVD] {}
+    mut tensor<f32, [QD, D]> do_buf ← tf32[QD, D] {}
+    mut tensor<f32, [D, F]> df_buf ← tf32[D, F] {}
+    mut tensor<f32, [F, D]> dd_buf ← tf32[F, D] {}
+    mut tensor<f32, [1]> bad_count ← tf32[1] {}
+    optimize.zero_scalar_f32(mut bad_count)
+
+    for exclusive num_layers let l {
+        let _ lb ← base.layers[l]
+        let _ la ← adp.layers[l]
+
+        require dtype.finite(la.scale) throw variant InvalidConfig { message = "adapter scale must be finite" }
+
+        mut tensor<f32, [QD, D]> wq ← tf32[QD, D] {}
+        mut tensor<f32, [KVD, D]> wk ← tf32[KVD, D] {}
+        mut tensor<f32, [KVD, D]> wv ← tf32[KVD, D] {}
+        mut tensor<f32, [D, QD]> wo ← tf32[D, QD] {}
+        mut tensor<f32, [F, D]> wg ← tf32[F, D] {}
+        mut tensor<f32, [F, D]> wu ← tf32[F, D] {}
+        mut tensor<f32, [D, F]> wd ← tf32[D, F] {}
+
+        lora.merge_linear_in_out_to_out_in(lb.wq, la.aq, la.bq, la.scale, mut dq_buf, mut wq)
+        lora.merge_linear_in_out_to_out_in(lb.wk, la.ak, la.bk, la.scale, mut dk_buf, mut wk)
+        lora.merge_linear_in_out_to_out_in(lb.wv, la.av, la.bv, la.scale, mut dk_buf, mut wv)
+        lora.merge_linear_in_out_to_out_in(lb.wo, la.ao, la.bo, la.scale, mut do_buf, mut wo)
+        lora.merge_linear_in_out_to_out_in(lb.wg, la.ag, la.bg, la.scale, mut df_buf, mut wg)
+        lora.merge_linear_in_out_to_out_in(lb.wu, la.au, la.bu, la.scale, mut df_buf, mut wu)
+        lora.merge_linear_in_out_to_out_in(lb.wd, la.ad, la.bd, la.scale, mut dd_buf, mut wd)
+
+        do device {
+            optimize.grad_nonfinite_count_accum(wq, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wk, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wv, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wo, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wg, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wu, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wd, mut bad_count)
+        }
+
+        anorms.append(lb.anorm)
+        wqs.append(wq)
+        wks.append(wk)
+        wvs.append(wv)
+        wos.append(wo)
+        fnorms.append(lb.fnorm)
+        wgs.append(wg)
+        wus.append(wu)
+        wds.append(wd)
+    }
+
+    let list<f32> bad_out ↤ bad_count
+
+    require bad_out[0] ≡ 0.0 ∷ f32 throw variant NonFiniteWeight { message = "merged dense weight bank contains non-finite value" }
+
+    return dd.make_layer_bank<size D, size QD, size KVD, size F>(anorms, wqs, wks, wvs, wos, fnorms, wgs, wus, wds, empty, empty, empty)
+}
+
+# Merge a `LoraAdapterBank` into an existing out-major `decode_dense.DenseLayerBank` on device,
+# preserving layer norms and any QKV biases.
+@ public
+fn merge_adapter_into_dense_bank<size D, size QD, size KVD, size F, size R>(dd.DenseLayerBank<size D, size QD, size KVD, size F> base, LoraAdapterBank<size D, size QD, size KVD, size F, size R> adp, int num_layers) → dd.DenseLayerBank<size D, size QD, size KVD, size F> ⇥ LoraSftError {
+    require num_layers ≽ 1 throw variant InvalidConfig { message = "num_layers must be >= 1" }
+
+    require base.wqs.length() ≡ num_layers and base.wks.length() ≡ num_layers and base.wvs.length() ≡ num_layers and base.wos.length() ≡ num_layers and base.wgs.length() ≡ num_layers and base.wus.length() ≡ num_layers and base.wds.length() ≡ num_layers and base.anorms.length() ≡ num_layers and base.fnorms.length() ≡ num_layers throw variant BankLengthMismatch { message = "dense base bank length mismatch" }
+
+    require adp.layers.length() ≡ num_layers throw variant BankLengthMismatch { message = "adapter bank length mismatch" }
+
+    mut list<tensor<f32, [QD, D]>> wqs ← empty
+    mut list<tensor<f32, [KVD, D]>> wks ← empty
+    mut list<tensor<f32, [KVD, D]>> wvs ← empty
+    mut list<tensor<f32, [D, QD]>> wos ← empty
+    mut list<tensor<f32, [F, D]>> wgs ← empty
+    mut list<tensor<f32, [F, D]>> wus ← empty
+    mut list<tensor<f32, [D, F]>> wds ← empty
+
+    mut tensor<f32, [D, QD]> dq_buf ← tf32[D, QD] {}
+    mut tensor<f32, [D, KVD]> dk_buf ← tf32[D, KVD] {}
+    mut tensor<f32, [QD, D]> do_buf ← tf32[QD, D] {}
+    mut tensor<f32, [D, F]> df_buf ← tf32[D, F] {}
+    mut tensor<f32, [F, D]> dd_buf ← tf32[F, D] {}
+    mut tensor<f32, [1]> bad_count ← tf32[1] {}
+    optimize.zero_scalar_f32(mut bad_count)
+
+    for exclusive num_layers let l {
+        let _ la ← adp.layers[l]
+
+        require dtype.finite(la.scale) throw variant InvalidConfig { message = "adapter scale must be finite" }
+
+        mut tensor<f32, [QD, D]> wq ← tf32[QD, D] {}
+        mut tensor<f32, [KVD, D]> wk ← tf32[KVD, D] {}
+        mut tensor<f32, [KVD, D]> wv ← tf32[KVD, D] {}
+        mut tensor<f32, [D, QD]> wo ← tf32[D, QD] {}
+        mut tensor<f32, [F, D]> wg ← tf32[F, D] {}
+        mut tensor<f32, [F, D]> wu ← tf32[F, D] {}
+        mut tensor<f32, [D, F]> wd ← tf32[D, F] {}
+
+        lora.merge_linear_out_in(base.wqs[l], la.aq, la.bq, la.scale, mut dq_buf, mut wq)
+        lora.merge_linear_out_in(base.wks[l], la.ak, la.bk, la.scale, mut dk_buf, mut wk)
+        lora.merge_linear_out_in(base.wvs[l], la.av, la.bv, la.scale, mut dk_buf, mut wv)
+        lora.merge_linear_out_in(base.wos[l], la.ao, la.bo, la.scale, mut do_buf, mut wo)
+        lora.merge_linear_out_in(base.wgs[l], la.ag, la.bg, la.scale, mut df_buf, mut wg)
+        lora.merge_linear_out_in(base.wus[l], la.au, la.bu, la.scale, mut df_buf, mut wu)
+        lora.merge_linear_out_in(base.wds[l], la.ad, la.bd, la.scale, mut dd_buf, mut wd)
+
+        do device {
+            optimize.grad_nonfinite_count_accum(wq, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wk, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wv, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wo, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wg, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wu, mut bad_count)
+            optimize.grad_nonfinite_count_accum(wd, mut bad_count)
+        }
+
+        wqs.append(wq)
+        wks.append(wk)
+        wvs.append(wv)
+        wos.append(wo)
+        wgs.append(wg)
+        wus.append(wu)
+        wds.append(wd)
+    }
+
+    let list<f32> bad_out ↤ bad_count
+
+    require bad_out[0] ≡ 0.0 ∷ f32 throw variant NonFiniteWeight { message = "merged dense weight bank contains non-finite value" }
+
+    return dd.make_layer_bank<size D, size QD, size KVD, size F>(base.anorms, wqs, wks, wvs, wos, base.fnorms, wgs, wus, wds, base.bqs, base.bks, base.bvs)
+}
+
 +++ faber test
+import from "gradus:decode_dense" let dd
+import from "gradus:decode_token" let dt
 import from "gradus:lora_block"
 import from "gradus:lora_sft"
 import from "gradus:random"
@@ -1210,6 +1912,340 @@ test "lora_sft multi-layer convergence across 2 layers and 2 asymmetric microbat
         let f64 loss_end ← (f0.loss_sum + f1.loss_sum) / 3.0
         assert loss_end ≺ prev
         assert loss_end ≺ loss0 * 0.6
+    }
+    match outcome {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
+
+test "lora_sft adapter safetensors round-trip and fail-closed validation" {
+    let _ outcome ← trap {
+        let random.Seed s0 ← random.construct_seed(123)
+        let _ init_r ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(2, 4.0 ∷ f32, s0)
+        mut _ adp ← init_r.bank
+        # Put non-zero values into B matrices too so both A and B round-trip non-trivially
+        adp.layers[0].bq[[0, 1]] ← 0.375 ∷ f32
+        adp.layers[1].bd[[1, 2]] ← -0.625 ∷ f32
+
+        let lora_sft.AdapterMetadata meta ← lora_sft.AdapterMetadata { architecture = "test-llama", alpha = 4.0 ∷ f32, steps = 12, val_loss = 1.25 }
+        let list<b8> wire ← lora_sft.encode_adapter_bank_safetensors(adp, meta)
+        let _ dec ← lora_sft.decode_adapter_bank_safetensors<size 4, size 4, size 2, size 6, size 2>(wire, 2, 4.0 ∷ f32)
+
+        assert dec.layers.length() ≡ 2
+        assert dec.layers[0].scale ≡ 2.0 ∷ f32
+        assert dec.layers[1].scale ≡ 2.0 ∷ f32
+
+        let list<f32> aq0_orig ↤ adp.layers[0].aq
+        let list<f32> aq0_dec ↤ dec.layers[0].aq
+        let list<f32> bq0_orig ↤ adp.layers[0].bq
+        let list<f32> bq0_dec ↤ dec.layers[0].bq
+        let list<f32> bd1_orig ↤ adp.layers[1].bd
+        let list<f32> bd1_dec ↤ dec.layers[1].bd
+
+        for exclusive aq0_orig.length() let i {
+            assert aq0_dec[i] ≡ aq0_orig[i]
+            assert bq0_dec[i] ≡ bq0_orig[i]
+            assert bd1_dec[i] ≡ bd1_orig[i]
+        }
+
+        # Wrong layer count fails closed
+        let _ bad_l ← trap {
+            lora_sft.decode_adapter_bank_safetensors<size 4, size 4, size 2, size 6, size 2>(wire, 1, 4.0 ∷ f32)
+        }
+        match bad_l {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidCheckpoint let ? { }
+                    default { assert false }
+                }
+            }
+        }
+
+        # Wrong alpha fails closed
+        let _ bad_a ← trap {
+            lora_sft.decode_adapter_bank_safetensors<size 4, size 4, size 2, size 6, size 2>(wire, 2, 8.0 ∷ f32)
+        }
+        match bad_a {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidCheckpoint let ? { }
+                    default { assert false }
+                }
+            }
+        }
+
+        # Non-finite weight fails closed on encode
+        adp.layers[0].aq[[0, 0]] ← (0.0 ∷ f32) / (0.0 ∷ f32)
+        let _ bad_nf ← trap {
+            lora_sft.encode_adapter_bank_safetensors(adp, meta)
+        }
+        match bad_nf {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidCheckpoint let ? { }
+                    default { assert false }
+                }
+            }
+        }
+    }
+    match outcome {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
+
+test "lora_sft training checkpoint resume matches continuous training bit-for-bit" {
+    mut tf32[4, 1] cos_t ← tf32[4, 1] {}
+    mut tf32[4, 1] sin_t ← tf32[4, 1] {}
+    lora_block.rope_tables_2d(mut cos_t, mut sin_t, 9.2103404 ∷ f32, 1.0 ∷ f32)
+
+    let _ outcome ← trap {
+        let tf32[6, 4] embed ← [[0.6, -0.4, 0.2, 0.5], [-0.5, 0.7, -0.3, 0.2], [0.3, 0.5, -0.6, -0.2], [-0.4, -0.3, 0.7, 0.4], [0.5, -0.2, -0.4, -0.6], [-0.2, 0.6, 0.4, -0.5]] ↦ tf32[6, 4]
+        let tf32[4] onorm ← [1.0, 1.0, 1.0, 1.0] ↦ tf32[4]
+        let _ head ← lora_sft.LoraHeadBase<size 6, size 4> { embed = embed, onorm = onorm }
+
+        let tf32[4] n0 ← [1.0, 0.95, 1.05, 0.9] ↦ tf32[4]
+        let tf32[4, 4] wq0 ← [[0.2, -0.1, 0.15, 0.05], [-0.15, 0.2, -0.05, 0.1], [0.1, 0.05, -0.2, 0.15], [-0.05, 0.15, 0.1, -0.2]] ↦ tf32[4, 4]
+        let tf32[4, 2] wk0 ← [[0.15, -0.1], [-0.2, 0.15], [0.1, 0.2], [-0.15, -0.05]] ↦ tf32[4, 2]
+        let tf32[4, 2] wv0 ← [[-0.1, 0.2], [0.15, -0.15], [0.2, 0.05], [-0.05, 0.15]] ↦ tf32[4, 2]
+        let tf32[4, 4] wo0 ← [[0.2, 0.05, -0.1, 0.15], [-0.1, 0.2, 0.15, -0.05], [0.15, -0.15, 0.2, 0.1], [-0.05, 0.1, -0.15, 0.2]] ↦ tf32[4, 4]
+        let tf32[4, 6] wg0 ← [[0.15, -0.1, 0.2, -0.05, 0.1, 0.05], [-0.1, 0.15, -0.05, 0.2, -0.15, 0.1], [0.05, 0.2, -0.15, 0.1, 0.15, -0.1], [-0.2, 0.05, 0.1, -0.15, 0.05, 0.2]] ↦ tf32[4, 6]
+        let tf32[4, 6] wu0 ← [[-0.1, 0.2, -0.05, 0.15, -0.1, 0.15], [0.15, -0.05, 0.2, -0.1, 0.05, -0.15], [0.2, -0.15, 0.1, 0.05, -0.2, 0.1], [-0.05, 0.1, -0.15, 0.2, 0.15, -0.05]] ↦ tf32[4, 6]
+        let tf32[6, 4] wd0 ← [[0.15, -0.1, 0.05, 0.2], [-0.1, 0.2, -0.15, 0.05], [0.2, -0.05, 0.15, -0.1], [-0.05, 0.15, -0.2, 0.1], [0.1, -0.15, 0.2, -0.05], [-0.15, 0.1, 0.05, 0.15]] ↦ tf32[6, 4]
+        let _ b0 ← lora_block.LoraBlockBase<size 4, size 4, size 2, size 6> { anorm = n0, wq = wq0, wk = wk0, wv = wv0, wo = wo0, fnorm = n0, wg = wg0, wu = wu0, wd = wd0 }
+        let _ base ← lora_sft.LoraBaseBank<size 4, size 4, size 2, size 6> { layers = [b0] }
+
+        let tensor<i32, [4]> ids0 ← [0, 1, 2, 3] ↦ tensor<i32, [4]>
+        let tensor<i32, [4]> tgt0 ← [1, 2, 3, 4] ↦ tensor<i32, [4]>
+        let tf32[4] mask0 ← [0.0, 0.0, 1.0, 1.0] ↦ tf32[4]
+
+        # Run A: 4 continuous steps
+        let _ init_a ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, random.construct_seed(42))
+        mut _ adp_a ← init_a.bank
+        mut _ g_a ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ m_a ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ v_a ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        lora_sft.zero_grad_bank(mut m_a, 1)
+        lora_sft.zero_grad_bank(mut v_a, 1)
+        mut _ saved_a ← lora_sft.alloc_saved_bank<size 4, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>(1)
+        mut _ sc_a ← lora_sft.alloc_model_scratch<size 4, size 6, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
+        mut f32 b1p_a ← 1.0 ∷ f32
+        mut f32 b2p_a ← 1.0 ∷ f32
+        mut f64 last_loss_a ← 0.0
+        mut f64 last_norm_a ← 0.0
+
+        for exclusive 4 {
+            b1p_a ← b1p_a * (0.9 ∷ f32)
+            b2p_a ← b2p_a * (0.999 ∷ f32)
+            let lora_sft.StepOutcome sm ← lora_sft.run_microbatch_step(1, [ids0], [tgt0], [mask0], lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, 0.02 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_a, 1.0 ∷ f32 - b2p_a, head, base, cos_t, sin_t, mut adp_a, mut g_a, mut m_a, mut v_a, mut saved_a, mut sc_a)
+            last_loss_a ← sm.train_loss
+            last_norm_a ← sm.grad_norm
+        }
+
+        # Run B: 2 steps -> save checkpoint -> decode checkpoint -> 2 resumed steps
+        let _ init_b ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, random.construct_seed(42))
+        mut _ adp_b ← init_b.bank
+        mut _ g_b ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ m_b ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        mut _ v_b ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
+        lora_sft.zero_grad_bank(mut m_b, 1)
+        lora_sft.zero_grad_bank(mut v_b, 1)
+        mut _ saved_b ← lora_sft.alloc_saved_bank<size 4, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>(1)
+        mut _ sc_b ← lora_sft.alloc_model_scratch<size 4, size 6, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
+        mut f32 b1p_b ← 1.0 ∷ f32
+        mut f32 b2p_b ← 1.0 ∷ f32
+
+        for exclusive 2 {
+            b1p_b ← b1p_b * (0.9 ∷ f32)
+            b2p_b ← b2p_b * (0.999 ∷ f32)
+            let _ ? ← lora_sft.run_microbatch_step(1, [ids0], [tgt0], [mask0], lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, 0.02 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_b, 1.0 ∷ f32 - b2p_b, head, base, cos_t, sin_t, mut adp_b, mut g_b, mut m_b, mut v_b, mut saved_b, mut sc_b)
+        }
+
+        let lora_sft.LoraCheckpointMeta ck_meta ← lora_sft.LoraCheckpointMeta { architecture = "test-llama", alpha = 2.0 ∷ f32, step = 2, epoch = 1, cursor = 2, rng_state = init_b.seed.status, beta1_pow = b1p_b, beta2_pow = b2p_b, last_val_loss = 1.5, order = [3, 0, 2, 1] }
+        let _ ck_state ← lora_sft.LoraCheckpointState<size 4, size 4, size 2, size 6, size 2> { meta = ck_meta, adapters = adp_b, first_moment = m_b, second_moment = v_b }
+        let list<b8> ck_wire ← lora_sft.encode_training_checkpoint(ck_state)
+        let _ restored ← lora_sft.decode_training_checkpoint<size 4, size 4, size 2, size 6, size 2>(ck_wire, 1)
+
+        assert restored.meta.step ≡ 2
+        assert restored.meta.epoch ≡ 1
+        assert restored.meta.cursor ≡ 2
+        assert restored.meta.rng_state ≡ init_b.seed.status
+        assert restored.meta.beta1_pow ≡ b1p_b
+        assert restored.meta.beta2_pow ≡ b2p_b
+        assert restored.meta.order.length() ≡ 4
+        assert restored.meta.order[0] ≡ 3 and restored.meta.order[3] ≡ 1
+
+        mut _ adp_r ← restored.adapters
+        mut _ m_r ← restored.first_moment
+        mut _ v_r ← restored.second_moment
+        mut f32 b1p_r ← restored.meta.beta1_pow
+        mut f32 b2p_r ← restored.meta.beta2_pow
+        mut f64 last_loss_r ← 0.0
+        mut f64 last_norm_r ← 0.0
+
+        for exclusive 2 {
+            b1p_r ← b1p_r * (0.9 ∷ f32)
+            b2p_r ← b2p_r * (0.999 ∷ f32)
+            let lora_sft.StepOutcome sm ← lora_sft.run_microbatch_step(1, [ids0], [tgt0], [mask0], lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, 0.02 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_r, 1.0 ∷ f32 - b2p_r, head, base, cos_t, sin_t, mut adp_r, mut g_b, mut m_r, mut v_r, mut saved_b, mut sc_b)
+            last_loss_r ← sm.train_loss
+            last_norm_r ← sm.grad_norm
+        }
+
+        assert last_loss_r ≡ last_loss_a
+        assert last_norm_r ≡ last_norm_a
+        let list<f32> aq_a ↤ adp_a.layers[0].aq
+        let list<f32> aq_r ↤ adp_r.layers[0].aq
+        let list<f32> bq_a ↤ adp_a.layers[0].bq
+        let list<f32> bq_r ↤ adp_r.layers[0].bq
+        let list<f32> va_f ↤ v_a.layers[0].daq
+        let list<f32> vr_f ↤ v_r.layers[0].daq
+
+        for exclusive aq_a.length() let i {
+            assert aq_r[i] ≡ aq_a[i]
+            assert bq_r[i] ≡ bq_a[i]
+            assert vr_f[i] ≡ va_f[i]
+        }
+
+        # Negative second moment must fail closed on encode
+        v_r.layers[0].daq[[0, 0]] ← -0.001 ∷ f32
+        let _ bad_ck ← lora_sft.LoraCheckpointState<size 4, size 4, size 2, size 6, size 2> { meta = ck_meta, adapters = adp_r, first_moment = m_r, second_moment = v_r }
+        let _ neg_v_res ← trap {
+            lora_sft.encode_training_checkpoint(bad_ck)
+        }
+        match neg_v_res {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidCheckpoint let ? { }
+                    default { assert false }
+                }
+            }
+        }
+    }
+    match outcome {
+        case returned let ? { }
+        case thrown let ? { assert false }
+    }
+}
+
+test "lora_sft merge_into_dense_layer_bank matches decode_dense logits against lora_block forward" {
+    mut tf32[4, 1] cos_t ← tf32[4, 1] {}
+    mut tf32[4, 1] sin_t ← tf32[4, 1] {}
+    let f32 rope_theta ← 10000.0 ∷ f32
+    lora_block.rope_tables_2d(mut cos_t, mut sin_t, rope_theta.ln(), 1.0 ∷ f32)
+
+    mut tf32[1] sink ← tf32[1] {}
+    mut tf32[1] rtcos ← tf32[1] {}
+    mut tf32[1] rtsin ← tf32[1] {}
+    mut tf32[6] dec_logits ← tf32[6] {}
+
+    let _ outcome ← trap {
+        let tf32[6, 4] embed ← [[0.6, -0.4, 0.2, 0.5], [-0.5, 0.7, -0.3, 0.2], [0.3, 0.5, -0.6, -0.2], [-0.4, -0.3, 0.7, 0.4], [0.5, -0.2, -0.4, -0.6], [-0.2, 0.6, 0.4, -0.5]] ↦ tf32[6, 4]
+        let tf32[4] onorm ← [1.0, 0.95, 1.05, 0.9] ↦ tf32[4]
+        let _ head ← lora_sft.LoraHeadBase<size 6, size 4> { embed = embed, onorm = onorm }
+
+        let tf32[4] n0 ← [1.0, 0.95, 1.05, 0.9] ↦ tf32[4]
+        let tf32[4] n1 ← [1.05, 0.9, 0.95, 1.0] ↦ tf32[4]
+        let tf32[4, 4] wq0 ← [[0.2, -0.1, 0.15, 0.05], [-0.15, 0.2, -0.05, 0.1], [0.1, 0.05, -0.2, 0.15], [-0.05, 0.15, 0.1, -0.2]] ↦ tf32[4, 4]
+        let tf32[4, 2] wk0 ← [[0.15, -0.1], [-0.2, 0.15], [0.1, 0.2], [-0.15, -0.05]] ↦ tf32[4, 2]
+        let tf32[4, 2] wv0 ← [[-0.1, 0.2], [0.15, -0.15], [0.2, 0.05], [-0.05, 0.15]] ↦ tf32[4, 2]
+        let tf32[4, 4] wo0 ← [[0.2, 0.05, -0.1, 0.15], [-0.1, 0.2, 0.15, -0.05], [0.15, -0.15, 0.2, 0.1], [-0.05, 0.1, -0.15, 0.2]] ↦ tf32[4, 4]
+        let tf32[4, 6] wg0 ← [[0.15, -0.1, 0.2, -0.05, 0.1, 0.05], [-0.1, 0.15, -0.05, 0.2, -0.15, 0.1], [0.05, 0.2, -0.15, 0.1, 0.15, -0.1], [-0.2, 0.05, 0.1, -0.15, 0.05, 0.2]] ↦ tf32[4, 6]
+        let tf32[4, 6] wu0 ← [[-0.1, 0.2, -0.05, 0.15, -0.1, 0.15], [0.15, -0.05, 0.2, -0.1, 0.05, -0.15], [0.2, -0.15, 0.1, 0.05, -0.2, 0.1], [-0.05, 0.1, -0.15, 0.2, 0.15, -0.05]] ↦ tf32[4, 6]
+        let tf32[6, 4] wd0 ← [[0.15, -0.1, 0.05, 0.2], [-0.1, 0.2, -0.15, 0.05], [0.2, -0.05, 0.15, -0.1], [-0.05, 0.15, -0.2, 0.1], [0.1, -0.15, 0.2, -0.05], [-0.15, 0.1, 0.05, 0.15]] ↦ tf32[6, 4]
+        let _ b0 ← lora_block.LoraBlockBase<size 4, size 4, size 2, size 6> { anorm = n0, wq = wq0, wk = wk0, wv = wv0, wo = wo0, fnorm = n1, wg = wg0, wu = wu0, wd = wd0 }
+        let _ b1 ← lora_block.LoraBlockBase<size 4, size 4, size 2, size 6> { anorm = n1, wq = wq0, wk = wk0, wv = wv0, wo = wo0, fnorm = n0, wg = wg0, wu = wu0, wd = wd0 }
+        let _ base ← lora_sft.LoraBaseBank<size 4, size 4, size 2, size 6> { layers = [b0, b1] }
+
+        # Build non-zero LoRA adapters on every projection (all 7 matrices across 2 layers)
+        let _ init_r ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(2, 3.0 ∷ f32, random.construct_seed(77))
+        mut _ adp ← init_r.bank
+        adp.layers[0].bq ← [[0.2, -0.1, 0.15, -0.05], [-0.1, 0.25, -0.15, 0.2]] ↦ tf32[2, 4]
+        adp.layers[0].bk ← [[0.15, -0.2], [0.1, 0.25]] ↦ tf32[2, 2]
+        adp.layers[0].bv ← [[-0.15, 0.2], [0.25, -0.1]] ↦ tf32[2, 2]
+        adp.layers[0].bo ← [[0.1, -0.2, 0.15, 0.05], [-0.2, 0.1, -0.05, 0.2]] ↦ tf32[2, 4]
+        adp.layers[0].bg ← [[0.1, -0.1, 0.2, -0.15, 0.05, 0.1], [-0.15, 0.2, -0.1, 0.1, -0.2, 0.15]] ↦ tf32[2, 6]
+        adp.layers[0].bu ← [[-0.1, 0.15, -0.2, 0.1, 0.15, -0.05], [0.2, -0.15, 0.1, -0.2, 0.05, 0.1]] ↦ tf32[2, 6]
+        adp.layers[0].bd ← [[0.15, -0.1, 0.2, -0.15], [-0.1, 0.2, -0.15, 0.1]] ↦ tf32[2, 4]
+        adp.layers[1].bq ← [[-0.15, 0.2, -0.1, 0.15], [0.2, -0.15, 0.1, -0.1]] ↦ tf32[2, 4]
+        adp.layers[1].bd ← [[-0.2, 0.15, -0.1, 0.2], [0.1, -0.2, 0.15, -0.1]] ↦ tf32[2, 4]
+
+        # Run training-path forward across 4 tokens to get exact reference logits [4, 6]
+        let tensor<i32, [4]> ids ← [0, 3, 1, 5] ↦ tensor<i32, [4]>
+        let tensor<i32, [4]> tgt ← [3, 1, 5, 2] ↦ tensor<i32, [4]>
+        let tf32[4] msk ← [1.0, 1.0, 1.0, 1.0] ↦ tf32[4]
+        mut _ saved ← lora_sft.alloc_saved_bank<size 4, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>(2)
+        mut _ sc ← lora_sft.alloc_model_scratch<size 4, size 6, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
+        let _ ? ← lora_sft.model_forward_masked_ce(2, ids, tgt, msk, head, base, adp, cos_t, sin_t, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, mut saved, mut sc)
+        let list<f32> train_logits ↤ sc.logits
+
+        # Merge via Path 1 (LoraBaseBank -> DenseLayerBank) and Path 2 (base DenseLayerBank + LoraAdapterBank)
+        let _ merged1 ← lora_sft.merge_into_dense_layer_bank(base, adp, 2)
+        let _ z_adp ← lora_sft.alloc_zero_adapter_bank<size 4, size 4, size 2, size 6, size 2>(2, 1.0 ∷ f32)
+        let _ unmerged_dense ← lora_sft.merge_into_dense_layer_bank(base, z_adp, 2)
+        let _ merged2 ← lora_sft.merge_adapter_into_dense_bank(unmerged_dense, adp, 2)
+
+        # Verify Path 1 and Path 2 produce identical merged weights
+        let list<f32> wq1 ↤ merged1.wqs[0]
+        let list<f32> wq2 ↤ merged2.wqs[0]
+
+        for exclusive wq1.length() let i {
+            assert wq2[i].approx(wq1[i], 0.000001 ∷ f32)
+        }
+
+        # Run decode_dense.forward_token_logits token-by-token on merged1 and compare every position's logits
+        let dd.DenseModelSpec spec ← dd.DenseModelSpec {
+            model_type = "llama",
+            num_layers = 2,
+            hidden_size = 4,
+            num_attention_heads = 2,
+            num_kv_heads = 1,
+            head_dim = 2,
+            q_dim = 4,
+            kv_dim = 2,
+            intermediate_size = 6,
+            vocab_size = 6,
+            max_position_embeddings = 8,
+            rms_norm_eps = 0.00001 ∷ f32,
+            rope_theta = rope_theta,
+            tie_word_embeddings = true,
+            has_qkv_bias = false,
+            rope_kind = variant dt.RopeKind.Half
+        }
+        let _ dhead ← dd.make_head_weights<size 6, size 4>(embed, onorm, true, embed)
+        let _ sched ← dd.build_schedule(spec)
+        mut _ session ← dd.make_session<size 8, size 1, size 2>(sched)
+        let _ ws ← dd.make_workspace<size 4, size 4, size 2, size 6, size 2, size 8, size 1>(spec, mut sink)
+
+        let list<int> prompt ← [0, 3, 1, 5]
+
+        for exclusive 4 let pos {
+            dd.forward_token_logits<size 6, size 4, size 4, size 2, size 6, size 2, size 8, size 1, size 1, size 1>(spec, dhead, merged1, mut session, ws, mut rtcos, mut rtsin, prompt[pos], pos, mut dec_logits)
+            let list<f32> dl ↤ dec_logits
+
+            for exclusive 6 let v_i {
+                assert dl[v_i].approx(train_logits[pos * 6 + v_i], 0.0001 ∷ f32)
+            }
+        }
+
+        # Non-finite merged weight fails closed with NonFiniteWeight
+        adp.layers[0].bq[[0, 0]] ← (0.0 ∷ f32) / (0.0 ∷ f32)
+        let _ bad_m ← trap {
+            lora_sft.merge_into_dense_layer_bank(base, adp, 2)
+        }
+        match bad_m {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.NonFiniteWeight let ? { }
+                    default { assert false }
+                }
+            }
+        }
     }
     match outcome {
         case returned let ? { }
