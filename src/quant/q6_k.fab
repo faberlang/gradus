@@ -75,11 +75,13 @@ fn decode(Q6_K b, i32 k) → f32 {
     let int l ← within % 32
     let int ql_idx ← n * 64 + quad % 2 * 32 + l
     let int ql_byte ← b.ql[ql_idx] ↦ int
-    let int qh_byte ← b.qh[n * 32 + l] ↦ int
+    let int qh_idx ← n * 32 + l
+    let int qh_byte ← b.qh[qh_idx] ↦ int
     let int nib ← quad ≺ 2 ✓ ql_byte % 16 ✗ (ql_byte ⇒ 4) % 16
     let int hi ← (qh_byte ⇒ quad * 2) % 4 * 16
     let int q ← (nib ∨ hi) - 32
-    let f32 sc ← b.scales[n * 8 + l / 16 + quad * 2] ↦ f32
+    let int scale_idx ← n * 8 + l / 16 + quad * 2
+    let f32 sc ← b.scales[scale_idx] ↦ f32
     return (b.d ↦ f32) * sc * (q ↦ f32)
 }
 
@@ -199,23 +201,19 @@ kernel linear_matvec<size Out, size Blocks, size In>(tensor<Q6_K, [Out, Blocks]>
 # (`part >= Blocks`) writes `0.0` so the combine stays exact.
 @ public
 kernel linear_matvec_part<size Out, size Blocks, size In, size KParts>(tensor<Q6_K, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) → void {
-    assert (Blocks ↦ int) * 256 ≡ (In ↦ int) and Blocks ∈ 1 … 65536 and KParts ∈ 1 … 256 and In ∈ 1 … 16777216 panic "linear_matvec_part: invalid geometry"
+    assert Blocks ∈ 1 … 65536 panic "linear_matvec_part: invalid block count"
+    assert KParts ∈ 1 … 256 panic "linear_matvec_part: invalid partition count"
+    assert (Blocks ↦ int) * 256 ≡ (In ↦ int) panic "linear_matvec_part: invalid activation width"
 
     for from partials at [row, part] thread lane {
-        let i32 n_blocks ← Blocks ↦ i32
-        let i32 k_parts ← KParts ↦ i32
-        let i32 b_start ← part ↦ i32
+        let wrapping<i32> stride ← KParts ↦ wrapping<i32>
+        mut wrapping<i32> b_w ← part ↦ wrapping<i32>
         mut f32 acc ← 0.0 ∷ f32
 
-        if b_start ≺ n_blocks and k_parts ≻ 0 {
-            let wrapping<i32> kp_w ← k_parts ↦ wrapping<i32>
-            mut wrapping<i32> b_w ← b_start ↦ wrapping<i32>
-
-            while ((b_w ↦ i32) ∧ 0x7fffffff) ≺ n_blocks {
-                let i32 b ← (b_w ↦ i32) ∧ 0x7fffffff
+        while true {
+            let i32 b ← (b_w ↦ i32) ∧ 0x7fffffff
+            if b ∈ 0 ‥ Blocks {
                 let Q6_K blk ← blocks[[row, b]]
-
-
                 let f32 d ← blk.d ↦ f32
 
                 for exclusive 8 let sb {
@@ -228,20 +226,21 @@ kernel linear_matvec_part<size Out, size Blocks, size In, size KParts>(tensor<Q6
                     let wrapping<i32> x_base_w ← b_w * 256 + (sb ↦ wrapping<i32>) * 32
 
                     for exclusive 32 let l {
-                        let i32 xi ← ((x_base_w + (l ↦ wrapping<i32>)) ↦ i32) ∧ 0x7fffffff
+                        let wrapping<i32> xi_w ← x_base_w + (l ↦ wrapping<i32>)
+                        let i32 xi ← (xi_w ↦ i32) ∧ 0x7fffffff
                         let i32 ql_byte ← blk.ql[ql_base + l] ↦ i32
                         let i32 qh_byte ← blk.qh[qh_base + l] ↦ i32
                         let i32 nib ← quad ≺ 2 ✓ ql_byte % 16 ✗ ql_byte / 16
                         let i32 hi_bits ← (((qh_byte ↦ b32) ⇒ ((quad * 2) ↦ wrapping<u32>)) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
                         let i32 q ← nib + hi_bits * 16 - 32
                         let f32 wv ← (l ≺ 16) ✓ (dsc0 * (q ↦ f32)) ✗ (dsc1 * (q ↦ f32))
-                        acc ← wv.fma(x[[xi]], acc)
+                        if xi ∈ 0 ‥ In { acc ← wv.fma(x[[xi]], acc) }
                     }
                 }
-                b_w ← b_w + kp_w
             }
+            else { break }
+            b_w ← b_w + stride
         }
-
         partials[[row, part]] ← acc
     }
 }
@@ -646,8 +645,13 @@ test "Split-K linear_matvec_part/combine matches the dequant reference across st
     for exclusive 6 let bi {
         mut list<u8> blk ← empty
         for exclusive 210 let k {
-            # Bytes < 0x70 keep every f16 scale exponent finite (never NaN/Inf).
-            blk.append((((bi * 37 + k * 11 + 5) % 112) ↦ u8 ⊥ (0 ∷ u8)))
+            mut int byte ← (bi * 37 + k * 11 + 5) % 256
+            # Set finite, fractional fp16 scales separately from full-range payload bytes.
+            if k ≡ 208 { byte ← 32 + bi * 32 }
+            if k ≡ 209 { byte ← 48 + bi % 2 }
+            # Exercise both signs in the i8 sub-block scales.
+            if k ∈ 192 … 207 { byte ← 3 + bi + (k - 192) + (k % 2) * 128 }
+            blk.append(byte ↦ u8 ⊥ (0 ∷ u8))
         }
         blks.append(blk)
         for from blk let v {
@@ -666,10 +670,12 @@ test "Split-K linear_matvec_part/combine matches the dequant reference across st
     }
 
     # Reference: the genus block decoder times the same activations, per block.
+    mut list<list<f32>> decoded ← empty
     mut list<f32> ref ← empty
     for exclusive 6 let bi {
         do {
             let list<f32> w ← q6_k.decode_block(blks[bi])
+            decoded.append(w)
             mut f32 s ← 0.0 ∷ f32
             for exclusive 256 let k {
                 s ← s + w[k] * xv[(bi % 3) * 256 + k]
@@ -715,6 +721,25 @@ test "Split-K linear_matvec_part/combine matches the dequant reference across st
             assert (p4[[r, 2]] - ref[r * 3 + 2]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref[r * 3 + 2].abs()
             assert p4[[r, 3]] ≡ 0.0 ∷ f32
         }
+
+        # A unit activation isolates each decoded weight, not just its contribution
+        # to a mixed dot product. All three blocks (including the second stride) are covered.
+        mut bool saw_negative ← false
+        mut bool saw_positive ← false
+        mut tensor<f32, [768]> basis ← tf32[768] {}
+        for exclusive 768 let j {
+            basis[[j]] ← 1.0 ∷ f32
+            q6_k.linear_matvec_part(w, basis, mut p2)
+            q6_k.linear_matvec_combine(p2, mut y2)
+            for exclusive 2 let r {
+                let f32 expected ← decoded[r * 3 + j / 256][j % 256]
+                if expected ≺ 0.0 ∷ f32 { saw_negative ← true }
+                if expected ≻ 0.0 ∷ f32 { saw_positive ← true }
+                assert (y2[[r]] - expected).abs() ≼ (1.0e-6 ∷ f32) + (1.0e-6 ∷ f32) * expected.abs()
+            }
+            basis[[j]] ← 0.0 ∷ f32
+        }
+        assert saw_negative and saw_positive
     }
     catch err {
         assert false

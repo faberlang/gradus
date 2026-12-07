@@ -50,12 +50,16 @@ fn decode(Q4_K b, i32 k) → f32 {
     let int half ← rem / 32
     let int l ← rem % 32
     let int sb ← ki / 32
-    let int s_lo ← b.scales[sb % 4] ↦ int
-    let int s_mid ← b.scales[4 + sb % 4] ↦ int
-    let int s_hi ← b.scales[8 + sb % 4] ↦ int
+    let int scale_lo_idx ← sb % 4
+    let int s_lo ← b.scales[scale_lo_idx] ↦ int
+    let int scale_mid_idx ← 4 + scale_lo_idx
+    let int s_mid ← b.scales[scale_mid_idx] ↦ int
+    let int scale_hi_idx ← 8 + scale_lo_idx
+    let int s_hi ← b.scales[scale_hi_idx] ↦ int
     let int sc ← sb ≺ 4 ✓ s_lo ∧ 63 ✗ (s_hi ∧ 15) ∨ ((s_lo ⇒ 6) * 16)
     let int mn ← sb ≺ 4 ✓ s_mid ∧ 63 ✗ (s_hi ⇒ 4) ∨ ((s_mid ⇒ 6) * 16)
-    let int qb ← b.qs[chunk * 32 + l] ↦ int
+    let int quant_byte_idx ← chunk * 32 + l
+    let int qb ← b.qs[quant_byte_idx] ↦ int
     let int q ← half ≡ 0 ✓ qb ∧ 15 ✗ qb ⇒ 4
     return (b.d ↦ f32) * (sc ↦ f32) * (q ↦ f32) - (b.dmin ↦ f32) * (mn ↦ f32)
 }
@@ -154,23 +158,19 @@ kernel linear_matvec<size Out, size Blocks, size In>(tensor<Q4_K, [Out, Blocks]>
 # (`part >= Blocks`) writes `0.0` so the combine stays exact.
 @ public
 kernel linear_matvec_part<size Out, size Blocks, size In, size KParts>(tensor<Q4_K, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) → void {
-    assert (Blocks ↦ int) * 256 ≡ (In ↦ int) and Blocks ∈ 1 … 65536 and KParts ∈ 1 … 256 and In ∈ 1 … 16777216 panic "linear_matvec_part: invalid geometry"
+    assert Blocks ∈ 1 … 65536 panic "linear_matvec_part: invalid block count"
+    assert KParts ∈ 1 … 256 panic "linear_matvec_part: invalid partition count"
+    assert (Blocks ↦ int) * 256 ≡ (In ↦ int) panic "linear_matvec_part: invalid activation width"
 
     for from partials at [row, part] thread lane {
-        let i32 n_blocks ← Blocks ↦ i32
-        let i32 k_parts ← KParts ↦ i32
-        let i32 b_start ← part ↦ i32
+        let wrapping<i32> stride ← KParts ↦ wrapping<i32>
+        mut wrapping<i32> b_w ← part ↦ wrapping<i32>
         mut f32 acc ← 0.0 ∷ f32
 
-        if b_start ≺ n_blocks and k_parts ≻ 0 {
-            let wrapping<i32> kp_w ← k_parts ↦ wrapping<i32>
-            mut wrapping<i32> b_w ← b_start ↦ wrapping<i32>
-
-            while ((b_w ↦ i32) ∧ 0x7fffffff) ≺ n_blocks {
-                let i32 b ← (b_w ↦ i32) ∧ 0x7fffffff
+        while true {
+            let i32 b ← (b_w ↦ i32) ∧ 0x7fffffff
+            if b ∈ 0 ‥ Blocks {
                 let Q4_K blk ← blocks[[row, b]]
-
-
                 let f32 d ← blk.d ↦ f32
                 let f32 dmin ← blk.dmin ↦ f32
 
@@ -186,17 +186,18 @@ kernel linear_matvec_part<size Out, size Blocks, size In, size KParts>(tensor<Q4
                     let wrapping<i32> x_base_w ← b_w * 256 + (sb ↦ wrapping<i32>) * 32
 
                     for exclusive 32 let l {
-                        let i32 xi ← ((x_base_w + (l ↦ wrapping<i32>)) ↦ i32) ∧ 0x7fffffff
+                        let wrapping<i32> xi_w ← x_base_w + (l ↦ wrapping<i32>)
+                        let i32 xi ← (xi_w ↦ i32) ∧ 0x7fffffff
                         let i32 qb ← blk.qs[chunk * 32 + l] ↦ i32
                         let i32 q ← (sb % 2 ≡ 0) ✓ qb % 16 ✗ qb / 16
                         let f32 wv ← dsc * (q ↦ f32) - dmn
-                        acc ← wv.fma(x[[xi]], acc)
+                        if xi ∈ 0 ‥ In { acc ← wv.fma(x[[xi]], acc) }
                     }
                 }
-                b_w ← b_w + kp_w
             }
+            else { break }
+            b_w ← b_w + stride
         }
-
         partials[[row, part]] ← acc
     }
 }
@@ -301,8 +302,13 @@ test "Split-K linear_matvec_part/combine matches the dequant reference across st
     for exclusive 6 let bi {
         mut list<u8> blk ← empty
         for exclusive 144 let k {
-            # Bytes < 0x70 keep every f16 scale exponent finite (never NaN/Inf).
-            blk.append((((bi * 37 + k * 11 + 5) % 112) ↦ u8 ⊥ (0 ∷ u8)))
+            mut int byte ← (bi * 37 + k * 11 + 5) % 256
+            # Set finite, fractional fp16 scales separately from full-range payload bytes.
+            if k ≡ 0 { byte ← 32 + bi * 32 }
+            if k ≡ 1 { byte ← 48 + bi % 2 }
+            if k ≡ 2 { byte ← 64 + bi * 16 }
+            if k ≡ 3 { byte ← 44 }
+            blk.append(byte ↦ u8 ⊥ (0 ∷ u8))
         }
         blks.append(blk)
         for from blk let v {
@@ -321,10 +327,12 @@ test "Split-K linear_matvec_part/combine matches the dequant reference across st
     }
 
     # Reference: the genus block decoder times the same activations, per block.
+    mut list<list<f32>> decoded ← empty
     mut list<f32> ref ← empty
     for exclusive 6 let bi {
         do {
             let list<f32> w ← q4_k.decode_block(blks[bi])
+            decoded.append(w)
             mut f32 s ← 0.0 ∷ f32
             for exclusive 256 let k {
                 s ← s + w[k] * xv[(bi % 3) * 256 + k]
@@ -369,6 +377,20 @@ test "Split-K linear_matvec_part/combine matches the dequant reference across st
             assert (p4[[r, 1]] - ref[r * 3 + 1]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref[r * 3 + 1].abs()
             assert (p4[[r, 2]] - ref[r * 3 + 2]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref[r * 3 + 2].abs()
             assert p4[[r, 3]] ≡ 0.0 ∷ f32
+        }
+
+        # A unit activation isolates each decoded weight, not just its contribution
+        # to a mixed dot product. All three blocks (including the second stride) are covered.
+        mut tensor<f32, [768]> basis ← tf32[768] {}
+        for exclusive 768 let j {
+            basis[[j]] ← 1.0 ∷ f32
+            q4_k.linear_matvec_part(w, basis, mut p2)
+            q4_k.linear_matvec_combine(p2, mut y2)
+            for exclusive 2 let r {
+                let f32 expected ← decoded[r * 3 + j / 256][j % 256]
+                assert (y2[[r]] - expected).abs() ≼ (1.0e-6 ∷ f32) + (1.0e-6 ∷ f32) * expected.abs()
+            }
+            basis[[j]] ← 0.0 ∷ f32
         }
     }
     catch err {
