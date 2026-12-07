@@ -92,12 +92,6 @@ The demos are ordinary Faber packages under `exempla/`. Start small:
    in-memory, first type-check.
 2. [`dense-swiglu`](../exempla/dense-swiglu/) — SiLU and the SwiGLU gated
    MLP.
-3. [`dense-rope`](../exempla/dense-rope/) — rotary position embeddings
-   (`gradus:attention`).
-4. [`dense-gqa`](../exempla/dense-gqa/) — multi-head attention with grouped
-   KV heads.
-5. [`dense-block`](../exempla/dense-block/) — one dense transformer block
-   composing the rows above (`gradus:transformer`).
 
 After those, pick by capability in the tour below. Module ownership is in
 the [module map](module-map.md).
@@ -110,8 +104,6 @@ Open this first for each area. Every path is a directory under `exempla/`.
 | --- | --- | --- |
 | Loss / typed tensors | the snippet above | [`gradient-seam`](../exempla/gradient-seam/) |
 | Neural-network primitives | [`dense-rmsnorm`](../exempla/dense-rmsnorm/) | [`dense-swiglu`](../exempla/dense-swiglu/) |
-| Attention | [`dense-rope`](../exempla/dense-rope/) | [`dense-gqa`](../exempla/dense-gqa/) |
-| Transformer block | [`dense-block`](../exempla/dense-block/) | [`dense-model`](../exempla/dense-model/) |
 | Autograd import | [`gradient-seam`](../exempla/gradient-seam/) | [`gradient-seam-nolib`](../exempla/gradient-seam-nolib/) (same arithmetic, no `gradus:*` import) |
 | Training loop | [`training-loop-mlp`](../exempla/training-loop-mlp/) | — |
 | GGUF format (in-memory) | [`gguf-manifest`](../exempla/gguf-manifest/) | [`gguf-materialize`](../exempla/gguf-materialize/) |

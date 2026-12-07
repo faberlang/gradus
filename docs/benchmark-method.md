@@ -1,6 +1,6 @@
 # Gradus Benchmark Method
 
-**Version**: `gradus-benchmark-method v1.1.0` (2026-08-27, bench-harness GB-U6)
+**Version**: `gradus-benchmark-method v1.2.0`
 **Repo**: gradus. **Tier**: structural only.
 **Delivery**: `docs/factory/production-ml-library/pml6-delivery.md` §PML6-U4;
 v1.1.0: `docs/factory/bench-harness/delivery.md` §GB-U6.
@@ -11,7 +11,15 @@ v1.1.0: `docs/factory/bench-harness/delivery.md` §GB-U6.
 and the honest capability floors of
 `radix/docs/factory/gpu-workload-floor/goal.md` (consumed, not duplicated).
 
-**v1.1.0 delta (2026-08-27)**: this method now has its committed harness —
+**v1.2.0 delta**: the `bench/` manifest drops the two substituted attention
+labels, `decode.attention.row76.d960` and `prefill.attention.rows36.l76.d960`.
+Rough and full now sweep five labels, down from seven. Only full (3 warmups,
+10 samples, all five labels) is eligible for gate comparison; seven-label
+full receipts are historical, not comparable to this protocol. The remaining
+labels and sampling counts are unchanged; existing baseline receipts stay
+append-only.
+
+**v1.1.0 delta (2026-08-27)**: this method added its committed harness —
 `scripta/bench` (`materialize`/`build`/`run`/`capture`/`gate`/`clean`) over
 the `bench/` 7-label case package, with dated 3-hash append-only baselines
 under `bench/baselines/` (operator order 2026-08-27,
@@ -220,13 +228,15 @@ Missing any required field voids the claim.
 
 ## 7. Versioning
 
-`gradus-benchmark-method v1.1.0`. Pre-1.0 clean-break posture
+`gradus-benchmark-method v1.2.0`. Pre-1.0 clean-break posture
 (`docs/compatibility-policy.md`). A method change that alters warmups,
 sample counts, claim rules, or workload membership bumps this version
 and records the delta in the commit message.
 
 Version history:
 
+- **v1.2.0** — retire the substituted decode and prefill attention workloads;
+  full-stage membership changes from seven labels to five.
 - **v1.1.0** (2026-08-27, bench-harness GB-U6) — harness delta: committed
   `scripta/bench` driver (materialize/build/run/capture/gate/clean), the
   `bench/` 7-label case package, the stage ladder (smoke/dev/rough/full;

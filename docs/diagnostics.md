@@ -41,7 +41,7 @@ pinned row is space-prefix-free (add_space_prefix = false)
 
 | Module | Error type | Variants | Source |
 | --- | --- | ---: | --- |
-| `gradus:attention` | `AttentionError` | 11 | `src/attention.fab` |
+| `gradus:rope` | `AttentionError` | 13 | `src/rope.fab` |
 | `gradus:cache` | `CacheError` | 8 | `src/cache.fab` |
 | `gradus:decode` | `DecodeError` | 11 | `src/decode.fab` |
 | `gradus:dtype` | `DTypeError` | 4 | `src/dtype.fab` |
@@ -62,7 +62,6 @@ pinned row is space-prefix-free (add_space_prefix = false)
 | `gradus:model/tensor_view` | `VisioError` | 7 | `src/model/tensor_view.fab` |
 | `gradus:model/dense_qwen2` | `DenseQwen2Error` | 5 | `src/model/dense_qwen2.fab` |
 | `gradus:model/dense` | `DenseError` | 4 | `src/model/dense.fab` |
-| `gradus:model/moe` | `MoeError` | 4 | `src/model/moe.fab` |
 | `gradus:model/qwen35moe_state` | `Qwen35moeStateError` | 6 | `src/model/qwen35moe_state.fab` |
 | `gradus:checkpoint` | `CheckpointError` | 5 | `src/checkpoint.fab` |
 | `gradus:nn` | `NnError` | 13 | `src/nn.fab` |
@@ -75,7 +74,7 @@ pinned row is space-prefix-free (add_space_prefix = false)
 | `gradus:tokenizer` | `TokenizerError` | 14 | `src/tokenizer.fab` |
 | `gradus:transformer` | `TransformerError` | 12 | `src/transformer.fab` |
 
-**Total**: 231 public error codes across 31 error types.
+**Total**: 229 public error codes across 30 error types.
 
 ## `gradus:model/artifact` — `ArtifactError`
 
@@ -122,23 +121,18 @@ missing keys, non-array values, wrong element kinds, and oversized counts.
 | `GgufManifestError.BadSource` | A range source failed or returned a byte count different from the exact requested range. | Repair the caller-owned source adapter and return exactly the requested bytes. |
 | `GgufManifestError.NotFound` | A metadata key or tensor name is absent from the manifest. | Look up a key or tensor the parsed table actually carries; optional lookups match this variant instead of diagnostic prose. |
 
-## `gradus:attention` — `AttentionError`
+## `gradus:rope` — `AttentionError`
 
-Source: `src/attention.fab`. Render with module `message(e)`.
+Source: `src/rope.fab`. Read the shared `message` field. The config constructor
+emits `InvalidConfig`; the remaining vocabulary supports consumers and wrapped
+foreign failures.
 
 | Code | Class / when | Live messages (representative) | Resolution |
 | --- | --- | --- | --- |
-| `AttentionError.NegativeDimension` | Negative dimension in a shape or index. | `negative dimension` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `AttentionError.DimensionAboveLimit` | A single dimension exceeds the module ceiling. | `dimension above ceiling` | Stay within the library hard ceilings for counts, key lengths, and element totals. |
-| `AttentionError.ProductumSupraLimitem` | Element count (product of dims) exceeds the module ceiling. | `element count above ceiling` | Stay within the library hard ceilings for counts, key lengths, and element totals. |
-| `AttentionError.GradusMismatch` | Rank / axis mismatch for the operation. | `attention requires rank-2 tensors`<br>`matmul requires rank-2 operands`<br>`rope requires rank-2 tensor`<br>`multi-head attention requires rank-2 tensors` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `AttentionError.ShapeMismatch` | Shape mismatch between operands or against a required layout. | `positions must match the token count`<br>`query, key, value must share shape`<br>`query, key, value must share the token count`<br>`key width must equal num_kv_heads * head dim`<br>`value width must equal num_kv_heads * head dim`<br>`output projection must be [H*D, H*D]`<br>`shapes not broadcastable` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `AttentionError.Incompatibilis` | Operands are not compatible under the operation rules. | `inner dimensions mismatch` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `AttentionError.DtypeMismatch` | Dtype mismatch or unsupported dtype for this surface. | `dtype mismatch`<br>`unsupported dtype for attention primitive` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `AttentionError.ElementMismatch` | Element-count / emptiness failure. | `empty attention input`<br>`empty rope input` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `AttentionError.InvalidPosition` | Invalid position / epoch / step (negative or out of range). | `negative position` | Correct the field to the documented admitted range and re-construct. |
-| `AttentionError.InvalidDimension` | Invalid dimension parameter (e.g. RoPE dim, embedding width). | `rope dim exceeds head width`<br>`rope dim must be at least 2`<br>`rope dim must be even` | Correct the field to the documented admitted range and re-construct. |
-| `AttentionError.InvalidConfig` | Invalid RoPE / head configuration (frequency base / scale not positive and finite; head counts or widths inconsistent). | `rope frequency base must be positive`<br>`rope scale must be positive`<br>`num_heads must be positive`<br>`num_kv_heads must be positive`<br>`num_kv_heads must not exceed num_heads`<br>`num_heads must be a multiple of num_kv_heads`<br>`query width must be a multiple of num_heads`<br>`head dim must be positive` | Correct the config field to the documented admitted range and re-construct via `structa_rope_configura` or valid head counts / packed widths. |
+| `AttentionError.InvalidConfig` | Invalid RoPE frequency base or scale. | `rope frequency base must be positive`<br>`rope scale must be positive` | Supply positive finite values to `construct_rope_config`. |
+| `AttentionError.MathFailure` | Wrapped `MathError`; message preserved. | the inner `MathError` text | Fix the underlying math contract. |
+| `AttentionError.CacheFailure` | Wrapped `CacheError`; message preserved. | the inner `CacheError` text | Fix the underlying cache contract. |
+| `AttentionError.NegativeDimension`, `DimensionAboveLimit`, `ProductAboveLimit`, `GradusMismatch`, `ShapeMismatch`, `Incompatible`, `DtypeMismatch`, `ElementMismatch`, `InvalidPosition`, `InvalidDimension` | Shared vocabulary for consumers. | consumer-supplied | Fix the reported input contract. |
 
 ## `gradus:cache` — `CacheError`
 
@@ -400,21 +394,6 @@ preserving the documented message text.
 | `DenseError.BadShape` | A canonical tensor's shape contradicts the config, or a composed-row sub-call failed. | `canonical tensor … has shape …, expected …`<br>`embedding must be rank 2`<br>`block input must be rank 2`<br>`block weight must be rank 2`<br>`canonical tensor … must be rank 2` + the preserved nn/transformer/tensor message texts | Provide materialized stored-weight views whose shapes match the config (`[D, V]` embed, `[D]` norm scales, `[D, H·D]`/`[D, K·D]`/`[H·D, H·D]` projections, `[D, F]`/`[F, D]` MLP rows). |
 | `DenseError.TerminusExcedit` | A token id is outside the embedding vocabulary. | `token id out of range for the embedding` | Provide token ids within `[0, vocab)`. |
 
-## `gradus:model/moe` — `MoeError`
-
-Source: `src/model/moe.fab`. Render with module `message(e)`. The MODEL-02
-carrier-tier surface validates the hidden state and every bounded weight window
-before routing or projection. It preserves non-finite failures rather than
-coercing them to zero, and its full-layer accumulation order is ascending
-expert index.
-
-| Code | Class / when | Live messages (representative) | Resolution |
-| --- | --- | --- | --- |
-| `MoeError.BadConfig` | MoE dimensions, layer, or expert selection configuration is outside the admitted contract. | `expert count must be at least one`<br>`expert used count must be at least one`<br>`expert used count cannot exceed expert count`<br>`expert FFN length must be at least one`<br>`shared FFN length must be at least one`<br>`embedding length must be at least one`<br>`layer index must be non-negative`<br>`expert index is outside the configured range`<br>`router logits must be non-empty`<br>`router selection index is unavailable` | Supply a positive `MoeConfig`, a non-negative layer, and an expert index in `[0, expert_count)`; keep `expert_used_count` within `expert_count`. |
-| `MoeError.BadShape` | A hidden state, router result, projection, or output carrier has the wrong shape or is invalid. | `hidden state carrier is invalid`<br>`hidden state must have shape [1, embedding_length]`<br>`tensor window carrier is invalid`<br>`tensor window carrier has the wrong shape`<br>`router logits carrier is invalid`<br>`router logits carrier has the wrong shape`<br>`projection carrier is invalid`<br>`projection carrier has the wrong shape`<br>`FFN output carrier is invalid`<br>`FFN output carrier has the wrong shape` | Provide rank- and dimension-correct f32 carriers for the configured embedding and expert widths. |
-| `MoeError.BadWindow` | A bounded source window has invalid bounds or a carrier length that does not match the requested range. | `tensor window start must be non-negative`<br>`tensor window length must be positive`<br>`tensor window length does not match the carrier`<br>`down projection has the wrong length`<br>`projection carrier has the wrong length`<br>`expert output has the wrong length` | Return exactly the requested, element-aligned window with the shape and length declared by the callback contract. |
-| `MoeError.NonFinite` | A hidden state, weight window, router result, softmax intermediate, gate, or final output is non-finite. | `hidden state contains a non-finite value`<br>`tensor window contains a non-finite value`<br>`router logits contain a non-finite value`<br>`router softmax produced a non-finite value`<br>`shared expert gate is non-finite`<br>`FFN output contains a non-finite value` | Reject the input or source window and re-run with finite f32 values; never widen a tolerance or substitute a zero. |
-
 ## `gradus:model/qwen35moe_state` — `Qwen35moeStateError`
 
 Source: `src/model/qwen35moe_state.fab`. Render with module `state_message(e)`.
@@ -621,24 +600,20 @@ divergent id/character.
 
 ## `gradus:transformer` — `TransformerError`
 
-Source: `src/transformer.fab`. Render with module `message(e)`.
-
-Sub-call errors from `NnError` / `AttentionError` / `MathError` are mapped into `TransformerError` by message text (cross-module enum variants are not referenceable).
+Source: `src/transformer.fab`. Read the shared `message` field.
+Sub-call errors from `NnError`, `AttentionError`, and `MathError` are mapped
+with their message text preserved.
 
 | Code | Class / when | Live messages (representative) | Resolution |
 | --- | --- | --- | --- |
-| `TransformerError.NegativeDimension` | Negative dimension in a shape or index. | `negative dimension` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `TransformerError.DimensionAboveLimit` | A single dimension exceeds the module ceiling. | `dimension above ceiling` | Stay within the library hard ceilings for counts, key lengths, and element totals. |
-| `TransformerError.ProductumSupraLimitem` | Element count (product of dims) exceeds the module ceiling. | `element count above ceiling` | Stay within the library hard ceilings for counts, key lengths, and element totals. |
-| `TransformerError.GradusMismatch` | Rank / axis mismatch for the operation. | `attention requires rank-2 tensors`<br>`layernorm requires rank >= 1`<br>`linear requires rank-2 input`<br>`linear requires rank-2 weight`<br>`matmul requires rank-2 operands`<br>`multi-head attention requires rank-2 tensors`<br>`rmsnorm requires rank >= 1`<br>`swiglu requires rank-2 gate and up` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `TransformerError.ShapeMismatch` | Shape mismatch between operands or against a required layout. | _(reserved / mapped — no direct literal `iace` site; code is live on the `discretio`)_ | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `TransformerError.Incompatibilis` | Operands are not compatible under the operation rules. | `inner dimensions mismatch` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `TransformerError.DtypeMismatch` | Dtype mismatch or unsupported dtype for this surface. | `dtype mismatch`<br>`unsupported dtype for attention primitive`<br>`unsupported dtype for nn primitive` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `TransformerError.ElementMismatch` | Element-count / emptiness failure. | `empty attention input`<br>`empty normalization axis` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `TransformerError.EpsilonInvalida` | Invalid (negative) epsilon. | `negative epsilon` | Correct the field to the documented admitted range and re-construct. |
-| `TransformerError.InvalidPosition` | Invalid position / epoch / step (negative or out of range). | `negative position` | Correct the field to the documented admitted range and re-construct. |
-| `TransformerError.InvalidDimension` | Invalid dimension parameter (e.g. RoPE dim, embedding width). | `rope dim exceeds head width`<br>`rope dim must be at least 2`<br>`rope dim must be even` | Correct the field to the documented admitted range and re-construct. |
-| `TransformerError.InvalidMode` | Unknown attention / block mode. | `unknown attention mode` | Correct the field to the documented admitted range and re-construct. |
+| `TransformerError.NegativeDimension`, `DimensionAboveLimit`, `ProductAboveLimit`, `GradusMismatch`, `DtypeMismatch` | Mapped sub-call failure. | mapped message | Fix the reported sub-call contract. |
+| `TransformerError.ShapeMismatch` | Head geometry or positions mismatch. | `num_heads must be in [1, 4096]`<br>`positions must match the token count`<br>`key width must equal num_kv_heads * head dim` | Match the static geometry and positions to the configuration. |
+| `TransformerError.Incompatible` | Static extents or finite configuration mismatch. | `static head count must match the attention config`<br>`rope base must be finite and positive`<br>`attention scale must be finite` | Match extents and use finite configuration values. |
+| `TransformerError.ElementMismatch` | Empty input. | `empty attention input` | Supply a nonempty token sequence. |
+| `TransformerError.InvalidEpsilon` | Invalid epsilon. | `epsilon must be finite and non-negative` | Supply a finite non-negative epsilon. |
+| `TransformerError.InvalidPosition` | Position outside the portable range. | `negative position`<br>`position exceeds the portable range` | Supply positions in the admitted range. |
+| `TransformerError.InvalidDimension` | Invalid RoPE dimension. | `rope dim exceeds head width`<br>`rope dim must be at least 2`<br>`rope dim must be even` | Supply an even RoPE width within the head width. |
+| `TransformerError.InvalidMode` | Reserved vocabulary. | consumer-supplied | Fix the reported mode. |
 
 ## Validation
 
