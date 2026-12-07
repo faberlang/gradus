@@ -1106,6 +1106,240 @@ kernel linear_matvec_u32_part<size Out, size PackedIn, size ScaleRows, size Scal
     }
 }
 
+# Bit-exact UE8M0 scale byte -> f32 using direct IEEE-754 exponent placement.
+# e == 255 -> canonical NaN (0x7FC00000); e == 0 -> 2^-127 subnormal (0x00400000);
+# 1..=254 -> 2^(e - 127) via (e << 23).
+kernel decode_ue8m0_fast(u32 e) → f32 {
+    if e ≡ 255 ∷ u32 {
+        return (2143289344 ∷ u32 ↦ b32) ↦ f32
+    }
+
+    if e ≡ 0 ∷ u32 {
+        return (4194304 ∷ u32 ↦ b32) ↦ f32
+    }
+
+    return ((e ↦ b32) ⇐ 23) ↦ f32
+}
+
+# Bit-exact FP4 E2M1 nibble -> f32 via 16-entry constant table (preserves -0.0).
+kernel decode_e2m1(u32 nib) → f32 {
+    let i32 idx ← (nib ∧ 15 ∷ u32) ↦ i32 ⊥ 0
+    return E2M1_LUT[idx]
+}
+
+# Exhaustive 256-state UE8M0 scale probe (IEEE-754 f32 bit patterns).
+@ public
+kernel probe_ue8m0(tensor<u32, [256]> dom, mut tensor<u32, [256]> out_bits) → void {
+    for from dom at [i] thread lane {
+        let u32 e ← i ↦ u32 ⊥ 0 ∷ u32
+        let f32 v ← decode_ue8m0_fast(e)
+        out_bits[[i]] ← (v ↦ b32) ↦ u32
+    }
+}
+
+# Exhaustive 16-state FP4 E2M1 nibble probe (IEEE-754 f32 bit patterns).
+@ public
+kernel probe_e2m1(tensor<u32, [16]> dom, mut tensor<u32, [16]> out_bits) → void {
+    for from dom at [i] thread lane {
+        let u32 nib ← i ↦ u32 ⊥ 0 ∷ u32
+        let f32 v ← decode_e2m1(nib)
+        out_bits[[i]] ← (v ↦ b32) ↦ u32
+    }
+}
+
+# Dequantize u32-packed MXFP4 (group_size=32) weights + UE8M0 scales into IEEE-754 f32 bits.
+@ public
+kernel dequant_u32_g32_bits<size R, size WCols, size GCols, size C>(tensor<u32, [R, WCols]> weight, tensor<u8, [R, GCols]> scales, mut tensor<u32, [R, C]> out_bits) unsafe → void {
+    assert R ∈ 1 … 65536 and GCols ∈ 1 … 4096 and (GCols ↦ int) * 32 ≡ (C ↦ int) and (WCols ↦ int) ≡ (GCols ↦ int) * 4 and (R ↦ int) * (C ↦ int) ≼ 2147483647 panic "dequant_u32_g32_bits: invalid geometry"
+
+    for from out_bits at [r, j] thread lane {
+        let i32 jj ← j ↦ i32
+        let i32 w_idx ← jj ⇒ 3
+        let u32 sh ← ((jj ∧ 7) * 4) ↦ u32 ⊥ 0 ∷ u32
+        let b32 word ← weight[[r, w_idx]] ↦ b32
+        let u32 nib ← ((word ⇒ sh) ↦ u32) ∧ 15 ∷ u32
+        let f32 q ← decode_e2m1(nib)
+        let f32 s ← decode_ue8m0_fast(scales[[r, jj ⇒ 5]] ↦ u32)
+        let f32 val ← q * s
+        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+# Specialized MXFP4 u32-packed (8 nibbles/word) G=32 Split-K GEMV (unsafe,
+# 1D flat weight [Out*(In/8)] and scales [Out*(In/32)] with hoisted i32 row
+# bases, bit-shift UE8M0 decode, dual accumulators, explicit .fma(), and
+# ascending-order scale-first overflow fallback).
+@ public
+kernel linear_matvec_u32_g32_part<size Out, size WFlat, size SFlat, size In, size KParts>(tensor<u32, [WFlat]> weight, tensor<u8, [SFlat]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) unsafe → void {
+    assert Out ∈ 1 … 65536 and In ∈ 32 … 131072 and (In ↦ int) % 32 ≡ 0 and KParts ∈ 1 … 256 and ((In ↦ int) / 32) % (KParts ↦ int) ≡ 0 and (SFlat ↦ int) ≡ (Out ↦ int) * ((In ↦ int) / 32) and (WFlat ↦ int) ≡ (SFlat ↦ int) * 4 and (WFlat ↦ int) ≼ 2147483647 and (Out ↦ int) * (KParts ↦ int) ≼ 2147483647 panic "linear_matvec_u32_g32_part: invalid geometry"
+    let i32 n_groups ← (In ↦ i32) / 32
+    let i32 w_cols ← n_groups * 4
+    let i32 grps_per_part ← n_groups / (KParts ↦ i32)
+
+    for from partials at [row, part] thread lane {
+        let i32 ri ← row ↦ i32
+        let i32 s_row ← ri * n_groups
+        let i32 w_row ← ri * w_cols
+        let i32 g_start ← (part ↦ i32) * grps_per_part
+        mut f32 acc ← 0.0 ∷ f32
+        mut bool need_safe ← false
+
+        for exclusive grps_per_part let dg ↦ i32 {
+            let i32 g ← g_start + dg
+            let u32 sb ← scales[[s_row + g]] ↦ u32
+            if sb ≼ 1 ∷ u32 or sb ≽ 253 ∷ u32 {
+                need_safe ← true
+            }
+            let f32 s ← decode_ue8m0_fast(sb)
+            let i32 w_base ← w_row + g * 4
+            let i32 x_base ← g * 32
+            mut f32 g0 ← 0.0 ∷ f32
+            mut f32 g1 ← 0.0 ∷ f32
+
+            for exclusive 2 let wp ↦ i32 {
+                let i32 w_off ← w_base + wp * 2
+                let i32 x_off ← x_base + wp * 16
+                let u32 w0 ← weight[[w_off]]
+                let u32 w1 ← weight[[w_off + 1]]
+
+                let f32 xv0 ← x[[x_off]]
+                let f32 xv8 ← x[[x_off + 8]]
+                let f32 xv1 ← x[[x_off + 1]]
+                let f32 xv9 ← x[[x_off + 9]]
+                let f32 xv2 ← x[[x_off + 2]]
+                let f32 xv10 ← x[[x_off + 10]]
+                let f32 xv3 ← x[[x_off + 3]]
+                let f32 xv11 ← x[[x_off + 11]]
+                let f32 xv4 ← x[[x_off + 4]]
+                let f32 xv12 ← x[[x_off + 12]]
+                let f32 xv5 ← x[[x_off + 5]]
+                let f32 xv13 ← x[[x_off + 13]]
+                let f32 xv6 ← x[[x_off + 6]]
+                let f32 xv14 ← x[[x_off + 14]]
+                let f32 xv7 ← x[[x_off + 7]]
+                let f32 xv15 ← x[[x_off + 15]]
+
+                let u32 b0 ← ((xv0 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b1 ← ((xv1 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b2 ← ((xv2 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b3 ← ((xv3 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b4 ← ((xv4 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b5 ← ((xv5 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b6 ← ((xv6 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b7 ← ((xv7 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b8 ← ((xv8 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b9 ← ((xv9 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b10 ← ((xv10 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b11 ← ((xv11 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b12 ← ((xv12 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b13 ← ((xv13 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b14 ← ((xv14 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                let u32 b15 ← ((xv15 ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32
+                if (b0 ≻ 0 ∷ u32 and b0 ≺ 92274688 ∷ u32) or (b1 ≻ 0 ∷ u32 and b1 ≺ 92274688 ∷ u32) or (b2 ≻ 0 ∷ u32 and b2 ≺ 92274688 ∷ u32) or (b3 ≻ 0 ∷ u32 and b3 ≺ 92274688 ∷ u32) or (b4 ≻ 0 ∷ u32 and b4 ≺ 92274688 ∷ u32) or (b5 ≻ 0 ∷ u32 and b5 ≺ 92274688 ∷ u32) or (b6 ≻ 0 ∷ u32 and b6 ≺ 92274688 ∷ u32) or (b7 ≻ 0 ∷ u32 and b7 ≺ 92274688 ∷ u32) or (b8 ≻ 0 ∷ u32 and b8 ≺ 92274688 ∷ u32) or (b9 ≻ 0 ∷ u32 and b9 ≺ 92274688 ∷ u32) or (b10 ≻ 0 ∷ u32 and b10 ≺ 92274688 ∷ u32) or (b11 ≻ 0 ∷ u32 and b11 ≺ 92274688 ∷ u32) or (b12 ≻ 0 ∷ u32 and b12 ≺ 92274688 ∷ u32) or (b13 ≻ 0 ∷ u32 and b13 ≺ 92274688 ∷ u32) or (b14 ≻ 0 ∷ u32 and b14 ≺ 92274688 ∷ u32) or (b15 ≻ 0 ∷ u32 and b15 ≺ 92274688 ∷ u32) {
+                    need_safe ← true
+                }
+
+                g0 ← E2M1_LUT[(w0 ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv0, g0)
+                g1 ← E2M1_LUT[(w1 ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv8, g1)
+                g0 ← E2M1_LUT[((w0 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv1, g0)
+                g1 ← E2M1_LUT[((w1 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv9, g1)
+                g0 ← E2M1_LUT[((w0 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv2, g0)
+                g1 ← E2M1_LUT[((w1 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv10, g1)
+                g0 ← E2M1_LUT[((w0 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv3, g0)
+                g1 ← E2M1_LUT[((w1 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv11, g1)
+                g0 ← E2M1_LUT[((w0 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv4, g0)
+                g1 ← E2M1_LUT[((w1 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv12, g1)
+                g0 ← E2M1_LUT[((w0 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv5, g0)
+                g1 ← E2M1_LUT[((w1 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv13, g1)
+                g0 ← E2M1_LUT[((w0 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv6, g0)
+                g1 ← E2M1_LUT[((w1 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv14, g1)
+                g0 ← E2M1_LUT[((w0 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv7, g0)
+                g1 ← E2M1_LUT[((w1 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(xv15, g1)
+            }
+
+            let f32 gsum ← g0 + g1
+            let f32 scaled ← s * gsum
+            if gsum ≢ 0.0 ∷ f32 and (((scaled ↦ b32) ↦ u32) ∧ 2147483647 ∷ u32) ≺ 67108864 ∷ u32 {
+                need_safe ← true
+            }
+            acc ← s.fma(gsum, acc)
+        }
+
+        if not need_safe and acc.finite() {
+            partials[[row, part]] ← acc
+        }
+        else {
+            mut f32 safe_acc ← 0.0 ∷ f32
+            for exclusive grps_per_part let dg ↦ i32 {
+                let i32 g ← g_start + dg
+                let f32 s ← decode_ue8m0_fast(scales[[s_row + g]] ↦ u32)
+                let i32 w_base ← w_row + g * 4
+                let i32 x_base ← g * 32
+                for exclusive 4 let wi ↦ i32 {
+                    let u32 w ← weight[[w_base + wi]]
+                    let i32 j0 ← x_base + wi * 8
+                    safe_acc ← (E2M1_LUT[(w ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * s).fma(x[[j0]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * s).fma(x[[j0 + 1]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * s).fma(x[[j0 + 2]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * s).fma(x[[j0 + 3]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * s).fma(x[[j0 + 4]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * s).fma(x[[j0 + 5]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * s).fma(x[[j0 + 6]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * s).fma(x[[j0 + 7]], safe_acc)
+                }
+            }
+            partials[[row, part]] ← safe_acc
+        }
+    }
+}
+
+# Unsafe Split-K combine for MXFP4 u32 G=32 partial sums. On any non-finite sum
+# (including cross-partition cancellation after a mid-row overflow), replays
+# the full row in ascending activation order with (e2m1(q) * s).fma(x, acc).
+@ public
+kernel splitk_combine_u32_g32<size Out, size WFlat, size SFlat, size In, size KParts>(tensor<u32, [WFlat]> weight, tensor<u8, [SFlat]> scales, tensor<f32, [In]> x, tensor<f32, [Out, KParts]> partials, mut tensor<f32, [Out]> y) unsafe → void {
+    assert Out ∈ 1 … 65536 and In ∈ 32 … 131072 and (In ↦ int) % 32 ≡ 0 and KParts ∈ 1 … 256 and (SFlat ↦ int) ≡ (Out ↦ int) * ((In ↦ int) / 32) and (WFlat ↦ int) ≡ (SFlat ↦ int) * 4 and (WFlat ↦ int) ≼ 2147483647 and (Out ↦ int) * (KParts ↦ int) ≼ 2147483647 panic "splitk_combine_u32_g32: invalid geometry"
+    let i32 kp_n ← KParts ↦ i32
+    let i32 n_groups ← (In ↦ i32) / 32
+    let i32 w_cols ← n_groups * 4
+
+    for from y at [row] thread lane {
+        mut f32 s ← 0.0 ∷ f32
+
+        for exclusive kp_n let kp ↦ i32 {
+            s ← s + partials[[row, kp]]
+        }
+
+        if s.finite() {
+            y[[row]] ← s
+        }
+        else {
+            let i32 ri ← row ↦ i32
+            let i32 s_row ← ri * n_groups
+            let i32 w_row ← ri * w_cols
+            mut f32 safe_acc ← 0.0 ∷ f32
+            for exclusive n_groups let g ↦ i32 {
+                let f32 sc ← decode_ue8m0_fast(scales[[s_row + g]] ↦ u32)
+                let i32 w_base ← w_row + g * 4
+                let i32 x_base ← g * 32
+                for exclusive 4 let wi ↦ i32 {
+                    let u32 w ← weight[[w_base + wi]]
+                    let i32 j0 ← x_base + wi * 8
+                    safe_acc ← (E2M1_LUT[(w ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * sc).fma(x[[j0]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * sc).fma(x[[j0 + 1]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * sc).fma(x[[j0 + 2]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * sc).fma(x[[j0 + 3]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * sc).fma(x[[j0 + 4]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * sc).fma(x[[j0 + 5]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * sc).fma(x[[j0 + 6]], safe_acc)
+                    safe_acc ← (E2M1_LUT[((w ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * sc).fma(x[[j0 + 7]], safe_acc)
+                }
+            }
+            y[[row]] ← safe_acc
+        }
+    }
+}
+
 @ public
 kernel gather_u32<size V, size PackedD, size ScaleRows, size ScaleCols, size D>(tensor<u32, [V, PackedD]> weight, tensor<u8, [ScaleRows, ScaleCols]> scales, tensor<i32, [1]> ids, mut tensor<f32, [D]> out, i32 block_rows, i32 block_cols) → void {
     assert block_rows ∈ 1 … 4096 and block_cols ∈ 1 … 4096 and V ∈ 1 … 16777216 and D ∈ 1 … 16777216 panic "gather_u32: invalid geometry"
@@ -1431,4 +1665,166 @@ test "BlockFp4 MXFP4 group-32 Split-K, UE8M0 subnormal/NaN, scale-before-product
     mut tensor<f32, [32]> sgout ← tf32[32] {}
     bf4.gather_u32(sw32, ssc, sids, mut sgout, 1 ∷ i32, 32 ∷ i32)
     assert sgout[[0]] ≡ two_pow_m127
+}
+
+test "BlockFp4 probes, dequant_u32_g32_bits, and fast G=32 Split-K match reference and handle overflow/cancellation" {
+    let tensor<u32, [256]> dom256 ← tu32[256] {}
+    mut tensor<u32, [256]> out_ue ← tu32[256] {}
+    bf4.probe_ue8m0(dom256, mut out_ue)
+    mut wrapping<u64> h_ue ← 14695981039346656037
+    for exclusive 256 let i {
+        h_ue ← (h_ue ⊻ ((out_ue[[i]] ↦ u64) ↦ wrapping<u64>)) * 1099511628211
+    }
+    let u64 exp_ue ← 6267287025752979237
+    assert (h_ue ↦ u64) ≡ exp_ue
+
+    let tensor<u32, [16]> dom16 ← tu32[16] {}
+    mut tensor<u32, [16]> out16 ← tu32[16] {}
+    bf4.probe_e2m1(dom16, mut out16)
+    mut wrapping<u64> h16 ← 14695981039346656037
+    for exclusive 16 let i {
+        h16 ← (h16 ⊻ ((out16[[i]] ↦ u64) ↦ wrapping<u64>)) * 1099511628211
+    }
+    let u64 exp16 ← 32498360636105829
+    assert (h16 ↦ u64) ≡ exp16
+
+    # Out=4, In=64, G=32 -> WCols=8 u32, GCols=2, KParts=2
+    mut tensor<u32, [4, 8]> w32 ← tu32[4, 8] {}
+    mut tensor<u8, [4, 2]> sc ← tu8[4, 2] {}
+    mut tensor<u32, [32]> w_flat ← tu32[32] {}
+    mut tensor<u8, [8]> s_flat ← tu8[8] {}
+    mut tensor<f32, [64]> x ← tf32[64] {}
+
+    for exclusive 4 let r {
+        for exclusive 8 let c {
+            let u32 ru ← r ↦ u32 ⊥ 0 ∷ u32
+            let u32 cu ← c ↦ u32 ⊥ 0 ∷ u32
+            let wrapping<u32> x0 ← (ru ↦ wrapping<u32>) * 2654435761 + (cu ↦ wrapping<u32>) * 2246822519 + 17
+            let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+            let u32 wv ← x1 ↦ u32
+            w32[[r, c]] ← wv
+            w_flat[[r * 8 + c]] ← wv
+        }
+        for exclusive 2 let g {
+            let u8 sv ← ((124 + (r * 3 + g) % 7) ↦ u8 ⊥ 127 ∷ u8)
+            sc[[r, g]] ← sv
+            s_flat[[r * 2 + g]] ← sv
+        }
+    }
+    for exclusive 64 let j {
+        x[[j]] ← ((j * 19 + 7) % 97 - 48 ↦ f32) * 0.02 ∷ f32
+    }
+
+    mut tensor<u32, [4, 64]> rec_bits ← tu32[4, 64] {}
+    bf4.dequant_u32_g32_bits(w32, sc, mut rec_bits)
+    mut tensor<f32, [4]> y_ref ← tf32[4] {}
+    mut tensor<f32, [4, 2]> p_fast ← tf32[4, 2] {}
+    mut tensor<f32, [4]> y_fast ← tf32[4] {}
+    bf4.linear_matvec_u32(w32, sc, x, mut y_ref, 1 ∷ i32, 32 ∷ i32)
+    bf4.linear_matvec_u32_g32_part(w_flat, s_flat, x, mut p_fast)
+    bf4.splitk_combine_u32_g32(w_flat, s_flat, x, p_fast, mut y_fast)
+
+    for exclusive 4 let r {
+        assert close(y_fast[[r]], y_ref[[r]])
+        mut f32 dot ← 0.0 ∷ f32
+        for exclusive 64 let j {
+            let f32 wv ← (rec_bits[[r, j]] ↦ b32) ↦ f32
+            dot ← wv.fma(x[[j]], dot)
+        }
+        assert close(dot, y_ref[[r]])
+    }
+
+    # Independent dequant_u32_g32_bits fixture: nibble 1 (0.5) * UE8M0 129 (4.0) = 2.0 (0x40000000);
+    # nibble 8 (-0.0) * 4.0 = -0.0 (0x80000000).
+    mut tensor<u32, [1, 4]> dq_w ← tu32[1, 4] {}
+    dq_w[[0, 0]] ← 0x00000081 ∷ u32
+    mut tensor<u8, [1, 1]> dq_s ← tu8[1, 1] {}
+    dq_s[[0, 0]] ← 129 ∷ u8
+    mut tensor<u32, [1, 32]> dq_out ← tu32[1, 32] {}
+    bf4.dequant_u32_g32_bits(dq_w, dq_s, mut dq_out)
+    assert dq_out[[0, 0]] ≡ 1073741824 ∷ u32
+    assert dq_out[[0, 1]] ≡ 2147483648 ∷ u32
+
+    # Scale-before-product overflow: q=2.0 (nibble 4), s=0.5 (126), x[0]=2e38 -> 2e38.
+    mut tensor<u32, [4]> ov_w ← tu32[4] {}
+    ov_w[[0]] ← 0x00000004 ∷ u32
+    mut tensor<u8, [1]> ov_s ← tu8[1] {}
+    ov_s[[0]] ← 126 ∷ u8
+    mut tensor<f32, [32]> ov_x ← tf32[32] {}
+    ov_x[[0]] ← 2.0e38 ∷ f32
+    mut tensor<f32, [1, 1]> ov_p ← tf32[1, 1] {}
+    mut tensor<f32, [1]> ov_y ← tf32[1] {}
+    bf4.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
+    bf4.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
+    assert close(ov_y[[0]], 2.0e38 ∷ f32)
+
+    # Multi-part (In=64, KParts=2) cross-partition cancellation: w=1.0, s=1.0 (127),
+    # x[0]=-2e38 (part 0), x[32..34]=[2e38, 2e38, -2e38] (part 1 overflows) -> full-row replay returns 0.0.
+    mut tensor<u32, [8]> mp_w ← tu32[8] {}
+    for exclusive 8 let c { mp_w[[c]] ← 0x22222222 ∷ u32 }
+    mut tensor<u8, [2]> mp_s ← tu8[2] {}
+    mp_s[[0]] ← 127 ∷ u8
+    mp_s[[1]] ← 127 ∷ u8
+    mut tensor<f32, [64]> mp_x ← tf32[64] {}
+    mp_x[[0]] ← -2.0e38 ∷ f32
+    mp_x[[32]] ← 2.0e38 ∷ f32
+    mp_x[[33]] ← 2.0e38 ∷ f32
+    mp_x[[34]] ← -2.0e38 ∷ f32
+    mut tensor<f32, [1, 2]> mp_p ← tf32[1, 2] {}
+    bf4.linear_matvec_u32_g32_part(mp_w, mp_s, mp_x, mut mp_p)
+    assert not mp_p[[0, 1]].finite()
+    bf4.splitk_combine_u32_g32(mp_w, mp_s, mp_x, mp_p, mut ov_y)
+    assert close(ov_y[[0]], 0.0 ∷ f32)
+
+    # Scale-first range regressions (hoisted s*(q*x) would stay finite and disagree with (q*s)*x):
+    # (a) q=2.0 (nibble 4), UE8M0=254 (2^127), x=0.25 -> q*s = +Inf, result must be +Inf.
+    ov_w[[0]] ← 0x00000004 ∷ u32
+    ov_s[[0]] ← 254 ∷ u8
+    ov_x[[0]] ← 0.25 ∷ f32
+    bf4.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
+    bf4.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
+    assert not ov_y[[0]].finite() and ov_y[[0]] ≻ 0.0 ∷ f32
+
+    # (b) q=0.5 (nibble 1), UE8M0=254 (2^127), x=2^-149 -> (q*s)*x = 2^-23 (not 0.0).
+    let f32 min_sub ← ((1 ∷ u32) ↦ b32) ↦ f32
+    let f32 two_pow_m23 ← (((104 ∷ u32) ↦ b32) ⇐ (23 ∷ u32)) ↦ f32
+    ov_w[[0]] ← 0x00000001 ∷ u32
+    ov_s[[0]] ← 254 ∷ u8
+    ov_x[[0]] ← min_sub
+    bf4.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
+    bf4.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
+    assert ov_y[[0]] ≡ two_pow_m23
+
+    # (c) Moderate scale (UE8M0=150 -> 2^23) with subnormal x=2^-149, q=0.5 -> 2^-127 (not 0.0).
+    let f32 two_pow_m127 ← ((4194304 ∷ u32) ↦ b32) ↦ f32
+    ov_w[[0]] ← 0x00000001 ∷ u32
+    ov_s[[0]] ← 150 ∷ u8
+    ov_x[[0]] ← min_sub
+    bf4.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
+    bf4.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
+    assert ov_y[[0]] ≡ two_pow_m127
+
+    # (d) Subnormal double-rounding regression: q=1.5 (nibble 3), UE8M0=2 (2^-125),
+    # x=0x32AAAAAB -> hoisted s*(q*x) double-rounds to 0.0, scale-first (q*s)*x = 2^-149 (bits 1).
+    let f32 dbl_x ← ((0x32AAAAAB ∷ u32) ↦ b32) ↦ f32
+    ov_w[[0]] ← 0x00000003 ∷ u32
+    ov_s[[0]] ← 2 ∷ u8
+    ov_x[[0]] ← dbl_x
+    bf4.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
+    bf4.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
+    assert ((ov_y[[0]] ↦ b32) ↦ u32) ≡ 1 ∷ u32
+
+    # UE8M0 subnormal (0 -> 2^-127) and NaN (255 -> NaN).
+    let f32 two_pow_127 ← (((254 ∷ u32) ↦ b32) ⇐ (23 ∷ u32)) ↦ f32
+    ov_w[[0]] ← 0x00000002 ∷ u32
+    ov_s[[0]] ← 0 ∷ u8
+    ov_x[[0]] ← two_pow_127
+    bf4.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
+    bf4.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
+    assert ov_y[[0]] ≡ 1.0 ∷ f32
+
+    ov_s[[0]] ← 255 ∷ u8
+    bf4.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
+    bf4.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
+    assert ov_y[[0]] ≢ ov_y[[0]]
 }
