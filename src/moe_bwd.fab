@@ -1,0 +1,514 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic sigmoid-gated top-2 routed Mixture-of-Experts (MoE) forward,
+# backward, and loss-free load-balancing bias update kernels (DeepSeek-V3 /
+# Inkling style), admitted on Cranelift CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:moe_bwd" let moe
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# Forward pass:
+#   r[t, e]      = sum_d X[t, d] * W_router[d, e]
+#   s[t, e]      = sigmoid(r[t, e])
+#   (i0, i1)     = argtop2_e(s[t, e] + bias[e])   (tie-break: lower expert id)
+#   w_k[t]       = s[t, i_k[t]] / (s[t, i0[t]] + s[t, i1[t]])
+#   count[e]     = #{ t : i0[t] == e or i1[t] == e }
+#   bias_next[e] = bias[e] + gamma * sign(target_load - count[e])
+#   g[t, k, f]   = sum_d X[t, d] * W_gate[i_k[t], d, f]
+#   u[t, k, f]   = sum_d X[t, d] * W_up[i_k[t], d, f]
+#   o[t, k, d]   = sum_f (silu(g[t, k, f]) * u[t, k, f]) * W_down[i_k[t], f, d]
+#
+# Backward pass computes exact gradients for X, W_router, W_gate, W_up, and
+# W_down with exact zero gradient on unselected experts and detached bias.
+
+# Router logits `logits[t, e] = sum_d x[t, d] * wr[d, e]`.
+@ public
+kernel router_logits<size T, size D, size E>(tensor<f32, [T, D]> x, tensor<f32, [D, E]> wr, mut tensor<f32, [T, E]> logits) → void {
+    for from logits at [t, e] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive D let d {
+            acc ← acc + x[[t, d]] * wr[[d, e]]
+        }
+
+        logits[[t, e]] ← acc
+    }
+}
+
+# Sigmoid top-2 selection using `bias` for selection only; returns unbiased
+# normalized weights `w0`, `w1` over the two selected experts `idx0`, `idx1`.
+@ public
+kernel router_top2<size T, size E>(tensor<f32, [T, E]> logits, tensor<f32, [E]> bias, mut tensor<i32, [T]> idx0, mut tensor<i32, [T]> idx1, mut tensor<f32, [T]> w0, mut tensor<f32, [T]> w1) → void {
+    for from idx0 at [t] thread lane {
+        mut i32 b0 ← -1
+        mut i32 b1 ← -1
+        mut f32 v0 ← -1.0 ∷ f32 / 0.0 ∷ f32
+        mut f32 v1 ← -1.0 ∷ f32 / 0.0 ∷ f32
+        mut f32 s0 ← 0.0 ∷ f32
+        mut f32 s1 ← 0.0 ∷ f32
+
+        for exclusive E let e {
+            let f32 sig ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-logits[[t, e]]).exp())
+            let f32 sel ← sig + bias[[e]]
+            let i32 ei ← e ↦ i32
+
+            if b0 ≺ 0 or sel ≻ v0 {
+                v1 ← v0
+                b1 ← b0
+                s1 ← s0
+                v0 ← sel
+                b0 ← ei
+                s0 ← sig
+            }
+            elif b1 ≺ 0 or sel ≻ v1 {
+                v1 ← sel
+                b1 ← ei
+                s1 ← sig
+            }
+        }
+
+        let f32 z ← s0 + s1
+        idx0[[t]] ← b0
+        idx1[[t]] ← b1
+        w0[[t]] ← s0 / z
+        w1[[t]] ← s1 / z
+    }
+}
+
+# Loss-free load-balancing expert count and bias update:
+#   bias_next[e] = bias[e] + gamma * sign(target_load - counts[e]).
+@ public
+kernel update_bias_top2<size T, size E>(tensor<i32, [T]> idx0, tensor<i32, [T]> idx1, tensor<f32, [E]> bias, i32 target_load, f32 gamma, mut tensor<i32, [E]> counts, mut tensor<f32, [E]> bias_next) → void {
+    for from counts at [e] thread lane {
+        let i32 ei ← e ↦ i32
+        mut i32 c ← 0
+
+        for exclusive T let t {
+            if idx0[[t]] ≡ ei {
+                c ← c + 1
+            }
+
+            if idx1[[t]] ≡ ei {
+                c ← c + 1
+            }
+        }
+
+        counts[[e]] ← c
+
+        if c ≺ target_load {
+            bias_next[[e]] ← bias[[e]] + gamma
+        }
+        elif c ≻ target_load {
+            bias_next[[e]] ← bias[[e]] - gamma
+        }
+        else {
+            bias_next[[e]] ← bias[[e]]
+        }
+    }
+}
+
+# Routed per-expert SwiGLU gate and up projections over the active top-2 slots.
+@ public
+kernel routed_gate_up_top2<size T, size D, size E, size F>(tensor<f32, [T, D]> x, tensor<f32, [E, D, F]> wg, tensor<f32, [E, D, F]> wu, tensor<i32, [T]> idx0, tensor<i32, [T]> idx1, mut tensor<f32, [T, 2, F]> g_act, mut tensor<f32, [T, 2, F]> u_act) → void {
+    for from g_act at [t, k, f] thread lane {
+        let i32 target ← (k ↦ i32) ≡ 0 ✓ idx0[[t]] ✗ idx1[[t]]
+        mut f32 acc_g ← 0.0 ∷ f32
+        mut f32 acc_u ← 0.0 ∷ f32
+
+        for exclusive E let e {
+            if (e ↦ i32) ≡ target {
+                for exclusive D let d {
+                    let f32 xv ← x[[t, d]]
+                    acc_g ← acc_g + xv * wg[[e, d, f]]
+                    acc_u ← acc_u + xv * wu[[e, d, f]]
+                }
+            }
+        }
+
+        g_act[[t, k, f]] ← acc_g
+        u_act[[t, k, f]] ← acc_u
+    }
+}
+
+# Routed per-expert SwiGLU activation + down projection over the active top-2 slots.
+@ public
+kernel routed_down_top2<size T, size D, size E, size F>(tensor<f32, [T, 2, F]> g_act, tensor<f32, [T, 2, F]> u_act, tensor<f32, [E, F, D]> wd, tensor<i32, [T]> idx0, tensor<i32, [T]> idx1, mut tensor<f32, [T, 2, D]> o_act) → void {
+    for from o_act at [t, k, d] thread lane {
+        let i32 target ← (k ↦ i32) ≡ 0 ✓ idx0[[t]] ✗ idx1[[t]]
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive E let e {
+            if (e ↦ i32) ≡ target {
+                for exclusive F let f {
+                    let f32 gv ← g_act[[t, k, f]]
+                    let f32 hv ← gv / (1.0 ∷ f32 + (-gv).exp()) * u_act[[t, k, f]]
+                    acc ← acc + hv * wd[[e, f, d]]
+                }
+            }
+        }
+
+        o_act[[t, k, d]] ← acc
+    }
+}
+
+# Combines active slot outputs into `y[t, d] = w0[t] * o[t, 0, d] + w1[t] * o[t, 1, d]`.
+@ public
+kernel routed_combine_top2<size T, size D>(tensor<f32, [T, 2, D]> o_act, tensor<f32, [T]> w0, tensor<f32, [T]> w1, mut tensor<f32, [T, D]> y) → void {
+    for from y at [t, d] thread lane {
+        y[[t, d]] ← w0[[t]] * o_act[[t, 0, d]] + w1[[t]] * o_act[[t, 1, d]]
+    }
+}
+
+# Upstream gradient wrt normalized routing weights `dw_k[t] = sum_d dy[t, d] * o[t, k, d]`.
+@ public
+kernel routed_dw_top2<size T, size D>(tensor<f32, [T, 2, D]> o_act, tensor<f32, [T, D]> dy, mut tensor<f32, [T]> dw0, mut tensor<f32, [T]> dw1) → void {
+    for from dw0 at [t] thread lane {
+        mut f32 a0 ← 0.0 ∷ f32
+        mut f32 a1 ← 0.0 ∷ f32
+
+        for exclusive D let d {
+            let f32 g ← dy[[t, d]]
+            a0 ← a0 + g * o_act[[t, 0, d]]
+            a1 ← a1 + g * o_act[[t, 1, d]]
+        }
+
+        dw0[[t]] ← a0
+        dw1[[t]] ← a1
+    }
+}
+
+# Router logit gradient `dr[t, e]` through normalized unbiased sigmoid weights
+# (exact zero for unselected experts; bias receives no gradient).
+@ public
+kernel router_bwd_dr_top2<size T, size E>(tensor<f32, [T, E]> logits, tensor<i32, [T]> idx0, tensor<i32, [T]> idx1, tensor<f32, [T]> w0, tensor<f32, [T]> w1, tensor<f32, [T]> dw0, tensor<f32, [T]> dw1, mut tensor<f32, [T, E]> dr) → void {
+    for from dr at [t, e] thread lane {
+        let i32 ei ← e ↦ i32
+        let i32 i0 ← idx0[[t]]
+        let i32 i1 ← idx1[[t]]
+
+        if ei ≡ i0 or ei ≡ i1 {
+            mut f32 s0 ← 0.0 ∷ f32
+            mut f32 s1 ← 0.0 ∷ f32
+
+            for exclusive E let j {
+                let i32 ji ← j ↦ i32
+
+                if ji ≡ i0 {
+                    s0 ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-logits[[t, j]]).exp())
+                }
+
+                if ji ≡ i1 {
+                    s1 ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-logits[[t, j]]).exp())
+                }
+            }
+
+            let f32 z ← s0 + s1
+            let f32 dot_w ← dw0[[t]] * w0[[t]] + dw1[[t]] * w1[[t]]
+            let f32 dw_sel ← ei ≡ i0 ✓ dw0[[t]] ✗ dw1[[t]]
+            let f32 s_sel ← ei ≡ i0 ✓ s0 ✗ s1
+            let f32 ds ← (dw_sel - dot_w) / z
+            dr[[t, e]] ← ds * s_sel * (1.0 ∷ f32 - s_sel)
+        }
+        else {
+            dr[[t, e]] ← 0.0 ∷ f32
+        }
+    }
+}
+
+# Router weight gradient `dw_router[d, e] = sum_t x[t, d] * dr[t, e]`.
+@ public
+kernel router_bwd_dw<size T, size D, size E>(tensor<f32, [T, D]> x, tensor<f32, [T, E]> dr, mut tensor<f32, [D, E]> dw_router) → void {
+    for from dw_router at [d, e] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive T let t {
+            acc ← acc + x[[t, d]] * dr[[t, e]]
+        }
+
+        dw_router[[d, e]] ← acc
+    }
+}
+
+# Per-slot SwiGLU activation backward producing `dg_act` and `du_act`.
+@ public
+kernel routed_bwd_dg_du_top2<size T, size D, size E, size F>(tensor<f32, [T, 2, F]> g_act, tensor<f32, [T, 2, F]> u_act, tensor<f32, [E, F, D]> wd, tensor<i32, [T]> idx0, tensor<i32, [T]> idx1, tensor<f32, [T]> w0, tensor<f32, [T]> w1, tensor<f32, [T, D]> dy, mut tensor<f32, [T, 2, F]> dg_act, mut tensor<f32, [T, 2, F]> du_act) → void {
+    for from dg_act at [t, k, f] thread lane {
+        let i32 ki ← k ↦ i32
+        let i32 target ← ki ≡ 0 ✓ idx0[[t]] ✗ idx1[[t]]
+        let f32 wk ← ki ≡ 0 ✓ w0[[t]] ✗ w1[[t]]
+        mut f32 dh ← 0.0 ∷ f32
+
+        for exclusive E let e {
+            if (e ↦ i32) ≡ target {
+                for exclusive D let d {
+                    dh ← dh + dy[[t, d]] * wd[[e, f, d]]
+                }
+            }
+        }
+
+        dh ← dh * wk
+        let f32 gv ← g_act[[t, k, f]]
+        let f32 uv ← u_act[[t, k, f]]
+        let f32 sig ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-gv).exp())
+        dg_act[[t, k, f]] ← dh * uv * sig * (1.0 ∷ f32 + gv * (1.0 ∷ f32 - sig))
+        du_act[[t, k, f]] ← dh * gv * sig
+    }
+}
+
+# Total input gradient `dx = dX_router + dX_expert` across both selected slots.
+@ public
+kernel routed_bwd_dx_top2<size T, size D, size E, size F>(tensor<f32, [T, 2, F]> dg_act, tensor<f32, [T, 2, F]> du_act, tensor<f32, [E, D, F]> wg, tensor<f32, [E, D, F]> wu, tensor<f32, [T, E]> dr, tensor<f32, [D, E]> wr, tensor<i32, [T]> idx0, tensor<i32, [T]> idx1, mut tensor<f32, [T, D]> dx) → void {
+    for from dx at [t, d] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive E let e {
+            acc ← acc + dr[[t, e]] * wr[[d, e]]
+        }
+
+        let i32 i0 ← idx0[[t]]
+        let i32 i1 ← idx1[[t]]
+
+        for exclusive E let e {
+            let i32 ei ← e ↦ i32
+
+            if ei ≡ i0 {
+                for exclusive F let f {
+                    acc ← acc + dg_act[[t, 0, f]] * wg[[e, d, f]] + du_act[[t, 0, f]] * wu[[e, d, f]]
+                }
+            }
+
+            if ei ≡ i1 {
+                for exclusive F let f {
+                    acc ← acc + dg_act[[t, 1, f]] * wg[[e, d, f]] + du_act[[t, 1, f]] * wu[[e, d, f]]
+                }
+            }
+        }
+
+        dx[[t, d]] ← acc
+    }
+}
+
+# Per-expert down-projection weight gradient (skips unselected experts for exact 0.0).
+@ public
+kernel routed_bwd_dw_down_top2<size T, size D, size E, size F>(tensor<f32, [T, 2, F]> g_act, tensor<f32, [T, 2, F]> u_act, tensor<f32, [T, D]> dy, tensor<i32, [T]> idx0, tensor<i32, [T]> idx1, tensor<f32, [T]> w0, tensor<f32, [T]> w1, tensor<i32, [E]> counts, mut tensor<f32, [E, F, D]> dw_down) → void {
+    for from dw_down at [e, f, d] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        if counts[[e]] ≻ 0 {
+            let i32 ei ← e ↦ i32
+
+            for exclusive T let t {
+                if idx0[[t]] ≡ ei {
+                    let f32 gv ← g_act[[t, 0, f]]
+                    let f32 hv ← gv / (1.0 ∷ f32 + (-gv).exp()) * u_act[[t, 0, f]]
+                    acc ← acc + hv * (w0[[t]] * dy[[t, d]])
+                }
+
+                if idx1[[t]] ≡ ei {
+                    let f32 gv ← g_act[[t, 1, f]]
+                    let f32 hv ← gv / (1.0 ∷ f32 + (-gv).exp()) * u_act[[t, 1, f]]
+                    acc ← acc + hv * (w1[[t]] * dy[[t, d]])
+                }
+            }
+        }
+
+        dw_down[[e, f, d]] ← acc
+    }
+}
+
+# Per-expert gate and up weight gradients (skips unselected experts for exact 0.0).
+@ public
+kernel routed_bwd_dw_gate_up_top2<size T, size D, size E, size F>(tensor<f32, [T, D]> x, tensor<f32, [T, 2, F]> dg_act, tensor<f32, [T, 2, F]> du_act, tensor<i32, [T]> idx0, tensor<i32, [T]> idx1, tensor<i32, [E]> counts, mut tensor<f32, [E, D, F]> dw_gate, mut tensor<f32, [E, D, F]> dw_up) → void {
+    for from dw_gate at [e, d, f] thread lane {
+        mut f32 acc_g ← 0.0 ∷ f32
+        mut f32 acc_u ← 0.0 ∷ f32
+
+        if counts[[e]] ≻ 0 {
+            let i32 ei ← e ↦ i32
+
+            for exclusive T let t {
+                if idx0[[t]] ≡ ei {
+                    let f32 xv ← x[[t, d]]
+                    acc_g ← acc_g + xv * dg_act[[t, 0, f]]
+                    acc_u ← acc_u + xv * du_act[[t, 0, f]]
+                }
+
+                if idx1[[t]] ≡ ei {
+                    let f32 xv ← x[[t, d]]
+                    acc_g ← acc_g + xv * dg_act[[t, 1, f]]
+                    acc_u ← acc_u + xv * du_act[[t, 1, f]]
+                }
+            }
+        }
+
+        dw_gate[[e, d, f]] ← acc_g
+        dw_up[[e, d, f]] ← acc_u
+    }
+}
+
++++ faber test
+import from "gradus:moe_bwd" let moe
+
+fn close(f64 a, f64 b, f64 tol) → bool {
+    return (a - b).abs() ≼ tol
+}
+
+fn ref_loss(tensor<f32, [6, 8]> x, tensor<f32, [8, 4]> wr, tensor<f32, [4]> bias, tensor<f32, [4, 8, 6]> wg, tensor<f32, [4, 8, 6]> wu, tensor<f32, [4, 6, 8]> wd, tensor<f32, [6, 8]> dy) → f64 {
+    mut tensor<f32, [6, 4]> logits ← tf32[6, 4] {}
+    mut tensor<i32, [6]> idx0 ← ti32[6] {}
+    mut tensor<i32, [6]> idx1 ← ti32[6] {}
+    mut tensor<f32, [6]> w0 ← tf32[6] {}
+    mut tensor<f32, [6]> w1 ← tf32[6] {}
+    mut tensor<f32, [6, 2, 6]> g_act ← tf32[6, 2, 6] {}
+    mut tensor<f32, [6, 2, 6]> u_act ← tf32[6, 2, 6] {}
+    mut tensor<f32, [6, 2, 8]> o_act ← tf32[6, 2, 8] {}
+    mut tensor<f32, [6, 8]> y ← tf32[6, 8] {}
+
+    moe.router_logits(x, wr, mut logits)
+    moe.router_top2(logits, bias, mut idx0, mut idx1, mut w0, mut w1)
+    moe.routed_gate_up_top2(x, wg, wu, idx0, idx1, mut g_act, mut u_act)
+    moe.routed_down_top2(g_act, u_act, wd, idx0, idx1, mut o_act)
+    moe.routed_combine_top2(o_act, w0, w1, mut y)
+
+    mut f64 total ← 0.0
+
+    for exclusive 6 let t {
+        for exclusive 8 let d {
+            total ← total + (y[[t, d]] ↦ f64) * (dy[[t, d]] ↦ f64)
+        }
+    }
+
+    return total
+}
+
+test "moe_bwd top-2 forward, backward, unselected zeroing, and loss-free bias update match finite differences" {
+    mut tensor<f32, [6, 8]> x ← tf32[6, 8] {}
+    mut tensor<f32, [8, 4]> wr ← tf32[8, 4] {}
+    mut tensor<f32, [4]> bias ← tf32[4] {}
+    mut tensor<f32, [4, 8, 6]> wg ← tf32[4, 8, 6] {}
+    mut tensor<f32, [4, 8, 6]> wu ← tf32[4, 8, 6] {}
+    mut tensor<f32, [4, 6, 8]> wd ← tf32[4, 6, 8] {}
+    mut tensor<f32, [6, 8]> dy ← tf32[6, 8] {}
+
+    # Expert 3 gets strongly negative bias so it stays unselected across all 6 tokens.
+    bias[[0]] ← 0.05 ∷ f32
+    bias[[1]] ← -0.02 ∷ f32
+    bias[[2]] ← 0.03 ∷ f32
+    bias[[3]] ← -0.80 ∷ f32
+
+    for exclusive 6 let t {
+        for exclusive 8 let d {
+            x[[t, d]] ← (((t * 7 + d * 3 + 1) % 11 - 5) ↦ f32) * 0.1 ∷ f32
+            dy[[t, d]] ← (((t * 5 + d * 11 + 2) % 9 - 4) ↦ f32) * 0.1 ∷ f32
+        }
+    }
+
+    for exclusive 8 let d {
+        for exclusive 4 let e {
+            wr[[d, e]] ← (((d * 5 + e * 7 + 3) % 13 - 6) ↦ f32) * 0.05 ∷ f32
+        }
+    }
+
+    for exclusive 4 let e {
+        for exclusive 8 let d {
+            for exclusive 6 let f {
+                wg[[e, d, f]] ← (((e * 17 + d * 7 + f * 3 + 1) % 11 - 5) ↦ f32) * 0.08 ∷ f32
+                wu[[e, d, f]] ← (((e * 13 + d * 5 + f * 11 + 2) % 9 - 4) ↦ f32) * 0.08 ∷ f32
+                wd[[e, f, d]] ← (((e * 19 + f * 3 + d * 7 + 3) % 13 - 6) ↦ f32) * 0.06 ∷ f32
+            }
+        }
+    }
+
+    mut tensor<f32, [6, 4]> logits ← tf32[6, 4] {}
+    mut tensor<i32, [6]> idx0 ← ti32[6] {}
+    mut tensor<i32, [6]> idx1 ← ti32[6] {}
+    mut tensor<f32, [6]> w0 ← tf32[6] {}
+    mut tensor<f32, [6]> w1 ← tf32[6] {}
+    mut tensor<i32, [4]> counts ← ti32[4] {}
+    mut tensor<f32, [4]> bias_next ← tf32[4] {}
+    mut tensor<f32, [6, 2, 6]> g_act ← tf32[6, 2, 6] {}
+    mut tensor<f32, [6, 2, 6]> u_act ← tf32[6, 2, 6] {}
+    mut tensor<f32, [6, 2, 8]> o_act ← tf32[6, 2, 8] {}
+    mut tensor<f32, [6]> dw0 ← tf32[6] {}
+    mut tensor<f32, [6]> dw1 ← tf32[6] {}
+    mut tensor<f32, [6, 4]> dr ← tf32[6, 4] {}
+    mut tensor<f32, [8, 4]> dw_router ← tf32[8, 4] {}
+    mut tensor<f32, [6, 2, 6]> dg_act ← tf32[6, 2, 6] {}
+    mut tensor<f32, [6, 2, 6]> du_act ← tf32[6, 2, 6] {}
+    mut tensor<f32, [6, 8]> dx ← tf32[6, 8] {}
+    mut tensor<f32, [4, 8, 6]> dw_gate ← tf32[4, 8, 6] {}
+    mut tensor<f32, [4, 8, 6]> dw_up ← tf32[4, 8, 6] {}
+    mut tensor<f32, [4, 6, 8]> dw_down ← tf32[4, 6, 8] {}
+
+    moe.router_logits(x, wr, mut logits)
+    moe.router_top2(logits, bias, mut idx0, mut idx1, mut w0, mut w1)
+    moe.update_bias_top2(idx0, idx1, bias, 3, 0.002 ∷ f32, mut counts, mut bias_next)
+    moe.routed_gate_up_top2(x, wg, wu, idx0, idx1, mut g_act, mut u_act)
+    moe.routed_down_top2(g_act, u_act, wd, idx0, idx1, mut o_act)
+    moe.routed_dw_top2(o_act, dy, mut dw0, mut dw1)
+    moe.router_bwd_dr_top2(logits, idx0, idx1, w0, w1, dw0, dw1, mut dr)
+    moe.router_bwd_dw(x, dr, mut dw_router)
+    moe.routed_bwd_dg_du_top2(g_act, u_act, wd, idx0, idx1, w0, w1, dy, mut dg_act, mut du_act)
+    moe.routed_bwd_dx_top2(dg_act, du_act, wg, wu, dr, wr, idx0, idx1, mut dx)
+    moe.routed_bwd_dw_down_top2(g_act, u_act, dy, idx0, idx1, w0, w1, counts, mut dw_down)
+    moe.routed_bwd_dw_gate_up_top2(x, dg_act, du_act, idx0, idx1, counts, mut dw_gate, mut dw_up)
+
+    # Expert 3 must be unselected with exact zero gradients and +gamma bias bump.
+    assert counts[[3]] ≡ 0
+    assert close(bias_next[[3]] ↦ f64, (bias[[3]] ↦ f64) + 0.002, 1.0e-6)
+
+    for exclusive 8 let d {
+        for exclusive 6 let f {
+            assert dw_gate[[3, d, f]] ≡ 0.0 ∷ f32
+            assert dw_up[[3, d, f]] ≡ 0.0 ∷ f32
+            assert dw_down[[3, f, d]] ≡ 0.0 ∷ f32
+        }
+    }
+
+    # Finite-difference checks across x, wr, wg, wu, wd.
+    let f32 h ← 1.0e-3 ∷ f32
+    let f64 inv2h ← 1.0 / (2.0 * (h ↦ f64))
+
+    let f32 ox ← x[[2, 3]]
+    x[[2, 3]] ← ox + h
+    let f64 lp_x ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    x[[2, 3]] ← ox - h
+    let f64 lm_x ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    x[[2, 3]] ← ox
+    assert close(dx[[2, 3]] ↦ f64, (lp_x - lm_x) * inv2h, 5.0e-4)
+
+    let i32 e0 ← idx0[[2]]
+    let f32 owr ← wr[[3, e0]]
+    wr[[3, e0]] ← owr + h
+    let f64 lp_wr ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    wr[[3, e0]] ← owr - h
+    let f64 lm_wr ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    wr[[3, e0]] ← owr
+    assert close(dw_router[[3, e0]] ↦ f64, (lp_wr - lm_wr) * inv2h, 5.0e-4)
+
+    let f32 owg ← wg[[e0, 3, 2]]
+    wg[[e0, 3, 2]] ← owg + h
+    let f64 lp_wg ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    wg[[e0, 3, 2]] ← owg - h
+    let f64 lm_wg ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    wg[[e0, 3, 2]] ← owg
+    assert close(dw_gate[[e0, 3, 2]] ↦ f64, (lp_wg - lm_wg) * inv2h, 5.0e-4)
+
+    let f32 owu ← wu[[e0, 3, 2]]
+    wu[[e0, 3, 2]] ← owu + h
+    let f64 lp_wu ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    wu[[e0, 3, 2]] ← owu - h
+    let f64 lm_wu ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    wu[[e0, 3, 2]] ← owu
+    assert close(dw_up[[e0, 3, 2]] ↦ f64, (lp_wu - lm_wu) * inv2h, 5.0e-4)
+
+    let f32 owd ← wd[[e0, 2, 3]]
+    wd[[e0, 2, 3]] ← owd + h
+    let f64 lp_wd ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    wd[[e0, 2, 3]] ← owd - h
+    let f64 lm_wd ← ref_loss(x, wr, bias, wg, wu, wd, dy)
+    wd[[e0, 2, 3]] ← owd
+    assert close(dw_down[[e0, 2, 3]] ↦ f64, (lp_wd - lm_wd) * inv2h, 5.0e-4)
+}

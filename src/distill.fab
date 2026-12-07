@@ -1,0 +1,410 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic token-chunked masked cross-entropy + KL distillation kernels,
+# admitted on Cranelift CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:distill" let distill
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# Computes per-chunk masked loss and gradients without materializing full `[T, V]`
+# logits, keeping peak logit storage at `[B, V]`:
+#
+#   L = (1 / N_valid) * sum_{t valid} [
+#         alpha * CE(z_s[t], y[t])
+#       + (1 - alpha) * KL(softmax(z_t[t] / tau) || softmax(z_s[t] / tau))
+#       ]
+#
+# Keeping `(row_max, shifted_logsum)` separate inside the stats kernels preserves
+# shift invariance even for large constant logit offsets.
+
+@ public
+kernel zero_1d<size N>(mut tensor<f32, [N]> dst) → void {
+    for from dst at [i] thread lane {
+        dst[[i]] ← 0.0 ∷ f32
+    }
+}
+
+@ public
+kernel zero_2d<size R, size C>(mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← 0.0 ∷ f32
+    }
+}
+
+# Slice contiguous token chunk `chunk_id` of height `B` from `[T, D]` into `[B, D]`.
+@ public
+kernel slice_rows_2d<size T, size B, size D>(tensor<f32, [T, D]> src, mut tensor<f32, [B, D]> dst, i32 chunk_id) → void {
+    let i32 b_len ← B ↦ i32 ⊥ 0
+    let i32 base ← chunk_id * b_len
+
+    for from dst at [b, d] thread lane {
+        let i32 row_t ← base + b
+
+        if row_t ≽ 0 and row_t ≺ T {
+            dst[[b, d]] ← src[[row_t, d]]
+        }
+        else {
+            dst[[b, d]] ← 0.0 ∷ f32
+        }
+    }
+}
+
+# Project chunk hidden states `[B, D]` against LM head `[D, V]` into `[B, V]` logits.
+@ public
+kernel project_chunk<size B, size D, size V>(tensor<f32, [B, D]> hc, tensor<f32, [D, V]> w, mut tensor<f32, [B, V]> z) → void {
+    z ⇇ hc ⋅ w
+}
+
+# Per-chunk shift-invariant logsumexp stats and masked CE + KL distillation loss.
+# Masked rows (`mask[row_t] <= 0.0`) or out-of-range `row_t` emit exact `0.0`.
+@ public
+kernel chunk_ce_kl_stats<size T, size B, size V>(tensor<f32, [B, V]> zs, tensor<f32, [B, V]> zt, tensor<i32, [T]> tg, tensor<f32, [T]> mask, mut tensor<f32, [B]> max_s, mut tensor<f32, [B]> lse_s, mut tensor<f32, [B]> max_st, mut tensor<f32, [B]> lse_st, mut tensor<f32, [B]> max_tt, mut tensor<f32, [B]> lse_tt, mut tensor<f32, [B]> chunk_loss, i32 chunk_id, f32 alpha, f32 inv_tau, f32 inv_valid) → void {
+    let i32 b_len ← B ↦ i32 ⊥ 0
+    let i32 base ← chunk_id * b_len
+
+    for from lse_s at [b] thread lane {
+        let i32 row_t ← base + b
+        mut f32 m_val ← 0.0 ∷ f32
+
+        if row_t ≽ 0 and row_t ≺ T {
+            m_val ← mask[[row_t]]
+        }
+
+        if m_val ≼ 0.0 ∷ f32 {
+            max_s[[b]] ← 0.0 ∷ f32
+            lse_s[[b]] ← 0.0 ∷ f32
+            max_st[[b]] ← 0.0 ∷ f32
+            lse_st[[b]] ← 0.0 ∷ f32
+            max_tt[[b]] ← 0.0 ∷ f32
+            lse_tt[[b]] ← 0.0 ∷ f32
+            chunk_loss[[b]] ← 0.0 ∷ f32
+        }
+        else {
+            mut f32 ms ← zs[[b, 0]]
+            mut f32 mst ← zs[[b, 0]] * inv_tau
+            mut f32 mtt ← zt[[b, 0]] * inv_tau
+
+            for exclusive V let v {
+                let f32 sv ← zs[[b, v]]
+                let f32 stv ← sv * inv_tau
+                let f32 ttv ← zt[[b, v]] * inv_tau
+
+                if sv ≻ ms {
+                    ms ← sv
+                }
+
+                if stv ≻ mst {
+                    mst ← stv
+                }
+
+                if ttv ≻ mtt {
+                    mtt ← ttv
+                }
+            }
+
+            mut f32 ss ← 0.0 ∷ f32
+            mut f32 sst ← 0.0 ∷ f32
+            mut f32 stt ← 0.0 ∷ f32
+
+            for exclusive V let v {
+                ss ← ss + (zs[[b, v]] - ms).exp()
+                sst ← sst + (zs[[b, v]] * inv_tau - mst).exp()
+                stt ← stt + (zt[[b, v]] * inv_tau - mtt).exp()
+            }
+
+            let f32 ls ← ss.ln()
+            let f32 lst ← sst.ln()
+            let f32 ltt ← stt.ln()
+            max_s[[b]] ← ms
+            lse_s[[b]] ← ls
+            max_st[[b]] ← mst
+            lse_st[[b]] ← lst
+            max_tt[[b]] ← mtt
+            lse_tt[[b]] ← ltt
+
+            mut f32 ce ← 0.0 ∷ f32
+
+            if row_t ≽ 0 and row_t ≺ T {
+                let i32 tv ← tg[[row_t]]
+
+                if tv ≽ 0 and tv ≺ V {
+                    ce ← ms - zs[[b, tv]] + ls
+                }
+            }
+
+            mut f32 kl ← 0.0 ∷ f32
+
+            for exclusive V let v {
+                let f32 log_pt ← zt[[b, v]] * inv_tau - mtt - ltt
+                let f32 log_qs ← zs[[b, v]] * inv_tau - mst - lst
+                kl ← kl + log_pt.exp() * (log_pt - log_qs)
+            }
+
+            chunk_loss[[b]] ← (alpha * ce + (1.0 ∷ f32 - alpha) * kl) * inv_valid
+        }
+    }
+}
+
+# Scatter chunk scalar vector `[B]` into `[T]` at offset `chunk_id * B`, preserving other rows.
+@ public
+kernel scatter_rows_1d<size T, size B>(tensor<f32, [B]> chunk_v, mut tensor<f32, [T]> full_v, i32 chunk_id) → void {
+    let i32 b_len ← B ↦ i32 ⊥ 0
+    let i32 offset ← chunk_id * b_len
+
+    for from full_v at [t] thread lane let cur {
+        let i32 loc ← t - offset
+
+        if loc ≽ 0 and loc ≺ B {
+            full_v[[t]] ← chunk_v[[loc]]
+        }
+        else {
+            full_v[[t]] ← cur
+        }
+    }
+}
+
+# Shift-invariant student logit gradient for masked CE + KL distillation:
+#   dz[b, v] = (alpha * (ps - 1[v == y]) + (1 - alpha) * inv_tau * (qs - pt)) * inv_valid
+@ public
+kernel chunk_ce_kl_dlogits<size T, size B, size V>(tensor<f32, [B, V]> zs, tensor<f32, [B, V]> zt, tensor<i32, [T]> tg, tensor<f32, [T]> mask, tensor<f32, [B]> max_s, tensor<f32, [B]> lse_s, tensor<f32, [B]> max_st, tensor<f32, [B]> lse_st, tensor<f32, [B]> max_tt, tensor<f32, [B]> lse_tt, mut tensor<f32, [B, V]> dz, i32 chunk_id, f32 alpha, f32 inv_tau, f32 inv_valid) → void {
+    let i32 b_len ← B ↦ i32 ⊥ 0
+    let i32 base ← chunk_id * b_len
+
+    for from dz at [b, v] thread lane {
+        let i32 row_t ← base + b
+        mut f32 m_val ← 0.0 ∷ f32
+        mut i32 tok ← -1
+
+        if row_t ≽ 0 and row_t ≺ T {
+            m_val ← mask[[row_t]]
+            tok ← tg[[row_t]]
+        }
+
+        if m_val ≼ 0.0 ∷ f32 {
+            dz[[b, v]] ← 0.0 ∷ f32
+        }
+        else {
+            mut f32 ce_grad ← 0.0 ∷ f32
+
+            if tok ≽ 0 and tok ≺ V {
+                let f32 ps ← (zs[[b, v]] - max_s[[b]] - lse_s[[b]]).exp()
+                mut f32 hit ← 0.0 ∷ f32
+
+                if v ≅ tok {
+                    hit ← 1.0 ∷ f32
+                }
+
+                ce_grad ← alpha * (ps - hit)
+            }
+
+            let f32 qs ← (zs[[b, v]] * inv_tau - max_st[[b]] - lse_st[[b]]).exp()
+            let f32 pt ← (zt[[b, v]] * inv_tau - max_tt[[b]] - lse_tt[[b]]).exp()
+            dz[[b, v]] ← (ce_grad + (1.0 ∷ f32 - alpha) * inv_tau * (qs - pt)) * inv_valid
+        }
+    }
+}
+
+# Backprop chunk logit gradient through LM head: `dhc[b, d] = sum_v dz[b, v] * w[d, v]`.
+@ public
+kernel chunk_dh_proj<size B, size D, size V>(tensor<f32, [B, V]> dz, tensor<f32, [D, V]> w, mut tensor<f32, [B, D]> dhc) → void {
+    for from dhc at [b, d] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive V let v {
+            acc ← acc + dz[[b, v]] * w[[d, v]]
+        }
+
+        dhc[[b, d]] ← acc
+    }
+}
+
+# Scatter chunk hidden gradient `[B, D]` into `[T, D]` at offset `chunk_id * B`.
+@ public
+kernel scatter_rows_2d<size T, size B, size D>(tensor<f32, [B, D]> chunk_h, mut tensor<f32, [T, D]> full_h, i32 chunk_id) → void {
+    let i32 b_len ← B ↦ i32 ⊥ 0
+    let i32 offset ← chunk_id * b_len
+
+    for from full_h at [t, d] thread lane let cur {
+        let i32 loc ← t - offset
+
+        if loc ≽ 0 and loc ≺ B {
+            full_h[[t, d]] ← chunk_h[[loc, d]]
+        }
+        else {
+            full_h[[t, d]] ← cur
+        }
+    }
+}
+
+# Accumulate chunk LM-head weight gradient: `dw[d, v] += sum_b hc[b, d] * dz[b, v]`.
+@ public
+kernel accum_dw_chunk<size B, size D, size V>(tensor<f32, [B, D]> hc, tensor<f32, [B, V]> dz, mut tensor<f32, [D, V]> dw) → void {
+    for from dw at [d, v] thread lane let cur {
+        mut f32 delta ← 0.0 ∷ f32
+
+        for exclusive B let b {
+            delta ← delta + hc[[b, d]] * dz[[b, v]]
+        }
+
+        dw[[d, v]] ← cur + delta
+    }
+}
+
++++ faber test
+import from "gradus:distill" let distill
+
+fn close(f64 a, f64 b, f64 tol) → bool {
+    return (a - b).abs() ≼ tol
+}
+
+fn ref_loss(tensor<f32, [4, 3]> hs, tensor<f32, [4, 3]> ht, tensor<f32, [3, 5]> ws, tensor<f32, [3, 5]> wt, tensor<i32, [4]> tg, tensor<f32, [4]> mask, f64 alpha, f64 inv_tau, f64 inv_valid) → f64 {
+    mut f64 total ← 0.0
+
+    for exclusive 4 let t {
+        if (mask[[t]] ↦ f64) ≻ 0.0 {
+            mut list<f64> zs ← []
+            mut list<f64> zt ← []
+            mut f64 ms ← -1.0e300
+            mut f64 mst ← -1.0e300
+            mut f64 mtt ← -1.0e300
+
+            for exclusive 5 let v {
+                mut f64 sv ← 0.0
+                mut f64 tv ← 0.0
+
+                for exclusive 3 let d {
+                    sv ← sv + (hs[[t, d]] ↦ f64) * (ws[[d, v]] ↦ f64)
+                    tv ← tv + (ht[[t, d]] ↦ f64) * (wt[[d, v]] ↦ f64)
+                }
+
+                zs.append(sv)
+                zt.append(tv)
+
+                if sv ≻ ms { ms ← sv }
+                if sv * inv_tau ≻ mst { mst ← sv * inv_tau }
+                if tv * inv_tau ≻ mtt { mtt ← tv * inv_tau }
+            }
+
+            mut f64 ss ← 0.0
+            mut f64 sst ← 0.0
+            mut f64 stt ← 0.0
+
+            for exclusive 5 let v {
+                ss ← ss + (zs[v] - ms).exp()
+                sst ← sst + (zs[v] * inv_tau - mst).exp()
+                stt ← stt + (zt[v] * inv_tau - mtt).exp()
+            }
+
+            let f64 ls ← ms + ss.ln()
+            let f64 lst ← mst + sst.ln()
+            let f64 ltt ← mtt + stt.ln()
+            let int y ← tg[[t]] ↦ int
+            let f64 ce ← ls - zs[y]
+            mut f64 kl ← 0.0
+
+            for exclusive 5 let v {
+                let f64 lpt ← zt[v] * inv_tau - ltt
+                let f64 lqs ← zs[v] * inv_tau - lst
+                kl ← kl + lpt.exp() * (lpt - lqs)
+            }
+
+            total ← total + (alpha * ce + (1.0 - alpha) * kl) * inv_valid
+        }
+    }
+
+    return total
+}
+
+test "chunked CE + KL distillation matches f64 loss, central FD gradients, and exact masked zeros" {
+    # Non-power-of-two V = 5, D = 3, T = 4 in 2 chunks of B = 2 (row 2 masked out -> 3 valid)
+    mut tensor<f32, [4, 3]> hs ← tf32[4, 3] {}
+    mut tensor<f32, [4, 3]> ht ← tf32[4, 3] {}
+    mut tensor<f32, [3, 5]> ws ← tf32[3, 5] {}
+    mut tensor<f32, [3, 5]> wt ← tf32[3, 5] {}
+
+    for exclusive 4 let t {
+        for exclusive 3 let d {
+            hs[[t, d]] ← (((t * 3 + d * 5 + 1) % 11 - 5) ↦ f32) * 0.125 ∷ f32
+            ht[[t, d]] ← (((t * 5 + d * 3 + 2) % 9 - 4) ↦ f32) * 0.125 ∷ f32
+        }
+    }
+
+    for exclusive 3 let d {
+        for exclusive 5 let v {
+            ws[[d, v]] ← (((d * 7 + v * 3 + 1) % 11 - 5) ↦ f32) * 0.125 ∷ f32
+            wt[[d, v]] ← (((d * 5 + v * 7 + 3) % 11 - 5) ↦ f32) * 0.125 ∷ f32
+        }
+    }
+
+    let tensor<i32, [4]> tg ← [1, 4, 0, 2] ↦ tensor<i32, [4]>
+    let tensor<f32, [4]> mask ← [1.0, 1.0, 0.0, 1.0] ↦ tf32[4]
+    let f32 alpha ← 0.5 ∷ f32
+    let f32 inv_tau ← 0.5 ∷ f32
+    let f32 inv_valid ← 1.0 ∷ f32 / 3.0 ∷ f32
+
+    mut tensor<f32, [2, 3]> hsc ← tf32[2, 3] {}
+    mut tensor<f32, [2, 3]> htc ← tf32[2, 3] {}
+    mut tensor<f32, [2, 5]> zs ← tf32[2, 5] {}
+    mut tensor<f32, [2, 5]> zt ← tf32[2, 5] {}
+    mut tensor<f32, [2]> ms ← tf32[2] {}
+    mut tensor<f32, [2]> ls ← tf32[2] {}
+    mut tensor<f32, [2]> mst ← tf32[2] {}
+    mut tensor<f32, [2]> lst ← tf32[2] {}
+    mut tensor<f32, [2]> mtt ← tf32[2] {}
+    mut tensor<f32, [2]> ltt ← tf32[2] {}
+    mut tensor<f32, [2]> closs ← tf32[2] {}
+    mut tensor<f32, [2, 5]> dz ← tf32[2, 5] {}
+    mut tensor<f32, [2, 3]> dhc ← tf32[2, 3] {}
+    mut tensor<f32, [4]> rloss ← tf32[4] {}
+    mut tensor<f32, [4, 3]> dh ← tf32[4, 3] {}
+    mut tensor<f32, [3, 5]> dw ← tf32[3, 5] {}
+
+    distill.zero_2d(mut dw)
+    distill.zero_2d(mut dh)
+    distill.zero_1d(mut rloss)
+
+    for exclusive 2 let chunk {
+        let i32 cid ← chunk ↦ i32 ⊥ 0
+        distill.slice_rows_2d(hs, mut hsc, cid)
+        distill.slice_rows_2d(ht, mut htc, cid)
+        distill.project_chunk(hsc, ws, mut zs)
+        distill.project_chunk(htc, wt, mut zt)
+        distill.chunk_ce_kl_stats(zs, zt, tg, mask, mut ms, mut ls, mut mst, mut lst, mut mtt, mut ltt, mut closs, cid, alpha, inv_tau, inv_valid)
+        distill.scatter_rows_1d(closs, mut rloss, cid)
+        distill.chunk_ce_kl_dlogits(zs, zt, tg, mask, ms, ls, mst, lst, mtt, ltt, mut dz, cid, alpha, inv_tau, inv_valid)
+        distill.chunk_dh_proj(dz, ws, mut dhc)
+        distill.scatter_rows_2d(dhc, mut dh, cid)
+        distill.accum_dw_chunk(hsc, dz, mut dw)
+    }
+
+    let f64 got_loss ← (rloss[[0]] ↦ f64) + (rloss[[1]] ↦ f64) + (rloss[[2]] ↦ f64) + (rloss[[3]] ↦ f64)
+    let f64 want_loss ← ref_loss(hs, ht, ws, wt, tg, mask, 0.5, 0.5, 1.0 / 3.0)
+    assert close(got_loss, want_loss, 1.0e-5)
+
+    # Masked row 2 must have exact zero loss and exact zero dH
+    assert rloss[[2]] ≡ 0.0 ∷ f32
+
+    for exclusive 3 let d {
+        assert dh[[2, d]] ≡ 0.0 ∷ f32
+    }
+
+    # Central finite difference check on hs[3, 1] and ws[2, 4]
+    let f32 eps ← 1.0e-3 ∷ f32
+    let f32 oh ← hs[[3, 1]]
+    hs[[3, 1]] ← oh + eps
+    let f64 lph ← ref_loss(hs, ht, ws, wt, tg, mask, 0.5, 0.5, 1.0 / 3.0)
+    hs[[3, 1]] ← oh - eps
+    let f64 lmh ← ref_loss(hs, ht, ws, wt, tg, mask, 0.5, 0.5, 1.0 / 3.0)
+    hs[[3, 1]] ← oh
+    assert close(dh[[3, 1]] ↦ f64, (lph - lmh) / 2.0e-3, 1.0e-4)
+
+    let f32 ow ← ws[[2, 4]]
+    ws[[2, 4]] ← ow + eps
+    let f64 lpw ← ref_loss(hs, ht, ws, wt, tg, mask, 0.5, 0.5, 1.0 / 3.0)
+    ws[[2, 4]] ← ow - eps
+    let f64 lmw ← ref_loss(hs, ht, ws, wt, tg, mask, 0.5, 0.5, 1.0 / 3.0)
+    ws[[2, 4]] ← ow
+    assert close(dw[[2, 4]] ↦ f64, (lpw - lmw) / 2.0e-3, 1.0e-4)
+}

@@ -1,0 +1,342 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic S-stream Manifold-Constrained Hyper-Connections (mHC) residual
+# mixing and Sinkhorn-Knopp Birkhoff-polytope projection forward/backward
+# kernels, admitted on Cranelift CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:mhc_bwd" let mhc
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# Forward:
+#   1. Sinkhorn-Knopp Birkhoff-polytope projection on `m_raw[S, S]`:
+#        P^(0) = exp(m_raw)
+#        for k = 0 .. K-1:
+#          R^(k)   = row_normalize(P^(k))
+#          P^(k+1) = col_normalize(R^(k))
+#        M = P^(K)
+#   2. Multi-stream residual + SiLU branch mixing on `h[T, S, D]`:
+#        u[t, d]        = sum_j h_pre[j] * h[t, j, d]
+#        y[t, d]        = silu(u[t, d])
+#        h_out[t, i, d] = sum_j M[i, j] * h[t, j, d] + h_post[i] * y[t, d]
+#
+# Backward reverses both the multi-stream mixing and every Sinkhorn-Knopp step.
+
+# Elementwise exponential `p0[i, j] = exp(m_raw[i, j])` starting Sinkhorn-Knopp.
+@ public
+kernel sinkhorn_exp<size S>(tensor<f32, [S, S]> m_raw, mut tensor<f32, [S, S]> p0) → void {
+    for from p0 at [i, j] thread lane {
+        p0[[i, j]] ← m_raw[[i, j]].exp()
+    }
+}
+
+# Sinkhorn row normalization `r_out[i, j] = p_in[i, j] / sum_c p_in[i, c]`.
+@ public
+kernel sinkhorn_row_norm<size S>(tensor<f32, [S, S]> p_in, mut tensor<f32, [S, S]> r_out) → void {
+    for from r_out at [i, j] thread lane {
+        mut f32 rs ← 0.0 ∷ f32
+
+        for exclusive S let c {
+            rs ← rs + p_in[[i, c]]
+        }
+
+        r_out[[i, j]] ← p_in[[i, j]] / rs
+    }
+}
+
+# Sinkhorn column normalization `p_out[i, j] = r_in[i, j] / sum_r r_in[r, j]`.
+@ public
+kernel sinkhorn_col_norm<size S>(tensor<f32, [S, S]> r_in, mut tensor<f32, [S, S]> p_out) → void {
+    for from p_out at [i, j] thread lane {
+        mut f32 cs ← 0.0 ∷ f32
+
+        for exclusive S let r {
+            cs ← cs + r_in[[r, j]]
+        }
+
+        p_out[[i, j]] ← r_in[[i, j]] / cs
+    }
+}
+
+# Exact reverse through Sinkhorn column normalization.
+@ public
+kernel sinkhorn_col_bwd<size S>(tensor<f32, [S, S]> r_in, tensor<f32, [S, S]> p_out, tensor<f32, [S, S]> dp_out, mut tensor<f32, [S, S]> dr_out) → void {
+    for from dr_out at [i, j] thread lane {
+        mut f32 cs ← 0.0 ∷ f32
+        mut f32 dot ← 0.0 ∷ f32
+
+        for exclusive S let r {
+            cs ← cs + r_in[[r, j]]
+            dot ← dot + dp_out[[r, j]] * p_out[[r, j]]
+        }
+
+        dr_out[[i, j]] ← (dp_out[[i, j]] - dot) / cs
+    }
+}
+
+# Exact reverse through Sinkhorn row normalization.
+@ public
+kernel sinkhorn_row_bwd<size S>(tensor<f32, [S, S]> p_in, tensor<f32, [S, S]> r_out, tensor<f32, [S, S]> dr_in, mut tensor<f32, [S, S]> dp_out) → void {
+    for from dp_out at [i, j] thread lane {
+        mut f32 rs ← 0.0 ∷ f32
+        mut f32 dot ← 0.0 ∷ f32
+
+        for exclusive S let c {
+            rs ← rs + p_in[[i, c]]
+            dot ← dot + dr_in[[i, c]] * r_out[[i, c]]
+        }
+
+        dp_out[[i, j]] ← (dr_in[[i, j]] - dot) / rs
+    }
+}
+
+# Exact reverse through `p0 = exp(m_raw)`.
+@ public
+kernel sinkhorn_exp_bwd<size S>(tensor<f32, [S, S]> p0, tensor<f32, [S, S]> dp0, mut tensor<f32, [S, S]> dm_raw) → void {
+    for from dm_raw at [i, j] thread lane {
+        dm_raw[[i, j]] ← dp0[[i, j]] * p0[[i, j]]
+    }
+}
+
+# Multi-stream mHC forward mixing: `h_out[t, i, d] = sum_j m[i, j] * h[t, j, d] + h_post[i] * silu(sum_j h_pre[j] * h[t, j, d])`.
+@ public
+kernel mhc_fwd<size T, size S, size D>(tensor<f32, [T, S, D]> h, tensor<f32, [S, S]> m, tensor<f32, [S]> h_pre, tensor<f32, [S]> h_post, mut tensor<f32, [T, S, D]> h_out) → void {
+    for from h_out at [t, i, d] thread lane {
+        mut f32 u ← 0.0 ∷ f32
+        mut f32 mix ← 0.0 ∷ f32
+
+        for exclusive S let j {
+            let f32 hv ← h[[t, j, d]]
+            u ← u + h_pre[[j]] * hv
+            mix ← mix + m[[i, j]] * hv
+        }
+
+        let f32 y ← u / (1.0 ∷ f32 + (-u).exp())
+        h_out[[t, i, d]] ← mix + h_post[[i]] * y
+    }
+}
+
+# Input gradient `dh[t, j, d]` through multi-stream residual + SiLU branch mixing.
+@ public
+kernel mhc_bwd_dh<size T, size S, size D>(tensor<f32, [T, S, D]> h, tensor<f32, [T, S, D]> dy, tensor<f32, [S, S]> m, tensor<f32, [S]> h_pre, tensor<f32, [S]> h_post, mut tensor<f32, [T, S, D]> dh) → void {
+    for from dh at [t, j, d] thread lane {
+        mut f32 u ← 0.0 ∷ f32
+        mut f32 dy_branch ← 0.0 ∷ f32
+        mut f32 mix_grad ← 0.0 ∷ f32
+
+        for exclusive S let i {
+            u ← u + h_pre[[i]] * h[[t, i, d]]
+            let f32 g ← dy[[t, i, d]]
+            dy_branch ← dy_branch + g * h_post[[i]]
+            mix_grad ← mix_grad + m[[i, j]] * g
+        }
+
+        let f32 sig ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-u).exp())
+        let f32 dsilu ← sig * (1.0 ∷ f32 + u * (1.0 ∷ f32 - sig))
+        let f32 du ← dy_branch * dsilu
+        dh[[t, j, d]] ← mix_grad + h_pre[[j]] * du
+    }
+}
+
+# Per-token partial reduction for `dM[i, j] = sum_{t, d} dy[t, i, d] * h[t, j, d]`.
+@ public
+kernel mhc_bwd_part_m<size T, size S, size D>(tensor<f32, [T, S, D]> h, tensor<f32, [T, S, D]> dy, mut tensor<f32, [T, S, S]> part_m) → void {
+    for from part_m at [t, i, j] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive D let d {
+            acc ← acc + dy[[t, i, d]] * h[[t, j, d]]
+        }
+
+        part_m[[t, i, j]] ← acc
+    }
+}
+
+# Per-token partial reduction for `dh_pre[s]` and `dh_post[s]`.
+@ public
+kernel mhc_bwd_part_pre_post<size T, size S, size D>(tensor<f32, [T, S, D]> h, tensor<f32, [T, S, D]> dy, tensor<f32, [S]> h_pre, tensor<f32, [S]> h_post, mut tensor<f32, [T, S]> part_pre, mut tensor<f32, [T, S]> part_post) → void {
+    for from part_pre at [t, s] thread lane {
+        mut f32 acc_pre ← 0.0 ∷ f32
+        mut f32 acc_post ← 0.0 ∷ f32
+
+        for exclusive D let d {
+            mut f32 u ← 0.0 ∷ f32
+            mut f32 dy_branch ← 0.0 ∷ f32
+
+            for exclusive S let i {
+                u ← u + h_pre[[i]] * h[[t, i, d]]
+                dy_branch ← dy_branch + dy[[t, i, d]] * h_post[[i]]
+            }
+
+            let f32 sig ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-u).exp())
+            let f32 fu ← u * sig
+            let f32 dsilu ← sig * (1.0 ∷ f32 + u * (1.0 ∷ f32 - sig))
+            let f32 du ← dy_branch * dsilu
+            acc_pre ← acc_pre + du * h[[t, s, d]]
+            acc_post ← acc_post + dy[[t, s, d]] * fu
+        }
+
+        part_pre[[t, s]] ← acc_pre
+        part_post[[t, s]] ← acc_post
+    }
+}
+
+# Reduces per-token `part_m[T, S, S]` into `dm[S, S]`.
+@ public
+kernel mhc_reduce_m<size T, size S>(tensor<f32, [T, S, S]> part_m, mut tensor<f32, [S, S]> dm) → void {
+    for from dm at [i, j] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive T let t {
+            acc ← acc + part_m[[t, i, j]]
+        }
+
+        dm[[i, j]] ← acc
+    }
+}
+
+# Reduces per-token `part_pre[T, S]` and `part_post[T, S]` into `dh_pre[S]` and `dh_post[S]`.
+@ public
+kernel mhc_reduce_pre_post<size T, size S>(tensor<f32, [T, S]> part_pre, tensor<f32, [T, S]> part_post, mut tensor<f32, [S]> dh_pre, mut tensor<f32, [S]> dh_post) → void {
+    for from dh_pre at [s] thread lane {
+        mut f32 acc_pre ← 0.0 ∷ f32
+        mut f32 acc_post ← 0.0 ∷ f32
+
+        for exclusive T let t {
+            acc_pre ← acc_pre + part_pre[[t, s]]
+            acc_post ← acc_post + part_post[[t, s]]
+        }
+
+        dh_pre[[s]] ← acc_pre
+        dh_post[[s]] ← acc_post
+    }
+}
+
++++ faber test
+import from "gradus:mhc_bwd" let mhc
+
+fn close(f64 a, f64 b, f64 tol) → bool {
+    return (a - b).abs() ≼ tol
+}
+
+fn ref_loss(tensor<f32, [4, 3, 6]> h, tensor<f32, [4, 3, 6]> dy, tensor<f32, [3, 3]> m_raw, tensor<f32, [3]> h_pre, tensor<f32, [3]> h_post) → f64 {
+    mut tensor<f32, [3, 3]> p0 ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> r0 ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> p1 ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> r1 ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> p2 ← tf32[3, 3] {}
+    mut tensor<f32, [4, 3, 6]> out ← tf32[4, 3, 6] {}
+
+    mhc.sinkhorn_exp(m_raw, mut p0)
+    mhc.sinkhorn_row_norm(p0, mut r0)
+    mhc.sinkhorn_col_norm(r0, mut p1)
+    mhc.sinkhorn_row_norm(p1, mut r1)
+    mhc.sinkhorn_col_norm(r1, mut p2)
+    mhc.mhc_fwd(h, p2, h_pre, h_post, mut out)
+
+    mut f64 total ← 0.0
+
+    for exclusive 4 let t {
+        for exclusive 3 let s {
+            for exclusive 6 let d {
+                total ← total + (out[[t, s, d]] ↦ f64) * (dy[[t, s, d]] ↦ f64)
+            }
+        }
+    }
+
+    return total
+}
+
+test "mhc_bwd 3-stream forward and Sinkhorn+mixing backward match central finite differences" {
+    mut tensor<f32, [4, 3, 6]> h ← tf32[4, 3, 6] {}
+    mut tensor<f32, [4, 3, 6]> dy ← tf32[4, 3, 6] {}
+    mut tensor<f32, [3, 3]> m_raw ← tf32[3, 3] {}
+    mut tensor<f32, [3]> h_pre ← tf32[3] {}
+    mut tensor<f32, [3]> h_post ← tf32[3] {}
+
+    for exclusive 4 let t {
+        for exclusive 3 let s {
+            for exclusive 6 let d {
+                h[[t, s, d]] ← (((t * 7 + s * 13 + d * 3) % 11 - 5) ↦ f32) * 0.2 ∷ f32
+                dy[[t, s, d]] ← (((t * 5 + s * 11 + d * 7 + 1) % 9 - 4) ↦ f32) * 0.125 ∷ f32
+            }
+        }
+    }
+
+    for exclusive 3 let i {
+        h_pre[[i]] ← 0.2 ∷ f32 + (i ↦ f32) * 0.07 ∷ f32
+        h_post[[i]] ← 0.4 ∷ f32 + (i ↦ f32) * 0.11 ∷ f32
+
+        for exclusive 3 let j {
+            m_raw[[i, j]] ← (((i * 5 + j * 3 + 2) % 9 - 4) ↦ f32) * 0.25 ∷ f32
+        }
+    }
+
+    mut tensor<f32, [3, 3]> p0 ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> r0 ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> p1 ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> r1 ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> p2 ← tf32[3, 3] {}
+    mut tensor<f32, [4, 3, 6]> dh ← tf32[4, 3, 6] {}
+    mut tensor<f32, [4, 3, 3]> part_m ← tf32[4, 3, 3] {}
+    mut tensor<f32, [4, 3]> part_pre ← tf32[4, 3] {}
+    mut tensor<f32, [4, 3]> part_post ← tf32[4, 3] {}
+    mut tensor<f32, [3, 3]> dm ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> dr ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> dp ← tf32[3, 3] {}
+    mut tensor<f32, [3, 3]> dm_raw ← tf32[3, 3] {}
+    mut tensor<f32, [3]> dh_pre ← tf32[3] {}
+    mut tensor<f32, [3]> dh_post ← tf32[3] {}
+
+    mhc.sinkhorn_exp(m_raw, mut p0)
+    mhc.sinkhorn_row_norm(p0, mut r0)
+    mhc.sinkhorn_col_norm(r0, mut p1)
+    mhc.sinkhorn_row_norm(p1, mut r1)
+    mhc.sinkhorn_col_norm(r1, mut p2)
+    mhc.mhc_bwd_dh(h, dy, p2, h_pre, h_post, mut dh)
+    mhc.mhc_bwd_part_m(h, dy, mut part_m)
+    mhc.mhc_bwd_part_pre_post(h, dy, h_pre, h_post, mut part_pre, mut part_post)
+    mhc.mhc_reduce_m(part_m, mut dm)
+    mhc.mhc_reduce_pre_post(part_pre, part_post, mut dh_pre, mut dh_post)
+    mhc.sinkhorn_col_bwd(r1, p2, dm, mut dr)
+    mhc.sinkhorn_row_bwd(p1, r1, dr, mut dp)
+    mhc.sinkhorn_col_bwd(r0, p1, dp, mut dr)
+    mhc.sinkhorn_row_bwd(p0, r0, dr, mut dp)
+    mhc.sinkhorn_exp_bwd(p0, dp, mut dm_raw)
+
+    let f32 eps ← 1.0e-3 ∷ f32
+    let f64 inv2e ← 1.0 / (2.0 * (eps ↦ f64))
+
+    let f32 oh ← h[[1, 2, 4]]
+    h[[1, 2, 4]] ← oh + eps
+    let f64 lp_h ← ref_loss(h, dy, m_raw, h_pre, h_post)
+    h[[1, 2, 4]] ← oh - eps
+    let f64 lm_h ← ref_loss(h, dy, m_raw, h_pre, h_post)
+    h[[1, 2, 4]] ← oh
+    assert close(dh[[1, 2, 4]] ↦ f64, (lp_h - lm_h) * inv2e, 5.0e-4)
+
+    let f32 om ← m_raw[[1, 2]]
+    m_raw[[1, 2]] ← om + eps
+    let f64 lp_m ← ref_loss(h, dy, m_raw, h_pre, h_post)
+    m_raw[[1, 2]] ← om - eps
+    let f64 lm_m ← ref_loss(h, dy, m_raw, h_pre, h_post)
+    m_raw[[1, 2]] ← om
+    assert close(dm_raw[[1, 2]] ↦ f64, (lp_m - lm_m) * inv2e, 1.0e-3)
+
+    let f32 opre ← h_pre[[1]]
+    h_pre[[1]] ← opre + eps
+    let f64 lp_pre ← ref_loss(h, dy, m_raw, h_pre, h_post)
+    h_pre[[1]] ← opre - eps
+    let f64 lm_pre ← ref_loss(h, dy, m_raw, h_pre, h_post)
+    h_pre[[1]] ← opre
+    assert close(dh_pre[[1]] ↦ f64, (lp_pre - lm_pre) * inv2e, 1.0e-3)
+
+    let f32 opost ← h_post[[2]]
+    h_post[[2]] ← opost + eps
+    let f64 lp_post ← ref_loss(h, dy, m_raw, h_pre, h_post)
+    h_post[[2]] ← opost - eps
+    let f64 lm_post ← ref_loss(h, dy, m_raw, h_pre, h_post)
+    h_post[[2]] ← opost
+    assert close(dh_post[[2]] ↦ f64, (lp_post - lm_post) * inv2e, 1.0e-3)
+}

@@ -1,0 +1,336 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic Muon 2D optimizer kernels (momentum + on-device Frobenius
+# normalization + 5-step quintic Newton-Schulz orthogonalization + decoupled
+# aspect-scaled weight decay), admitted on Cranelift CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:muon" let muon
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# Standard quintic Newton-Schulz coefficients:
+#   a_ns =  3.4445,  b_ns = -4.775,  c_ns = 2.0315
+# Each iteration computes:
+#   A      = X ⋅ X^T
+#   B      = b_ns * A + c_ns * (A ⋅ A)
+#   X_next = a_ns * X + B ⋅ X
+# Tall matrices (R > C) fuse Frobenius normalization + transpose on entry and
+# transpose-back + weight update on exit so NS5 always runs on the shorter
+# inner dimension M = min(R, C).
+
+@ public
+class MuonParam<size R, size C> {
+    let tensor<f32, [R, C]> p
+    let tensor<f32, [R, C]> g
+    let tensor<f32, [R, C]> b
+    mut tensor<f32, [R, C]> pn
+    mut tensor<f32, [R, C]> bn
+}
+
+@ public
+class MuonScratch<size M, size N> {
+    mut tensor<f32, [M, N]> x0
+    mut tensor<f32, [M, N]> x1
+    mut tensor<f32, [N, M]> xt
+    mut tensor<f32, [M, M]> a
+    mut tensor<f32, [M, M]> ac
+    mut tensor<f32, [M, M]> a2
+    mut tensor<f32, [M, M]> bmat
+    mut tensor<f32, [M, N]> bx
+    mut tensor<f32, [1]> inv_norm
+}
+
+@ public
+class MuonHypers {
+    let f32 beta
+    let f32 eps
+    let f32 lr
+    let f32 decay
+    let f32 a_ns
+    let f32 b_ns
+    let f32 c_ns
+}
+
+# Momentum buffer update: `bn[r, c] = b[r, c] * beta + g[r, c]`.
+@ public
+kernel muon_momentum<size R, size C>(tensor<f32, [R, C]> b, tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> bn, f32 beta) → void {
+    for from bn at [r, c] thread lane {
+        bn[[r, c]] ← b[[r, c]] * beta + g[[r, c]]
+    }
+}
+
+# Per-row sum of squares `row_ss[r] = sum_c m[r, c]^2`.
+@ public
+kernel frob_row_sq<size R, size C>(tensor<f32, [R, C]> m, mut tensor<f32, [R]> row_ss) → void {
+    for from row_ss at [r] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive C let c {
+            let f32 v ← m[[r, c]]
+            acc ← acc + v * v
+        }
+
+        row_ss[[r]] ← acc
+    }
+}
+
+# Device-side inverse Frobenius norm `inv_norm[0] = 1 / (sqrt(sum_r row_ss[r]) + eps)`.
+@ public
+kernel frob_inv_norm<size R>(tensor<f32, [R]> row_ss, mut tensor<f32, [1]> inv_norm, f32 eps) → void {
+    for from inv_norm at [z] thread lane {
+        mut f32 total ← 0.0 ∷ f32
+
+        for exclusive R let r {
+            total ← total + row_ss[[r]]
+        }
+
+        inv_norm[[z]] ← 1.0 ∷ f32 / (total.sqrt() + eps)
+    }
+}
+
+# Scale wide/square matrix `[R, C]` (R <= C) by device-side `inv_norm[0]`.
+@ public
+kernel norm_scale_wide<size R, size C>(tensor<f32, [R, C]> bn, tensor<f32, [1]> inv_norm, mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← bn[[r, c]] * inv_norm[[0]]
+    }
+}
+
+# Fused Frobenius normalization + transpose for tall matrix `[R, C]` (R > C) -> `[C, R]`.
+@ public
+kernel norm_transpose_tall<size R, size C>(tensor<f32, [R, C]> bn, tensor<f32, [1]> inv_norm, mut tensor<f32, [C, R]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← bn[[c, r]] * inv_norm[[0]]
+    }
+}
+
+# Explicit 2D transpose into a distinct buffer (avoids self-product buffer aliasing in KIR).
+@ public
+kernel transpose_into<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [C, R]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← src[[c, r]]
+    }
+}
+
+# Explicit 2D copy into a distinct buffer (avoids `a ⋅ a` operand aliasing in KIR).
+@ public
+kernel copy_2d<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← src[[r, c]]
+    }
+}
+
+# Matrix multiply `c = a ⋅ b`.
+@ public
+kernel matmul_into<size M, size K, size N>(tensor<f32, [M, K]> a, tensor<f32, [K, N]> b, mut tensor<f32, [M, N]> c) → void {
+    c ⇇ a ⋅ b
+}
+
+# Quintic Newton-Schulz polynomial blend: `bmat = b_ns * a + c_ns * a2`.
+@ public
+kernel ns_poly_b<size M>(tensor<f32, [M, M]> a, tensor<f32, [M, M]> a2, mut tensor<f32, [M, M]> bmat, f32 b_ns, f32 c_ns) → void {
+    for from bmat at [r, c] thread lane {
+        bmat[[r, c]] ← a[[r, c]] * b_ns + a2[[r, c]] * c_ns
+    }
+}
+
+# Quintic Newton-Schulz iterate update: `x_next = a_ns * x + bx`.
+@ public
+kernel ns_step_x<size M, size N>(tensor<f32, [M, N]> x, tensor<f32, [M, N]> bx, mut tensor<f32, [M, N]> x_next, f32 a_ns) → void {
+    for from x_next at [r, c] thread lane {
+        x_next[[r, c]] ← x[[r, c]] * a_ns + bx[[r, c]]
+    }
+}
+
+# Decoupled Muon update for wide/square `[R, C]` parameter: `pn = p * decay - x_orth * step_scale`.
+@ public
+kernel muon_update_wide<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> x_orth, mut tensor<f32, [R, C]> pn, f32 decay, f32 step_scale) → void {
+    for from pn at [r, c] thread lane {
+        pn[[r, c]] ← p[[r, c]] * decay - x_orth[[r, c]] * step_scale
+    }
+}
+
+# Fused transpose-back + decoupled Muon update for tall `[R, C]` parameter.
+@ public
+kernel muon_update_tall<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [C, R]> x_orth_t, mut tensor<f32, [R, C]> pn, f32 decay, f32 step_scale) → void {
+    for from pn at [r, c] thread lane {
+        pn[[r, c]] ← p[[r, c]] * decay - x_orth_t[[c, r]] * step_scale
+    }
+}
+
+# Five unrolled Newton-Schulz iterations reading `sc.x0` and leaving the orthogonalized result in `sc.x1`.
+@ public
+fn ns5_step<size M, size N>(mut MuonScratch<size M, size N> sc, MuonHypers hp) → void {
+    transpose_into(sc.x0, mut sc.xt)
+    matmul_into(sc.x0, sc.xt, mut sc.a)
+    copy_2d(sc.a, mut sc.ac)
+    matmul_into(sc.a, sc.ac, mut sc.a2)
+    ns_poly_b(sc.a, sc.a2, mut sc.bmat, hp.b_ns, hp.c_ns)
+    matmul_into(sc.bmat, sc.x0, mut sc.bx)
+    ns_step_x(sc.x0, sc.bx, mut sc.x1, hp.a_ns)
+
+    transpose_into(sc.x1, mut sc.xt)
+    matmul_into(sc.x1, sc.xt, mut sc.a)
+    copy_2d(sc.a, mut sc.ac)
+    matmul_into(sc.a, sc.ac, mut sc.a2)
+    ns_poly_b(sc.a, sc.a2, mut sc.bmat, hp.b_ns, hp.c_ns)
+    matmul_into(sc.bmat, sc.x1, mut sc.bx)
+    ns_step_x(sc.x1, sc.bx, mut sc.x0, hp.a_ns)
+
+    transpose_into(sc.x0, mut sc.xt)
+    matmul_into(sc.x0, sc.xt, mut sc.a)
+    copy_2d(sc.a, mut sc.ac)
+    matmul_into(sc.a, sc.ac, mut sc.a2)
+    ns_poly_b(sc.a, sc.a2, mut sc.bmat, hp.b_ns, hp.c_ns)
+    matmul_into(sc.bmat, sc.x0, mut sc.bx)
+    ns_step_x(sc.x0, sc.bx, mut sc.x1, hp.a_ns)
+
+    transpose_into(sc.x1, mut sc.xt)
+    matmul_into(sc.x1, sc.xt, mut sc.a)
+    copy_2d(sc.a, mut sc.ac)
+    matmul_into(sc.a, sc.ac, mut sc.a2)
+    ns_poly_b(sc.a, sc.a2, mut sc.bmat, hp.b_ns, hp.c_ns)
+    matmul_into(sc.bmat, sc.x1, mut sc.bx)
+    ns_step_x(sc.x1, sc.bx, mut sc.x0, hp.a_ns)
+
+    transpose_into(sc.x0, mut sc.xt)
+    matmul_into(sc.x0, sc.xt, mut sc.a)
+    copy_2d(sc.a, mut sc.ac)
+    matmul_into(sc.a, sc.ac, mut sc.a2)
+    ns_poly_b(sc.a, sc.a2, mut sc.bmat, hp.b_ns, hp.c_ns)
+    matmul_into(sc.bmat, sc.x0, mut sc.bx)
+    ns_step_x(sc.x0, sc.bx, mut sc.x1, hp.a_ns)
+}
+
+# Full out-of-place Muon step for a square or wide matrix (`R <= C`).
+@ public
+fn muon_step_wide<size R, size C>(mut MuonParam<size R, size C> st, mut MuonScratch<size R, size C> sc, mut tensor<f32, [R]> row_ss, MuonHypers hp, f32 aspect_scale) → void {
+    muon_momentum(st.b, st.g, mut st.bn, hp.beta)
+    frob_row_sq(st.bn, mut row_ss)
+    frob_inv_norm(row_ss, mut sc.inv_norm, hp.eps)
+    norm_scale_wide(st.bn, sc.inv_norm, mut sc.x0)
+    ns5_step(mut sc, hp)
+    muon_update_wide(st.p, sc.x1, mut st.pn, hp.decay, hp.lr * aspect_scale)
+}
+
+# Full out-of-place Muon step for a tall matrix (`R > C`), transposing inside scratch.
+@ public
+fn muon_step_tall<size R, size C>(mut MuonParam<size R, size C> st, mut MuonScratch<size C, size R> sc, mut tensor<f32, [R]> row_ss, MuonHypers hp, f32 aspect_scale) → void {
+    muon_momentum(st.b, st.g, mut st.bn, hp.beta)
+    frob_row_sq(st.bn, mut row_ss)
+    frob_inv_norm(row_ss, mut sc.inv_norm, hp.eps)
+    norm_transpose_tall(st.bn, sc.inv_norm, mut sc.x0)
+    ns5_step(mut sc, hp)
+    muon_update_tall(st.p, sc.x1, mut st.pn, hp.decay, hp.lr * aspect_scale)
+}
+
++++ faber test
+import from "gradus:muon" let muon
+
+fn ortho_err_rows<size M, size N>(tensor<f32, [M, N]> x) → f64 {
+    mut f64 err_sq ← 0.0
+
+    for exclusive M let i {
+        for exclusive M let j {
+            mut f64 dot ← 0.0
+
+            for exclusive N let k {
+                dot ← dot + (x[[i, k]] ↦ f64) * (x[[j, k]] ↦ f64)
+            }
+
+            if i ≡ j {
+                dot ← dot - 1.0
+            }
+
+            err_sq ← err_sq + dot * dot
+        }
+    }
+
+    return err_sq.sqrt()
+}
+
+test "muon_step_wide and muon_step_tall orthogonalize updates and match transpose symmetry" {
+    let muon.MuonHypers hp ← muon.MuonHypers { beta = 0.95 ∷ f32, eps = 1.0e-7 ∷ f32, lr = 0.02 ∷ f32, decay = 0.9998 ∷ f32, a_ns = 3.4445 ∷ f32, b_ns = -4.775 ∷ f32, c_ns = 2.0315 ∷ f32 }
+
+    # Wide [4, 6] and its exact transpose Tall [6, 4] must yield transposed orthogonal updates.
+    mut tensor<f32, [4, 6]> pw ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> gw ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> bw ← tf32[4, 6] {}
+    mut tensor<f32, [6, 4]> pt ← tf32[6, 4] {}
+    mut tensor<f32, [6, 4]> gt ← tf32[6, 4] {}
+    mut tensor<f32, [6, 4]> bt ← tf32[6, 4] {}
+
+    for exclusive 4 let r {
+        for exclusive 6 let c {
+            let f32 pv ← (((r * 7 + c * 3 + 1) % 11 - 5) ↦ f32) * 0.25 ∷ f32
+            mut f32 gv ← (((r * 13 + c * 7 + 2) % 17 - 8) ↦ f32) * 0.125 ∷ f32
+            let f32 bv ← (((r * 5 + c * 11 + 3) % 11 - 5) ↦ f32) * 0.0625 ∷ f32
+
+            if r ≡ c {
+                gv ← gv + 0.5 ∷ f32
+            }
+
+            pw[[r, c]] ← pv
+            gw[[r, c]] ← gv
+            bw[[r, c]] ← bv
+            pt[[c, r]] ← pv
+            gt[[c, r]] ← gv
+            bt[[c, r]] ← bv
+        }
+    }
+
+    let tensor<f32, [4, 6]> pn_w ← tf32[4, 6] {}
+    let tensor<f32, [4, 6]> bn_w ← tf32[4, 6] {}
+    mut muon.MuonParam<size 4, size 6> st_w ← muon.MuonParam<size 4, size 6> { p = pw, g = gw, b = bw, pn = pn_w, bn = bn_w }
+    let tensor<f32, [6, 4]> pn_t ← tf32[6, 4] {}
+    let tensor<f32, [6, 4]> bn_t ← tf32[6, 4] {}
+    mut muon.MuonParam<size 6, size 4> st_t ← muon.MuonParam<size 6, size 4> { p = pt, g = gt, b = bt, pn = pn_t, bn = bn_t }
+    let tensor<f32, [4, 6]> w_x0 ← tf32[4, 6] {}
+    let tensor<f32, [4, 6]> w_x1 ← tf32[4, 6] {}
+    let tensor<f32, [6, 4]> w_xt ← tf32[6, 4] {}
+    let tensor<f32, [4, 4]> w_a ← tf32[4, 4] {}
+    let tensor<f32, [4, 4]> w_ac ← tf32[4, 4] {}
+    let tensor<f32, [4, 4]> w_a2 ← tf32[4, 4] {}
+    let tensor<f32, [4, 4]> w_bm ← tf32[4, 4] {}
+    let tensor<f32, [4, 6]> w_bx ← tf32[4, 6] {}
+    let tensor<f32, [1]> w_in ← tf32[1] {}
+    mut muon.MuonScratch<size 4, size 6> sc_w ← muon.MuonScratch<size 4, size 6> { x0 = w_x0, x1 = w_x1, xt = w_xt, a = w_a, ac = w_ac, a2 = w_a2, bmat = w_bm, bx = w_bx, inv_norm = w_in }
+    let tensor<f32, [4, 6]> t_x0 ← tf32[4, 6] {}
+    let tensor<f32, [4, 6]> t_x1 ← tf32[4, 6] {}
+    let tensor<f32, [6, 4]> t_xt ← tf32[6, 4] {}
+    let tensor<f32, [4, 4]> t_a ← tf32[4, 4] {}
+    let tensor<f32, [4, 4]> t_ac ← tf32[4, 4] {}
+    let tensor<f32, [4, 4]> t_a2 ← tf32[4, 4] {}
+    let tensor<f32, [4, 4]> t_bm ← tf32[4, 4] {}
+    let tensor<f32, [4, 6]> t_bx ← tf32[4, 6] {}
+    let tensor<f32, [1]> t_in ← tf32[1] {}
+    mut muon.MuonScratch<size 4, size 6> sc_t ← muon.MuonScratch<size 4, size 6> { x0 = t_x0, x1 = t_x1, xt = t_xt, a = t_a, ac = t_ac, a2 = t_a2, bmat = t_bm, bx = t_bx, inv_norm = t_in }
+    mut tensor<f32, [4]> rs4 ← tf32[4] {}
+    mut tensor<f32, [6]> rs6 ← tf32[6] {}
+
+    # Compute initial orthogonality error of Frobenius-normalized B_next before NS5
+    mut tensor<f32, [4, 6]> bn_ref ← tf32[4, 6] {}
+    mut tensor<f32, [4]> rs_ref ← tf32[4] {}
+    mut tensor<f32, [1]> inv_ref ← tf32[1] {}
+    mut tensor<f32, [4, 6]> x0_init ← tf32[4, 6] {}
+    muon.muon_momentum(bw, gw, mut bn_ref, hp.beta)
+    muon.frob_row_sq(bn_ref, mut rs_ref)
+    muon.frob_inv_norm(rs_ref, mut inv_ref, hp.eps)
+    muon.norm_scale_wide(bn_ref, inv_ref, mut x0_init)
+    let f64 init_err ← ortho_err_rows(x0_init)
+
+    muon.muon_step_wide(mut st_w, mut sc_w, mut rs4, hp, 1.0 ∷ f32)
+    muon.muon_step_tall(mut st_t, mut sc_t, mut rs6, hp, 1.0 ∷ f32)
+
+    # NS5 must strictly reduce orthogonality error ||X X^T - I||_F
+    assert ortho_err_rows(sc_w.x1) ≺ init_err
+
+    # Wide and Tall steps on transposed inputs must produce matching transposed outputs
+    for exclusive 4 let r {
+        for exclusive 6 let c {
+            assert (st_w.bn[[r, c]] - st_t.bn[[c, r]]).abs() ≺ 1.0e-5 ∷ f32
+            assert (st_w.pn[[r, c]] - st_t.pn[[c, r]]).abs() ≺ 1.0e-5 ∷ f32
+        }
+    }
+}
