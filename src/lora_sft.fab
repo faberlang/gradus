@@ -1398,6 +1398,117 @@ fn decode_training_checkpoint<size D, size QD, size KVD, size F, size R>(list<b8
 }
 
 # -------------------------------------------------------------------------
+# Shared deterministic dataset shuffling & checkpoint resume plan validation
+# -------------------------------------------------------------------------
+
+# Deterministic Fisher-Yates shuffle over a record-index permutation.
+@ public
+fn shuffle_record_order(mut list<int> order, random.Seed seed) → random.Seed {
+    mut random.Seed cur ← copy seed
+    let int n ← order.length()
+    mut int i ← n - 1
+
+    while i ≻ 0 {
+        let random.DrawF32 d ← random.next_f32(cur)
+        cur ← d.seed
+        let int j ← ((d.payload ↦ f64) * ((i + 1) ↦ f64)) ↦ int via floor ⊥ 0
+        mut int jj ← j
+
+        if jj ≺ 0 {
+            jj ← 0
+        }
+
+        if jj ≻ i {
+            jj ← i
+        }
+
+        let int tmp ← order[i]
+        order[i] ← order[jj]
+        order[jj] ← tmp
+        i ← i - 1
+    }
+
+    return cur
+}
+
+# Initialize and deterministically shuffle `[0 .. num_records)` using `seed`.
+@ public
+fn init_shuffled_order(int num_records, mut random.Seed seed) → list<int> ⇥ LoraSftError {
+    require num_records ≽ 1 throw variant InvalidConfig { message = "num_records must be >= 1" }
+
+    mut list<int> order ← empty
+
+    for exclusive num_records let i {
+        order.append(i)
+    }
+
+    seed ← shuffle_record_order(mut order, seed)
+    return order
+}
+
+# Draw `grad_accum` record indices from `order`, reshuffling and advancing
+# `epoch` whenever `cursor` reaches the end of the dataset.
+@ public
+fn next_microbatch_indices(int grad_accum, mut list<int> order, mut int cursor, mut int epoch, mut random.Seed seed) → list<int> ⇥ LoraSftError {
+    let int n_train ← order.length()
+
+    require n_train ≽ 1 throw variant InvalidConfig { message = "record order must be non-empty" }
+
+    require grad_accum ≽ 1 throw variant InvalidConfig { message = "grad_accum must be >= 1" }
+
+    require cursor ≽ 0 and cursor ≼ n_train throw variant InvalidConfig { message = "record cursor out of range" }
+
+    mut list<int> rec_indices ← empty
+
+    for exclusive grad_accum {
+        if cursor ≽ n_train {
+            seed ← shuffle_record_order(mut order, seed)
+            cursor ← 0
+            epoch ← epoch + 1
+        }
+
+        rec_indices.append(order[cursor])
+        cursor ← cursor + 1
+    }
+
+    return rec_indices
+}
+
+@ public
+class LoraResumePlan {
+    let f32 alpha
+    let int total_steps
+    let int stop_step
+    let int warmup_steps
+    let f32 lr
+    let f32 min_lr
+    let int num_records
+}
+
+# Fail-closed compatibility check before resuming a saved training checkpoint
+# against the active training schedule, stop horizon, and dataset cardinality.
+@ public
+fn validate_resume_plan(LoraCheckpointMeta meta, LoraResumePlan plan) → void ⇥ LoraSftError {
+    validate_checkpoint_meta(meta)
+
+    require meta.alpha ≡ plan.alpha throw variant InvalidCheckpoint { message = "resume checkpoint alpha mismatch" }
+
+    require meta.total_steps ≡ plan.total_steps throw variant InvalidCheckpoint { message = "resume checkpoint total_steps (schedule horizon) mismatch" }
+
+    require meta.warmup_steps ≡ plan.warmup_steps throw variant InvalidCheckpoint { message = "resume checkpoint warmup_steps mismatch" }
+
+    require meta.lr ≡ plan.lr and meta.min_lr ≡ plan.min_lr throw variant InvalidCheckpoint { message = "resume checkpoint lr/min_lr schedule mismatch" }
+
+    require plan.stop_step ≽ 0 and plan.stop_step ≼ plan.total_steps throw variant InvalidConfig { message = "resume stop_step must be within [0, total_steps]" }
+
+    require meta.step ≼ plan.stop_step throw variant InvalidCheckpoint { message = "resume checkpoint step exceeds stop_step" }
+
+    if plan.num_records ≻ 0 {
+        require meta.order.length() ≡ plan.num_records throw variant InvalidCheckpoint { message = "resume checkpoint order length does not match dataset" }
+    }
+}
+
+# -------------------------------------------------------------------------
 # LoRA merge bridge into gradus:decode_dense (`DenseLayerBank` [out, in])
 # -------------------------------------------------------------------------
 
@@ -2104,11 +2215,11 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         # Cosine LR schedule over total_steps=4, warmup=1 (split across step 2 with shuffled 3-record epoch boundary)
         let schedule.Schedule sched ← schedule.construct_schedule(0.02 ∷ f32, 1, 4, 0.002 ∷ f32)
 
-        # Run A: 4 continuous scheduled + shuffled steps (grad_accum=2 over 3 records -> crosses epoch boundary!)
+        # Run A: 4 continuous scheduled + shuffled steps using production order/microbatch helpers
         let _ init_a ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, random.construct_seed(42))
         mut _ adp_a ← init_a.bank
         mut random.Seed seed_a ← copy init_a.seed
-        mut list<int> order_a ← [2, 0, 1]
+        mut list<int> order_a ← lora_sft.init_shuffled_order(3, mut seed_a)
         mut int cursor_a ← 0
         mut int epoch_a ← 0
         mut _ g_a ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
@@ -2127,24 +2238,12 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             b1p_a ← b1p_a * (0.9 ∷ f32)
             b2p_a ← b2p_a * (0.999 ∷ f32)
             let f32 cur_lr ← schedule.scheduled_rate(sched, step1)
+            let list<int> rec_indices ← lora_sft.next_microbatch_indices(2, mut order_a, mut cursor_a, mut epoch_a, mut seed_a)
             mut list<tensor<i32, [4]>> mb_ids ← empty
             mut list<tensor<i32, [4]>> mb_tgt ← empty
             mut list<tf32[4]> mb_msk ← empty
 
-            for exclusive 2 {
-                if cursor_a ≽ 3 {
-                    let random.DrawF32 d ← random.next_f32(seed_a)
-                    seed_a ← d.seed
-                    let int swap_i ← ((d.payload ↦ f64) * 3.0) ↦ int via floor ⊥ 0
-                    let int tmp ← order_a[2]
-                    order_a[2] ← order_a[swap_i]
-                    order_a[swap_i] ← tmp
-                    cursor_a ← 0
-                    epoch_a ← epoch_a + 1
-                }
-
-                let int idx ← order_a[cursor_a]
-                cursor_a ← cursor_a + 1
+            for from rec_indices let idx {
                 mb_ids.append(all_ids[idx])
                 mb_tgt.append(all_tgt[idx])
                 mb_msk.append(all_msk[idx])
@@ -2155,11 +2254,11 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             last_norm_a ← sm.grad_norm
         }
 
-        # Run B: 2 steps -> save checkpoint (preserving total_steps=4 schedule + order + rng_state) -> decode -> 2 resumed steps
+        # Run B: 2 steps -> save checkpoint -> decode -> validate_resume_plan -> 2 resumed steps
         let _ init_b ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, random.construct_seed(42))
         mut _ adp_b ← init_b.bank
         mut random.Seed seed_b ← copy init_b.seed
-        mut list<int> order_b ← [2, 0, 1]
+        mut list<int> order_b ← lora_sft.init_shuffled_order(3, mut seed_b)
         mut int cursor_b ← 0
         mut int epoch_b ← 0
         mut _ g_b ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
@@ -2176,24 +2275,12 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             b1p_b ← b1p_b * (0.9 ∷ f32)
             b2p_b ← b2p_b * (0.999 ∷ f32)
             let f32 cur_lr ← schedule.scheduled_rate(sched, step1)
+            let list<int> rec_indices ← lora_sft.next_microbatch_indices(2, mut order_b, mut cursor_b, mut epoch_b, mut seed_b)
             mut list<tensor<i32, [4]>> mb_ids ← empty
             mut list<tensor<i32, [4]>> mb_tgt ← empty
             mut list<tf32[4]> mb_msk ← empty
 
-            for exclusive 2 {
-                if cursor_b ≽ 3 {
-                    let random.DrawF32 d ← random.next_f32(seed_b)
-                    seed_b ← d.seed
-                    let int swap_i ← ((d.payload ↦ f64) * 3.0) ↦ int via floor ⊥ 0
-                    let int tmp ← order_b[2]
-                    order_b[2] ← order_b[swap_i]
-                    order_b[swap_i] ← tmp
-                    cursor_b ← 0
-                    epoch_b ← epoch_b + 1
-                }
-
-                let int idx ← order_b[cursor_b]
-                cursor_b ← cursor_b + 1
+            for from rec_indices let idx {
                 mb_ids.append(all_ids[idx])
                 mb_tgt.append(all_tgt[idx])
                 mb_msk.append(all_msk[idx])
@@ -2217,6 +2304,37 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         assert restored.meta.rng_state ≡ seed_b.status
         assert restored.meta.beta1_pow ≡ b1p_b
         assert restored.meta.beta2_pow ≡ b2p_b
+        assert restored.meta.order.length() ≡ order_b.length()
+
+        for exclusive order_b.length() let i {
+            assert restored.meta.order[i] ≡ order_b[i]
+        }
+
+        let lora_sft.LoraResumePlan ok_plan ← lora_sft.LoraResumePlan { alpha = 2.0 ∷ f32, total_steps = 4, stop_step = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, num_records = 3 }
+        lora_sft.validate_resume_plan(restored.meta, ok_plan)
+
+        # Negative resume-plan validation: schedule horizon, warmup, lr, alpha, stop_step, dataset size
+        let list<lora_sft.LoraResumePlan> bad_plans ← [
+            lora_sft.LoraResumePlan { alpha = 2.0 ∷ f32, total_steps = 8, stop_step = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, num_records = 3 },
+            lora_sft.LoraResumePlan { alpha = 2.0 ∷ f32, total_steps = 4, stop_step = 4, warmup_steps = 2, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, num_records = 3 },
+            lora_sft.LoraResumePlan { alpha = 2.0 ∷ f32, total_steps = 4, stop_step = 4, warmup_steps = 1, lr = 0.01 ∷ f32, min_lr = 0.002 ∷ f32, num_records = 3 },
+            lora_sft.LoraResumePlan { alpha = 4.0 ∷ f32, total_steps = 4, stop_step = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, num_records = 3 },
+            lora_sft.LoraResumePlan { alpha = 2.0 ∷ f32, total_steps = 4, stop_step = 1, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, num_records = 3 },
+            lora_sft.LoraResumePlan { alpha = 2.0 ∷ f32, total_steps = 4, stop_step = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, num_records = 5 }
+        ]
+
+        for from bad_plans let bp {
+            let _ bp_res ← trap { lora_sft.validate_resume_plan(restored.meta, bp) }
+            match bp_res {
+                case returned let ? { assert false }
+                case thrown let err {
+                    match err {
+                        case lora_sft.LoraSftError.InvalidCheckpoint let ? { }
+                        default { assert false }
+                    }
+                }
+            }
+        }
 
         let schedule.Schedule sched_r ← schedule.construct_schedule(restored.meta.lr, restored.meta.warmup_steps, restored.meta.total_steps, restored.meta.min_lr)
         mut _ adp_r ← restored.adapters
@@ -2235,24 +2353,12 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             b1p_r ← b1p_r * (0.9 ∷ f32)
             b2p_r ← b2p_r * (0.999 ∷ f32)
             let f32 cur_lr ← schedule.scheduled_rate(sched_r, step1)
+            let list<int> rec_indices ← lora_sft.next_microbatch_indices(2, mut order_r, mut cursor_r, mut epoch_r, mut seed_r)
             mut list<tensor<i32, [4]>> mb_ids ← empty
             mut list<tensor<i32, [4]>> mb_tgt ← empty
             mut list<tf32[4]> mb_msk ← empty
 
-            for exclusive 2 {
-                if cursor_r ≽ 3 {
-                    let random.DrawF32 d ← random.next_f32(seed_r)
-                    seed_r ← d.seed
-                    let int swap_i ← ((d.payload ↦ f64) * 3.0) ↦ int via floor ⊥ 0
-                    let int tmp ← order_r[2]
-                    order_r[2] ← order_r[swap_i]
-                    order_r[swap_i] ← tmp
-                    cursor_r ← 0
-                    epoch_r ← epoch_r + 1
-                }
-
-                let int idx ← order_r[cursor_r]
-                cursor_r ← cursor_r + 1
+            for from rec_indices let idx {
                 mb_ids.append(all_ids[idx])
                 mb_tgt.append(all_tgt[idx])
                 mb_msk.append(all_msk[idx])
