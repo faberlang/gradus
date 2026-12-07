@@ -475,9 +475,10 @@ kernel linear_matvec_u32<size Out, size PackedIn, size ScaleRows, size ScaleCols
     }
 }
 
-# Geometry invariant: ScaleCols * block_cols == In.
+# Geometry invariant: ScaleRows * block_rows == Out and ScaleCols * block_cols == In.
 @ public
 kernel linear_matvec_u32_part<size Out, size PackedIn, size ScaleRows, size ScaleCols, size In, size KParts>(tensor<u32, [Out, PackedIn]> weight, tensor<u8, [ScaleRows, ScaleCols]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials, i32 block_rows, i32 block_cols) → void {
+    assert (ScaleRows ↦ i32) * block_rows ≡ (Out ↦ i32) and (ScaleCols ↦ i32) * block_cols ≡ (In ↦ i32) panic "linear_matvec_u32_part: invalid geometry"
     assert block_rows ∈ 1 … 4096 and block_cols ∈ 1 … 4096 and ScaleCols ∈ 1 … 65536 and KParts ∈ 1 … 256 and In ∈ 1 … 16777216 panic "linear_matvec_u32_part: invalid geometry"
     for from partials at [row, part] thread lane {
         let i32 n_scale_cols ← ScaleCols ↦ i32
@@ -1688,6 +1689,323 @@ kernel routed_expert_matmul_u32_f32_scales<size B, size E, size Out, size Packed
     }
 }
 
+# Bit-exact UE8M0 scale byte -> f32 using direct IEEE-754 exponent placement.
+kernel decode_ue8m0_fast(u32 e) → f32 {
+    if e ≡ 255 ∷ u32 {
+        return (2143289344 ∷ u32 ↦ b32) ↦ f32
+    }
+
+    if e ≡ 0 ∷ u32 {
+        return (4194304 ∷ u32 ↦ b32) ↦ f32
+    }
+
+    return ((e ↦ b32) ⇐ 23) ↦ f32
+}
+
+# Bit-exact FP8 E4M3FN byte -> f32 using IEEE-754 exponent rebiasing.
+kernel decode_fp8_e4m3fn_fast(u32 b) → f32 {
+    let b32 bb ← b ↦ b32
+    let b32 sign_bits ← (bb ∧ (128 ∷ b32)) ⇐ 24
+    let u32 mag_bits ← b ∧ 127 ∷ u32
+
+    if mag_bits ≡ 127 ∷ u32 {
+        return (2143289344 ∷ u32 ↦ b32) ↦ f32
+    }
+
+    if mag_bits ≺ 8 ∷ u32 {
+        if mag_bits ≡ 0 ∷ u32 {
+            return sign_bits ↦ f32
+        }
+
+        let b32 sub_bits ← (1015021568 ∷ b32) ∨ ((mag_bits ↦ b32) ⇐ 20)
+        let f32 sub_f ← (sub_bits ↦ f32) - (0.015625 ∷ f32)
+        return (sign_bits ∨ (sub_f ↦ b32)) ↦ f32
+    }
+
+    let u32 shifted ← ((mag_bits ↦ b32) ⇐ 20) ↦ u32
+    let wrapping<u32> norm_w ← (shifted ↦ wrapping<u32>) + 1006632960
+    let b32 norm_bits ← sign_bits ∨ ((norm_w ↦ u32) ↦ b32)
+    return norm_bits ↦ f32
+}
+
+# Exhaustive 256-state UE8M0 scale probe (IEEE-754 f32 bit patterns).
+@ public
+kernel probe_ue8m0(tensor<u32, [256]> dom, mut tensor<u32, [256]> out_bits) → void {
+    for from dom at [i] thread lane {
+        let u32 e ← i ↦ u32 ⊥ 0 ∷ u32
+        let f32 v ← decode_ue8m0_fast(e)
+        out_bits[[i]] ← (v ↦ b32) ↦ u32
+    }
+}
+
+# Exhaustive 256-state FP8 E4M3FN byte probe (IEEE-754 f32 bit patterns).
+@ public
+kernel probe_fp8_e4m3fn(tensor<u32, [256]> dom, mut tensor<u32, [256]> out_bits) → void {
+    for from dom at [i] thread lane {
+        let u32 b ← i ↦ u32 ⊥ 0 ∷ u32
+        let f32 v ← decode_fp8_e4m3fn_fast(b)
+        out_bits[[i]] ← (v ↦ b32) ↦ u32
+    }
+}
+
+# Dequantize u32-packed MXFP8 (group_size=32) weights + UE8M0 scales into IEEE-754 f32 bits.
+@ public
+kernel dequant_u32_g32_bits<size R, size WCols, size GCols, size C>(tensor<u32, [R, WCols]> weight, tensor<u8, [R, GCols]> scales, mut tensor<u32, [R, C]> out_bits) unsafe → void {
+    assert R ∈ 1 … 65536 and GCols ∈ 1 … 4096 and (GCols ↦ int) * 32 ≡ (C ↦ int) and (WCols ↦ int) ≡ (GCols ↦ int) * 8 and (R ↦ int) * (C ↦ int) ≼ 2147483647 panic "dequant_u32_g32_bits: invalid geometry"
+
+    for from out_bits at [r, j] thread lane {
+        let i32 jj ← j ↦ i32
+        let i32 w_idx ← jj ⇒ 2
+        let u32 sh ← ((jj ∧ 3) * 8) ↦ u32 ⊥ 0 ∷ u32
+        let b32 word ← weight[[r, w_idx]] ↦ b32
+        let u32 raw_b ← ((word ⇒ sh) ↦ u32) ∧ 255 ∷ u32
+        let f32 w ← decode_fp8_e4m3fn_fast(raw_b)
+        let f32 s ← decode_ue8m0_fast(scales[[r, jj ⇒ 5]] ↦ u32)
+        let f32 val ← w * s
+        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+# Dequantize DeepSeek-style 2D 128x128 block-scaled MXFP8 u32 weights + UE8M0 scales into IEEE-754 f32 bits.
+@ public
+kernel dequant_u32_2d_128_bits<size R, size WCols, size SR, size SC, size C>(tensor<u32, [R, WCols]> weight, tensor<u8, [SR, SC]> scales, mut tensor<u32, [R, C]> out_bits) unsafe → void {
+    assert R ∈ 128 … 65536 and C ∈ 128 … 131072 and (R ↦ int) % 128 ≡ 0 and (C ↦ int) % 128 ≡ 0 and (SR ↦ int) * 128 ≡ (R ↦ int) and (SC ↦ int) * 128 ≡ (C ↦ int) and (WCols ↦ int) * 4 ≡ (C ↦ int) and (R ↦ int) * (C ↦ int) ≼ 2147483647 panic "dequant_u32_2d_128_bits: invalid geometry"
+
+    for from out_bits at [r, j] thread lane {
+        let i32 rr ← r ↦ i32
+        let i32 jj ← j ↦ i32
+        let i32 w_idx ← jj ⇒ 2
+        let u32 sh ← ((jj ∧ 3) * 8) ↦ u32 ⊥ 0 ∷ u32
+        let b32 word ← weight[[r, w_idx]] ↦ b32
+        let u32 raw_b ← ((word ⇒ sh) ↦ u32) ∧ 255 ∷ u32
+        let f32 w ← decode_fp8_e4m3fn_fast(raw_b)
+        let f32 s ← decode_ue8m0_fast(scales[[rr ⇒ 7, jj ⇒ 7]] ↦ u32)
+        let f32 val ← w * s
+        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+# Specialized MXFP8 u32-packed (4 E4M3FN bytes/word) G=32 Split-K GEMV (unsafe,
+# 1D flat weight [Out*(In/4)] and scales [Out*(In/32)] with hoisted i32 row
+# bases, bit-rebiasing FP8 + bit-shift UE8M0, dual accumulators, explicit .fma(),
+# and ascending-order scale-first overflow fallback).
+@ public
+kernel linear_matvec_u32_g32_part<size Out, size WFlat, size SFlat, size In, size KParts>(tensor<u32, [WFlat]> weight, tensor<u8, [SFlat]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) unsafe → void {
+    assert Out ∈ 1 … 65536 and In ∈ 32 … 65536 and (In ↦ int) % 32 ≡ 0 and KParts ∈ 1 … 256 and ((In ↦ int) / 32) % (KParts ↦ int) ≡ 0 and (SFlat ↦ int) ≡ (Out ↦ int) * ((In ↦ int) / 32) and (WFlat ↦ int) ≡ (SFlat ↦ int) * 8 and (WFlat ↦ int) ≼ 2147483647 and (Out ↦ int) * (KParts ↦ int) ≼ 2147483647 panic "linear_matvec_u32_g32_part: invalid geometry"
+    let i32 n_groups ← (In ↦ i32) / 32
+    let i32 w_cols ← n_groups * 8
+    let i32 grps_per_part ← n_groups / (KParts ↦ i32)
+
+    for from partials at [row, part] thread lane {
+        let i32 ri ← row ↦ i32
+        let i32 s_row ← ri * n_groups
+        let i32 w_row ← ri * w_cols
+        let i32 g_start ← (part ↦ i32) * grps_per_part
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive grps_per_part let dg ↦ i32 {
+            let i32 g ← g_start + dg
+            let f32 s ← decode_ue8m0_fast(scales[[s_row + g]] ↦ u32)
+            let i32 w_base ← w_row + g * 8
+            let i32 x_base ← g * 32
+            mut f32 g0 ← 0.0 ∷ f32
+            mut f32 g1 ← 0.0 ∷ f32
+
+            for exclusive 8 let wg ↦ i32 {
+                let u32 w ← weight[[w_base + wg]]
+                let i32 j0 ← x_base + wg * 4
+
+                let f32 f0 ← decode_fp8_e4m3fn_fast(w ∧ 255 ∷ u32)
+                let f32 f1 ← decode_fp8_e4m3fn_fast((w ⇒ 8 ∷ u32) ∧ 255 ∷ u32)
+                let f32 f2 ← decode_fp8_e4m3fn_fast((w ⇒ 16 ∷ u32) ∧ 255 ∷ u32)
+                let f32 f3 ← decode_fp8_e4m3fn_fast((w ⇒ 24 ∷ u32) ∧ 255 ∷ u32)
+
+                g0 ← f0.fma(x[[j0]], g0)
+                g1 ← f1.fma(x[[j0 + 1]], g1)
+                g0 ← f2.fma(x[[j0 + 2]], g0)
+                g1 ← f3.fma(x[[j0 + 3]], g1)
+            }
+
+            acc ← s.fma(g0 + g1, acc)
+        }
+
+        if acc.finite() {
+            partials[[row, part]] ← acc
+        }
+        else {
+            mut f32 safe_acc ← 0.0 ∷ f32
+            for exclusive grps_per_part let dg ↦ i32 {
+                let i32 g ← g_start + dg
+                let f32 s ← decode_ue8m0_fast(scales[[s_row + g]] ↦ u32)
+                let i32 w_base ← w_row + g * 8
+                let i32 x_base ← g * 32
+                for exclusive 8 let wg ↦ i32 {
+                    let u32 w ← weight[[w_base + wg]]
+                    let i32 j0 ← x_base + wg * 4
+                    safe_acc ← (decode_fp8_e4m3fn_fast(w ∧ 255 ∷ u32) * s).fma(x[[j0]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 8 ∷ u32) ∧ 255 ∷ u32) * s).fma(x[[j0 + 1]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 16 ∷ u32) ∧ 255 ∷ u32) * s).fma(x[[j0 + 2]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 24 ∷ u32) ∧ 255 ∷ u32) * s).fma(x[[j0 + 3]], safe_acc)
+                }
+            }
+            partials[[row, part]] ← safe_acc
+        }
+    }
+}
+
+# DeepSeek-style 2D 128x128 block-scaled MXFP8 u32 Split-K GEMV (unsafe, 1D flat
+# weight [Out*(In/4)] and flat scales [(Out/128)*(In/128)] with hoisted i32 row
+# bases, bit-rebiasing FP8 + bit-shift UE8M0, dual accumulators, and ascending-order
+# scale-first overflow fallback).
+@ public
+kernel linear_matvec_u32_2d_128_part<size Out, size WFlat, size SFlat, size In, size KParts>(tensor<u32, [WFlat]> weight, tensor<u8, [SFlat]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) unsafe → void {
+    assert Out ∈ 128 … 65536 and In ∈ 128 … 65536 and (Out ↦ int) % 128 ≡ 0 and (In ↦ int) % 128 ≡ 0 and KParts ∈ 1 … 256 and ((In ↦ int) / 128) % (KParts ↦ int) ≡ 0 and (SFlat ↦ int) ≡ ((Out ↦ int) / 128) * ((In ↦ int) / 128) and (WFlat ↦ int) ≡ (Out ↦ int) * ((In ↦ int) / 4) and (WFlat ↦ int) ≼ 2147483647 and (Out ↦ int) * (KParts ↦ int) ≼ 2147483647 panic "linear_matvec_u32_2d_128_part: invalid geometry"
+    let i32 sc_cols ← (In ↦ i32) / 128
+    let i32 w_cols ← (In ↦ i32) / 4
+    let i32 sc_per_part ← sc_cols / (KParts ↦ i32)
+
+    for from partials at [row, part] thread lane {
+        let i32 ri ← row ↦ i32
+        let i32 s_row ← (ri ⇒ 7) * sc_cols
+        let i32 w_row ← ri * w_cols
+        let i32 sc_start ← (part ↦ i32) * sc_per_part
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive sc_per_part let ds ↦ i32 {
+            let i32 sc ← sc_start + ds
+            let f32 s ← decode_ue8m0_fast(scales[[s_row + sc]] ↦ u32)
+            let i32 w_base ← w_row + sc * 32
+            let i32 x_base ← sc * 128
+            mut f32 b0 ← 0.0 ∷ f32
+            mut f32 b1 ← 0.0 ∷ f32
+
+            for exclusive 32 let wg ↦ i32 {
+                let u32 w ← weight[[w_base + wg]]
+                let i32 j0 ← x_base + wg * 4
+
+                let f32 f0 ← decode_fp8_e4m3fn_fast(w ∧ 255 ∷ u32)
+                let f32 f1 ← decode_fp8_e4m3fn_fast((w ⇒ 8 ∷ u32) ∧ 255 ∷ u32)
+                let f32 f2 ← decode_fp8_e4m3fn_fast((w ⇒ 16 ∷ u32) ∧ 255 ∷ u32)
+                let f32 f3 ← decode_fp8_e4m3fn_fast((w ⇒ 24 ∷ u32) ∧ 255 ∷ u32)
+
+                b0 ← f0.fma(x[[j0]], b0)
+                b1 ← f1.fma(x[[j0 + 1]], b1)
+                b0 ← f2.fma(x[[j0 + 2]], b0)
+                b1 ← f3.fma(x[[j0 + 3]], b1)
+            }
+
+            acc ← s.fma(b0 + b1, acc)
+        }
+
+        if acc.finite() {
+            partials[[row, part]] ← acc
+        }
+        else {
+            mut f32 safe_acc ← 0.0 ∷ f32
+            for exclusive sc_per_part let ds ↦ i32 {
+                let i32 sc ← sc_start + ds
+                let f32 s ← decode_ue8m0_fast(scales[[s_row + sc]] ↦ u32)
+                let i32 w_base ← w_row + sc * 32
+                let i32 x_base ← sc * 128
+                for exclusive 32 let wg ↦ i32 {
+                    let u32 w ← weight[[w_base + wg]]
+                    let i32 j0 ← x_base + wg * 4
+                    safe_acc ← (decode_fp8_e4m3fn_fast(w ∧ 255 ∷ u32) * s).fma(x[[j0]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 8 ∷ u32) ∧ 255 ∷ u32) * s).fma(x[[j0 + 1]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 16 ∷ u32) ∧ 255 ∷ u32) * s).fma(x[[j0 + 2]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 24 ∷ u32) ∧ 255 ∷ u32) * s).fma(x[[j0 + 3]], safe_acc)
+                }
+            }
+            partials[[row, part]] ← safe_acc
+        }
+    }
+}
+
+# Unsafe Split-K combine for MXFP8 u32 G=32 partial sums. On any non-finite sum
+# (including cross-partition cancellation after a mid-row overflow), replays
+# the full row in ascending activation order with (fp8(w) * s).fma(x, acc).
+@ public
+kernel splitk_combine_u32_g32<size Out, size WFlat, size SFlat, size In, size KParts>(tensor<u32, [WFlat]> weight, tensor<u8, [SFlat]> scales, tensor<f32, [In]> x, tensor<f32, [Out, KParts]> partials, mut tensor<f32, [Out]> y) unsafe → void {
+    assert Out ∈ 1 … 65536 and In ∈ 32 … 65536 and (In ↦ int) % 32 ≡ 0 and KParts ∈ 1 … 256 and (SFlat ↦ int) ≡ (Out ↦ int) * ((In ↦ int) / 32) and (WFlat ↦ int) ≡ (SFlat ↦ int) * 8 and (WFlat ↦ int) ≼ 2147483647 and (Out ↦ int) * (KParts ↦ int) ≼ 2147483647 panic "splitk_combine_u32_g32: invalid geometry"
+    let i32 kp_n ← KParts ↦ i32
+    let i32 n_groups ← (In ↦ i32) / 32
+    let i32 w_cols ← n_groups * 8
+
+    for from y at [row] thread lane {
+        mut f32 s ← 0.0 ∷ f32
+
+        for exclusive kp_n let kp ↦ i32 {
+            s ← s + partials[[row, kp]]
+        }
+
+        if s.finite() {
+            y[[row]] ← s
+        }
+        else {
+            let i32 ri ← row ↦ i32
+            let i32 s_row ← ri * n_groups
+            let i32 w_row ← ri * w_cols
+            mut f32 safe_acc ← 0.0 ∷ f32
+            for exclusive n_groups let g ↦ i32 {
+                let f32 sc ← decode_ue8m0_fast(scales[[s_row + g]] ↦ u32)
+                let i32 w_base ← w_row + g * 8
+                let i32 x_base ← g * 32
+                for exclusive 8 let wg ↦ i32 {
+                    let u32 w ← weight[[w_base + wg]]
+                    let i32 j0 ← x_base + wg * 4
+                    safe_acc ← (decode_fp8_e4m3fn_fast(w ∧ 255 ∷ u32) * sc).fma(x[[j0]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 8 ∷ u32) ∧ 255 ∷ u32) * sc).fma(x[[j0 + 1]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 16 ∷ u32) ∧ 255 ∷ u32) * sc).fma(x[[j0 + 2]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 24 ∷ u32) ∧ 255 ∷ u32) * sc).fma(x[[j0 + 3]], safe_acc)
+                }
+            }
+            y[[row]] ← safe_acc
+        }
+    }
+}
+
+# Unsafe Split-K combine for DeepSeek 2D 128x128 MXFP8 u32 partial sums with
+# full-row ascending replay on any non-finite sum.
+@ public
+kernel splitk_combine_u32_2d_128<size Out, size WFlat, size SFlat, size In, size KParts>(tensor<u32, [WFlat]> weight, tensor<u8, [SFlat]> scales, tensor<f32, [In]> x, tensor<f32, [Out, KParts]> partials, mut tensor<f32, [Out]> y) unsafe → void {
+    assert Out ∈ 128 … 65536 and In ∈ 128 … 65536 and (Out ↦ int) % 128 ≡ 0 and (In ↦ int) % 128 ≡ 0 and KParts ∈ 1 … 256 and (SFlat ↦ int) ≡ ((Out ↦ int) / 128) * ((In ↦ int) / 128) and (WFlat ↦ int) ≡ (Out ↦ int) * ((In ↦ int) / 4) and (WFlat ↦ int) ≼ 2147483647 and (Out ↦ int) * (KParts ↦ int) ≼ 2147483647 panic "splitk_combine_u32_2d_128: invalid geometry"
+    let i32 kp_n ← KParts ↦ i32
+    let i32 sc_cols ← (In ↦ i32) / 128
+    let i32 w_cols ← (In ↦ i32) / 4
+
+    for from y at [row] thread lane {
+        mut f32 s ← 0.0 ∷ f32
+
+        for exclusive kp_n let kp ↦ i32 {
+            s ← s + partials[[row, kp]]
+        }
+
+        if s.finite() {
+            y[[row]] ← s
+        }
+        else {
+            let i32 ri ← row ↦ i32
+            let i32 s_row ← (ri ⇒ 7) * sc_cols
+            let i32 w_row ← ri * w_cols
+            mut f32 safe_acc ← 0.0 ∷ f32
+            for exclusive sc_cols let sc_idx ↦ i32 {
+                let f32 sc ← decode_ue8m0_fast(scales[[s_row + sc_idx]] ↦ u32)
+                let i32 w_base ← w_row + sc_idx * 32
+                let i32 x_base ← sc_idx * 128
+                for exclusive 32 let wg ↦ i32 {
+                    let u32 w ← weight[[w_base + wg]]
+                    let i32 j0 ← x_base + wg * 4
+                    safe_acc ← (decode_fp8_e4m3fn_fast(w ∧ 255 ∷ u32) * sc).fma(x[[j0]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 8 ∷ u32) ∧ 255 ∷ u32) * sc).fma(x[[j0 + 1]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 16 ∷ u32) ∧ 255 ∷ u32) * sc).fma(x[[j0 + 2]], safe_acc)
+                    safe_acc ← (decode_fp8_e4m3fn_fast((w ⇒ 24 ∷ u32) ∧ 255 ∷ u32) * sc).fma(x[[j0 + 3]], safe_acc)
+                }
+            }
+            y[[row]] ← safe_acc
+        }
+    }
+}
+
 @ public
 kernel gather_u32<size V, size PackedD, size ScaleRows, size ScaleCols, size D>(tensor<u32, [V, PackedD]> weight, tensor<u8, [ScaleRows, ScaleCols]> scales, tensor<i32, [1]> ids, mut tensor<f32, [D]> out, i32 block_rows, i32 block_cols) → void {
     assert block_rows ∈ 1 … 4096 and block_cols ∈ 1 … 4096 and V ∈ 1 … 16777216 and D ∈ 1 … 16777216 panic "gather_u32: invalid geometry"
@@ -2248,4 +2566,192 @@ test "BlockFp8 128x128 tiled-scale Split-K covers multiple tile rows and strided
     catch err {
         assert false
     }
+}
+
+test "BlockFp8 probes, dequant bits, fast G=32 & 2D 128x128 Split-K match reference and handle overflow/cancellation" {
+    let tensor<u32, [256]> dom256 ← tu32[256] {}
+    mut tensor<u32, [256]> out_ue ← tu32[256] {}
+    bf8.probe_ue8m0(dom256, mut out_ue)
+    mut wrapping<u64> h_ue ← 14695981039346656037
+    for exclusive 256 let i {
+        h_ue ← (h_ue ⊻ ((out_ue[[i]] ↦ u64) ↦ wrapping<u64>)) * 1099511628211
+    }
+    let u64 exp_ue ← 6267287025752979237
+    assert (h_ue ↦ u64) ≡ exp_ue
+
+    mut tensor<u32, [256]> out_fp8 ← tu32[256] {}
+    bf8.probe_fp8_e4m3fn(dom256, mut out_fp8)
+    mut wrapping<u64> h_fp8 ← 14695981039346656037
+    for exclusive 256 let i {
+        h_fp8 ← (h_fp8 ⊻ ((out_fp8[[i]] ↦ u64) ↦ wrapping<u64>)) * 1099511628211
+    }
+    let u64 exp_fp8 ← 619591245039908645
+    assert (h_fp8 ↦ u64) ≡ exp_fp8
+
+    # G=32 test: Out=4, In=64, WCols=16, GCols=2, KParts=2
+    let list<u8> fp8_vals ← [0x38 ∷ u8, 0x40 ∷ u8, 0xb8 ∷ u8, 0x30 ∷ u8]
+    mut tensor<u32, [4, 16]> w32 ← tu32[4, 16] {}
+    mut tensor<u32, [64]> w_flat ← tu32[64] {}
+    mut tensor<u8, [4, 2]> sc ← tu8[4, 2] {}
+    mut tensor<u8, [8]> s_flat ← tu8[8] {}
+    mut tensor<f32, [64]> x ← tf32[64] {}
+    for exclusive 4 let r {
+        for exclusive 16 let c {
+            let u32 b0 ← fp8_vals[(r + c) ∧ 3] ↦ u32
+            let u32 b1 ← fp8_vals[(r + c + 1) ∧ 3] ↦ u32
+            let u32 b2 ← fp8_vals[(r + c + 2) ∧ 3] ↦ u32
+            let u32 b3 ← fp8_vals[(r + c + 3) ∧ 3] ↦ u32
+            let u32 wv ← ((b0 ↦ b32) ∨ ((b1 ↦ b32) ⇐ 8) ∨ ((b2 ↦ b32) ⇐ 16) ∨ ((b3 ↦ b32) ⇐ 24)) ↦ u32
+            w32[[r, c]] ← wv
+            w_flat[[r * 16 + c]] ← wv
+        }
+        for exclusive 2 let g {
+            let u8 sv ← ((125 + (r + g * 2) % 5) ↦ u8 ⊥ 127 ∷ u8)
+            sc[[r, g]] ← sv
+            s_flat[[r * 2 + g]] ← sv
+        }
+    }
+    for exclusive 64 let j {
+        x[[j]] ← ((j * 19 + 7) % 97 - 48 ↦ f32) * 0.02 ∷ f32
+    }
+
+    mut tensor<u32, [4, 64]> rec_g32 ← tu32[4, 64] {}
+    bf8.dequant_u32_g32_bits(w32, sc, mut rec_g32)
+    mut tensor<f32, [4]> y_ref ← tf32[4] {}
+    mut tensor<f32, [4, 2]> p_g32 ← tf32[4, 2] {}
+    mut tensor<f32, [4]> y_g32 ← tf32[4] {}
+    bf8.linear_matvec_u32(w32, sc, x, mut y_ref, 1 ∷ i32, 32 ∷ i32)
+    bf8.linear_matvec_u32_g32_part(w_flat, s_flat, x, mut p_g32)
+    bf8.splitk_combine_u32_g32(w_flat, s_flat, x, p_g32, mut y_g32)
+    for exclusive 4 let r {
+        assert close(y_g32[[r]], y_ref[[r]])
+        mut f32 dot ← 0.0 ∷ f32
+        for exclusive 64 let j {
+            dot ← ((rec_g32[[r, j]] ↦ b32) ↦ f32).fma(x[[j]], dot)
+        }
+        assert close(dot, y_ref[[r]])
+    }
+
+    # DeepSeek 2D 128x128 test: Out=128, In=256, WCols=64, SR=1, SC=2, KParts=2
+    mut tensor<u32, [128, 64]> w2d ← tu32[128, 64] {}
+    mut tensor<u32, [8192]> w2d_flat ← tu32[8192] {}
+    mut tensor<u8, [1, 2]> s2d ← tu8[1, 2] {}
+    mut tensor<u8, [2]> s2d_flat ← tu8[2] {}
+    s2d[[0, 0]] ← 128 ∷ u8
+    s2d[[0, 1]] ← 126 ∷ u8
+    s2d_flat[[0]] ← 128 ∷ u8
+    s2d_flat[[1]] ← 126 ∷ u8
+    mut tensor<f32, [256]> x256 ← tf32[256] {}
+    for exclusive 256 let j { x256[[j]] ← ((j * 13 + 3) % 41 - 20 ↦ f32) * 0.05 ∷ f32 }
+    for exclusive 128 let r {
+        for exclusive 64 let c {
+            let u32 b0 ← fp8_vals[(r + c) ∧ 3] ↦ u32
+            let u32 b1 ← fp8_vals[(r + c + 1) ∧ 3] ↦ u32
+            let u32 b2 ← fp8_vals[(r + c + 2) ∧ 3] ↦ u32
+            let u32 b3 ← fp8_vals[(r + c + 3) ∧ 3] ↦ u32
+            let u32 wv ← ((b0 ↦ b32) ∨ ((b1 ↦ b32) ⇐ 8) ∨ ((b2 ↦ b32) ⇐ 16) ∨ ((b3 ↦ b32) ⇐ 24)) ↦ u32
+            w2d[[r, c]] ← wv
+            w2d_flat[[r * 64 + c]] ← wv
+        }
+    }
+    mut tensor<u32, [128, 256]> rec_2d ← tu32[128, 256] {}
+    bf8.dequant_u32_2d_128_bits(w2d, s2d, mut rec_2d)
+    mut tensor<f32, [128]> y2d_ref ← tf32[128] {}
+    mut tensor<f32, [128, 2]> p2d ← tf32[128, 2] {}
+    mut tensor<f32, [128]> y2d ← tf32[128] {}
+    bf8.linear_matvec_u32(w2d, s2d, x256, mut y2d_ref, 128 ∷ i32, 128 ∷ i32)
+    bf8.linear_matvec_u32_2d_128_part(w2d_flat, s2d_flat, x256, mut p2d)
+    bf8.splitk_combine_u32_2d_128(w2d_flat, s2d_flat, x256, p2d, mut y2d)
+    let list<int> check_rows ← [0, 63, 127]
+    for from check_rows let r {
+        assert close(y2d[[r]], y2d_ref[[r]])
+        mut f32 dot ← 0.0 ∷ f32
+        for exclusive 256 let j {
+            dot ← ((rec_2d[[r, j]] ↦ b32) ↦ f32).fma(x256[[j]], dot)
+        }
+        assert close(dot, y2d_ref[[r]])
+    }
+
+    # Independent dequant bit fixture: 0x38 (1.0) * UE8M0 128 (2.0) = 2.0 (0x40000000);
+    # 0x80 (-0.0) * 2.0 = -0.0 (0x80000000).
+    mut tensor<u32, [1, 8]> dq_w ← tu32[1, 8] {}
+    dq_w[[0, 0]] ← 0x00008038 ∷ u32
+    mut tensor<u8, [1, 1]> dq_s ← tu8[1, 1] {}
+    dq_s[[0, 0]] ← 128 ∷ u8
+    mut tensor<u32, [1, 32]> dq_out ← tu32[1, 32] {}
+    bf8.dequant_u32_g32_bits(dq_w, dq_s, mut dq_out)
+    assert dq_out[[0, 0]] ≡ 1073741824 ∷ u32
+    assert dq_out[[0, 1]] ≡ 2147483648 ∷ u32
+
+    # Scale-before-product overflow on fast G=32 kernel: w=2.0 (0x40), s=0.5 (126), x[0]=2e38 -> 2e38.
+    mut tensor<u32, [8]> ov_w ← tu32[8] {}
+    ov_w[[0]] ← 0x00000040 ∷ u32
+    mut tensor<u8, [1]> ov_s ← tu8[1] {}
+    ov_s[[0]] ← 126 ∷ u8
+    mut tensor<f32, [32]> ov_x ← tf32[32] {}
+    ov_x[[0]] ← 2.0e38 ∷ f32
+    mut tensor<f32, [1, 1]> ov_p ← tf32[1, 1] {}
+    mut tensor<f32, [1]> ov_y ← tf32[1] {}
+    bf8.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
+    bf8.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
+    assert close(ov_y[[0]], 2.0e38 ∷ f32)
+
+    # Multi-part (In=64, KParts=2) cross-partition cancellation on fast G=32:
+    # x[0]=-2e38 (part 0), x[32..34]=[2e38, 2e38, -2e38] (part 1 overflows) -> full-row replay returns 0.0.
+    mut tensor<u32, [16]> mp_w ← tu32[16] {}
+    for exclusive 16 let c { mp_w[[c]] ← 0x38383838 ∷ u32 }
+    mut tensor<u8, [2]> mp_s ← tu8[2] {}
+    mp_s[[0]] ← 127 ∷ u8
+    mp_s[[1]] ← 127 ∷ u8
+    mut tensor<f32, [64]> mp_x ← tf32[64] {}
+    mp_x[[0]] ← -2.0e38 ∷ f32
+    mp_x[[32]] ← 2.0e38 ∷ f32
+    mp_x[[33]] ← 2.0e38 ∷ f32
+    mp_x[[34]] ← -2.0e38 ∷ f32
+    mut tensor<f32, [1, 2]> mp_p ← tf32[1, 2] {}
+    bf8.linear_matvec_u32_g32_part(mp_w, mp_s, mp_x, mut mp_p)
+    bf8.splitk_combine_u32_g32(mp_w, mp_s, mp_x, mp_p, mut ov_y)
+    assert close(ov_y[[0]], 0.0 ∷ f32)
+
+    # Overflow + multi-part (In=256, KParts=2) cross-partition cancellation on 2D 128x128 kernel:
+    mut tensor<u32, [8192]> ov2d_w ← tu32[8192] {}
+    ov2d_w[[0]] ← 0x00000040 ∷ u32
+    ov2d_w[[64]] ← 0x38383838 ∷ u32
+    ov2d_w[[96]] ← 0x38383838 ∷ u32
+    mut tensor<u8, [2]> ov2d_s ← tu8[2] {}
+    ov2d_s[[0]] ← 126 ∷ u8
+    ov2d_s[[1]] ← 126 ∷ u8
+    mut tensor<f32, [256]> ov2d_x ← tf32[256] {}
+    ov2d_x[[0]] ← 2.0e38 ∷ f32
+    mut tensor<f32, [128, 2]> ov2d_p ← tf32[128, 2] {}
+    mut tensor<f32, [128]> ov2d_y ← tf32[128] {}
+    bf8.linear_matvec_u32_2d_128_part(ov2d_w, ov2d_s, ov2d_x, mut ov2d_p)
+    bf8.splitk_combine_u32_2d_128(ov2d_w, ov2d_s, ov2d_x, ov2d_p, mut ov2d_y)
+    assert close(ov2d_y[[0]], 2.0e38 ∷ f32)
+
+    ov2d_s[[0]] ← 127 ∷ u8
+    ov2d_s[[1]] ← 127 ∷ u8
+    ov2d_x[[0]] ← -2.0e38 ∷ f32
+    ov2d_x[[128]] ← 2.0e38 ∷ f32
+    ov2d_x[[129]] ← 2.0e38 ∷ f32
+    ov2d_x[[130]] ← -2.0e38 ∷ f32
+    bf8.linear_matvec_u32_2d_128_part(ov2d_w, ov2d_s, ov2d_x, mut ov2d_p)
+    bf8.splitk_combine_u32_2d_128(ov2d_w, ov2d_s, ov2d_x, ov2d_p, mut ov2d_y)
+    assert close(ov2d_y[[1]], 0.0 ∷ f32)
+}
+
+test "BlockFp8 linear_matvec_u32_part rejects mismatched block_cols=16" expect_failure {
+    let tensor<u32, [4, 16]> w ← tu32[4, 16] {}
+    let tensor<u8, [4, 2]> s ← tu8[4, 2] {}
+    let tensor<f32, [64]> x ← tf32[64] {}
+    mut tensor<f32, [4, 2]> p ← tf32[4, 2] {}
+    bf8.linear_matvec_u32_part(w, s, x, mut p, 1 ∷ i32, 16 ∷ i32)
+}
+
+test "BlockFp8 linear_matvec_u32_part rejects mismatched block_cols=64" expect_failure {
+    let tensor<u32, [4, 16]> w ← tu32[4, 16] {}
+    let tensor<u8, [4, 2]> s ← tu8[4, 2] {}
+    let tensor<f32, [64]> x ← tf32[64] {}
+    mut tensor<f32, [4, 2]> p ← tf32[4, 2] {}
+    bf8.linear_matvec_u32_part(w, s, x, mut p, 1 ∷ i32, 64 ∷ i32)
 }
