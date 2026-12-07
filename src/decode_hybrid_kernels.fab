@@ -570,6 +570,17 @@ kernel deltanet_gates<size VH>(tensor<f32, [VH]> alpha, tensor<f32, [VH]> dt_bia
     }
 }
 
+# Fused Gated DeltaNet projection over one normalized input `xn`:
+#   qkv_mixed = wqkv ⋅ xn, z = wgate ⋅ xn, beta_raw = wbeta ⋅ xn, alpha_raw = walpha ⋅ xn.
+# One launch emits all four shared-input matrix-vector products.
+@ public
+kernel deltanet_four_proj<size ConvCh, size RecRows, size VH, size D>(tensor<f32, [ConvCh, D]> wqkv, tensor<f32, [RecRows, D]> wgate, tensor<f32, [VH, D]> wbeta, tensor<f32, [VH, D]> walpha, tensor<f32, [D]> xn, mut tensor<f32, [ConvCh]> qkv_mixed, mut tensor<f32, [RecRows]> z, mut tensor<f32, [VH]> beta_raw, mut tensor<f32, [VH]> alpha_raw) → void {
+    qkv_mixed ⇇ wqkv ⋅ xn
+    z ⇇ wgate ⋅ xn
+    beta_raw ⇇ wbeta ⋅ xn
+    alpha_raw ⇇ walpha ⋅ xn
+}
+
 # Gated DeltaNet state recurrence over RecurrentStateArena tensor [RecRows, RecCols],
 # where RecRows = VH * RecCols and RecCols = key_dim = value_dim:
 #   decayed = prev_state * decay[h]
@@ -620,6 +631,47 @@ kernel delta_net_readout<size RecRows, size RecCols>(tensor<f32, [RecRows, RecCo
 
                 for exclusive dim let i {
                     acc ← acc + state[[r, i]] * q[[hbase + i]]
+                }
+
+                let f32 scale ← 1.0 / √ (dim ↦ f32)
+                out[[r]] ← acc * scale
+            }
+        }
+    }
+}
+
+# Fused Gated DeltaNet recurrence + readout in one traversal of each lane's state row:
+#   decayed = prev_state * decay[h]
+#   delta[h, j] = (v[r] - dot(decayed[r, :], k[h, :])) * beta[h]
+#   cell = decayed[r, i] + k[h, i] * delta[h, j]
+#   next_state[r, i] = cell;  out[r] = sum_i cell * q[h, i] / sqrt(RecCols)
+# The readout accumulates from the local `cell`, so the updated row is never
+# reloaded from `next_state`.
+@ public
+kernel delta_net_update_readout<size RecRows, size RecCols, size VH>(tensor<f32, [RecRows, RecCols]> prev_state, tensor<f32, [RecRows]> k, tensor<f32, [RecRows]> v, tensor<f32, [RecRows]> q, tensor<f32, [VH]> decay, tensor<f32, [VH]> beta, mut tensor<f32, [RecRows, RecCols]> next_state, mut tensor<f32, [RecRows]> out) → void {
+    let i32 dim ← RecCols ↦ i32 ⊥ 1
+
+    for from v at [r] thread lane let vr {
+        if dim ≽ 1 and dim ≼ 960 and r ∈ 0 … 16777215 {
+            let i32 h ← r / dim
+
+            if h ∈ 0 … 4095 {
+                let i32 hbase ← h * dim
+                let f32 dec_h ← decay[[h]]
+                let f32 beta_h ← beta[[h]]
+                mut f32 dot_k ← 0.0
+
+                for exclusive dim let kk {
+                    dot_k ← dot_k + prev_state[[r, kk]] * dec_h * k[[hbase + kk]]
+                }
+
+                let f32 delta_rj ← (vr - dot_k) * beta_h
+                mut f32 acc ← 0.0
+
+                for exclusive dim let i {
+                    let f32 cell ← prev_state[[r, i]] * dec_h + k[[hbase + i]] * delta_rj
+                    next_state[[r, i]] ← cell
+                    acc ← acc + cell * q[[hbase + i]]
                 }
 
                 let f32 scale ← 1.0 / √ (dim ↦ f32)
@@ -997,8 +1049,10 @@ kernel moe_experts_gate_up_swiglu_batch<size B, size EF, size K, size BK, size D
 
     for from act_out at [bk, f] thread lane {
         if k_dim ∈ 1 … 256 and bk ∈ 0 … 16777215 and f ∈ 0 … 16383 and f_dim ∈ 1 … 16383 and d_dim ∈ 1 … 16383 {
-            let i32 b ← bk / k_dim
-            let i32 k ← bk % k_dim
+            # Preserve the guarded flattened-lane bound through division for KIR indexing.
+            let i32 lane_bk ← bk ∧ 16777215
+            let i32 b ← lane_bk / k_dim
+            let i32 k ← lane_bk % k_dim
 
             if b ≺ active_b and b ≺ B {
                 let i32 e ← idx[[b, k]]
@@ -1082,6 +1136,8 @@ kernel sigmoid_gate_add_batch<size B, size D>(tensor<f32, [B, D]> a, tensor<f32,
 
 +++ faber test
 import from "gradus:decode_hybrid_kernels" let dhk
+import from "gradus:decode_step" let ds
+import from "gradus:dtype" let dtype
 
 fn close(f32 a, f32 b) → bool {
     return (a - b).abs() ≺ 0.0001
@@ -1531,4 +1587,316 @@ test "decode_hybrid_kernels batched MoE routing and experts match B=1" {
     let f32 w1 ← s2 / (s0 + s2)
     assert close(m_out[[0, 0]], silu1 * (w0 * 1.0 + w1 * 3.0))
     assert close(m_out[[1, 0]], silu1 * (w1 * 1.0 + w0 * 3.0))
+}
+
+test "decode_hybrid_kernels batched gate/up maps flattened lanes with three routes" {
+    mut tensor<f32, [4, 1]> wg ← tf32[4, 1] {}
+    mut tensor<f32, [4, 1]> wu ← tf32[4, 1] {}
+    for exclusive 4 let r {
+        wg[[r, 0]] ← 1.0
+        wu[[r, 0]] ← (r + 1) ↦ f32
+    }
+    mut tensor<f32, [2, 1]> x ← tf32[2, 1] {}
+    x[[0, 0]] ← 1.0
+    x[[1, 0]] ← 2.0
+    mut tensor<i32, [2, 3]> idx ← ti32[2, 3] {}
+    idx[[0, 1]] ← -1
+    idx[[0, 2]] ← 1
+    idx[[1, 0]] ← 1
+    idx[[1, 1]] ← 2
+    mut tensor<f32, [6, 2]> act ← tf32[6, 2] {}
+    let f32 silu1 ← 1.0 / (1.0 + (-1.0 ∷ f32).exp())
+    let f32 silu2 ← 2.0 / (1.0 + (-2.0 ∷ f32).exp())
+
+    act[[1, 0]] ← 1.0
+    act[[4, 0]] ← 1.0
+    dhk.moe_experts_gate_up_swiglu_batch(wg, wu, x, idx, mut act, 2)
+    assert close(act[[0, 0]], silu1)
+    assert act[[1, 0]] ≡ 0.0
+    assert close(act[[2, 1]], 4.0 * silu1)
+    assert close(act[[3, 0]], 6.0 * silu2)
+    assert act[[4, 0]] ≡ 0.0
+    assert close(act[[5, 1]], 4.0 * silu2)
+
+    dhk.moe_experts_gate_up_swiglu_batch(wg, wu, x, idx, mut act, 1)
+    assert close(act[[2, 1]], 4.0 * silu1)
+    for range 3 ‥ 6 let bk {
+        assert act[[bk, 0]] ≡ 0.0 and act[[bk, 1]] ≡ 0.0
+    }
+}
+
+fn max_abs_1d<size N>(tensor<f32, [N]> v) → f32 {
+    mut f32 m ← 0.0 ∷ f32
+    for exclusive N let i {
+        let f32 a ← v[[i]].abs()
+        if a ≻ m { m ← a }
+    }
+    return m
+}
+
+fn max_abs_diff_1d<size N>(tensor<f32, [N]> got, tensor<f32, [N]> want) → f32 {
+    mut f32 worst ← 0.0 ∷ f32
+    for exclusive N let i {
+        let f32 g ← got[[i]]
+        assert dtype.finite(g)
+        let f32 w ← want[[i]]
+        assert dtype.finite(w)
+        let f32 e ← (g - w).abs()
+        if e ≻ worst { worst ← e }
+    }
+    return worst
+}
+
+fn max_abs_diff_2d<size R, size C>(tensor<f32, [R, C]> got, tensor<f32, [R, C]> want) → f32 {
+    mut f32 worst ← 0.0 ∷ f32
+    for exclusive R let r {
+        for exclusive C let c {
+            let f32 g ← got[[r, c]]
+            assert dtype.finite(g)
+            let f32 w ← want[[r, c]]
+            assert dtype.finite(w)
+            let f32 e ← (g - w).abs()
+            if e ≻ worst { worst ← e }
+        }
+    }
+    return worst
+}
+
+test "decode_hybrid_kernels deltanet_four_proj matches four separate gemvs on complete target-width buffers" {
+    # DeltaNet target widths: ConvCh = 8192, RecRows = 4096, VH = 32, input D = 8.
+    mut tensor<f32, [8192, 8]> wqkv ← tf32[8192, 8] {}
+    mut tensor<f32, [4096, 8]> wgate ← tf32[4096, 8] {}
+    mut tensor<f32, [32, 8]> wbeta ← tf32[32, 8] {}
+    mut tensor<f32, [32, 8]> walpha ← tf32[32, 8] {}
+    for exclusive 8192 let r {
+        for exclusive 8 let c {
+            wqkv[[r, c]] ← (((r * 7 + c * 13) % 17) ↦ f32) * 0.03125 - 0.25
+        }
+    }
+    for exclusive 4096 let r {
+        for exclusive 8 let c {
+            wgate[[r, c]] ← (((r * 11 + c * 5) % 13) ↦ f32) * 0.0625 - 0.375
+        }
+    }
+    for exclusive 32 let r {
+        for exclusive 8 let c {
+            wbeta[[r, c]] ← (((r * 3 + c * 7) % 11) ↦ f32) * 0.125 - 0.5
+            walpha[[r, c]] ← (((r * 5 + c * 3) % 9) ↦ f32) * 0.25 - 1.0
+        }
+    }
+
+    mut tensor<f32, [8192]> qkv_fused ← tf32[8192] {}
+    mut tensor<f32, [4096]> z_fused ← tf32[4096] {}
+    mut tensor<f32, [32]> beta_fused ← tf32[32] {}
+    mut tensor<f32, [32]> alpha_fused ← tf32[32] {}
+    mut tensor<f32, [8192]> qkv_ref ← tf32[8192] {}
+    mut tensor<f32, [4096]> z_ref ← tf32[4096] {}
+    mut tensor<f32, [32]> beta_ref ← tf32[32] {}
+    mut tensor<f32, [32]> alpha_ref ← tf32[32] {}
+
+    # Independent drift: three successive inputs through the same fused launch.
+    for range 0 ‥ 3 let step_no {
+        mut tensor<f32, [8]> xn ← tf32[8] {}
+        for exclusive 8 let c {
+            xn[[c]] ← ((((c * 3 + step_no * 5) % 7) ↦ f32) * 0.25 - 0.75)
+        }
+
+        dhk.deltanet_four_proj(wqkv, wgate, wbeta, walpha, xn, mut qkv_fused, mut z_fused, mut beta_fused, mut alpha_fused)
+        ds.gemv(wqkv, xn, mut qkv_ref)
+        ds.gemv(wgate, xn, mut z_ref)
+        ds.gemv(wbeta, xn, mut beta_ref)
+        ds.gemv(walpha, xn, mut alpha_ref)
+
+        assert max_abs_1d(qkv_ref) ≻ 0.1
+        assert max_abs_1d(z_ref) ≻ 0.1
+        assert max_abs_1d(beta_ref) ≻ 0.01
+        assert max_abs_1d(alpha_ref) ≻ 0.01
+        assert max_abs_diff_1d(qkv_fused, qkv_ref) ≺ 0.000001
+        assert max_abs_diff_1d(z_fused, z_ref) ≺ 0.000001
+        assert max_abs_diff_1d(beta_fused, beta_ref) ≺ 0.000001
+        assert max_abs_diff_1d(alpha_fused, alpha_ref) ≺ 0.000001
+    }
+}
+
+test "decode_hybrid_kernels delta_net_update_readout matches unfused update+readout on complete buffers" {
+    # RecRows = 8, RecCols = 4 -> VH = 2 value heads of dim 4.
+    mut tensor<f32, [8, 4]> prev ← tf32[8, 4] {}
+    mut tensor<f32, [8, 4]> fused_state ← tf32[8, 4] {}
+    mut tensor<f32, [8, 4]> ref_state ← tf32[8, 4] {}
+    mut tensor<f32, [8]> k ← tf32[8] {}
+    mut tensor<f32, [8]> v ← tf32[8] {}
+    mut tensor<f32, [8]> q ← tf32[8] {}
+    mut tensor<f32, [2]> decay ← tf32[2] {}
+    mut tensor<f32, [2]> beta ← tf32[2] {}
+    mut tensor<f32, [8]> out_fused ← tf32[8] {}
+    mut tensor<f32, [8]> out_ref ← tf32[8] {}
+    for exclusive 8 let r {
+        for exclusive 4 let c {
+            prev[[r, c]] ← (((r * 5 + c * 7) % 11) ↦ f32) * 0.125 - 0.5
+        }
+        k[[r]] ← (((r * 3) % 7) ↦ f32) * 0.25 - 0.625
+        v[[r]] ← (((r * 5) % 9) ↦ f32) * 0.5 - 1.5
+        q[[r]] ← (((r * 7) % 9) ↦ f32) * 0.25 - 0.875
+    }
+    decay[[0]] ← 0.75
+    decay[[1]] ← 0.5
+    beta[[0]] ← 0.875
+    beta[[1]] ← 0.625
+
+    dhk.delta_net_update_readout(prev, k, v, q, decay, beta, mut fused_state, mut out_fused)
+    dhk.delta_net_update(prev, k, v, decay, beta, mut ref_state)
+    dhk.delta_net_readout(ref_state, q, mut out_ref)
+
+    assert max_abs_1d(out_ref) ≻ 0.01
+    assert max_abs_diff_2d(fused_state, ref_state) ≺ 0.000001
+    assert max_abs_diff_1d(out_fused, out_ref) ≺ 0.000001
+}
+
+test "decode_hybrid_kernels delta_net_update_readout multi-step drift stays within 1e-6 of the unfused path" {
+    # 4 value heads of dim 3 -> RecRows = 12, RecCols = 3; 5 recurrent steps.
+    mut tensor<f32, [12, 3]> fused_state ← tf32[12, 3] {}
+    mut tensor<f32, [12, 3]> fused_next ← tf32[12, 3] {}
+    mut tensor<f32, [12, 3]> ref_state ← tf32[12, 3] {}
+    mut tensor<f32, [12, 3]> ref_next ← tf32[12, 3] {}
+    mut tensor<f32, [12]> k ← tf32[12] {}
+    mut tensor<f32, [12]> v ← tf32[12] {}
+    mut tensor<f32, [12]> q ← tf32[12] {}
+    mut tensor<f32, [4]> decay ← tf32[4] {}
+    mut tensor<f32, [4]> beta ← tf32[4] {}
+    mut tensor<f32, [12]> out_fused ← tf32[12] {}
+    mut tensor<f32, [12]> out_ref ← tf32[12] {}
+    for exclusive 12 let r {
+        for exclusive 3 let c {
+            fused_state[[r, c]] ← (((r * 7 + c * 5) % 13) ↦ f32) * 0.0625 - 0.375
+            ref_state[[r, c]] ← fused_state[[r, c]]
+        }
+        k[[r]] ← (((r * 5) % 7) ↦ f32) * 0.125 - 0.375
+        v[[r]] ← (((r * 3) % 11) ↦ f32) * 0.25 - 1.25
+        q[[r]] ← (((r * 9) % 13) ↦ f32) * 0.125 - 0.75
+    }
+    for exclusive 4 let h {
+        decay[[h]] ← 0.5 + (h ↦ f32) * 0.125
+        beta[[h]] ← 0.375 + (h ↦ f32) * 0.125
+    }
+
+    for range 0 ‥ 5 let step_no {
+        dhk.delta_net_update_readout(fused_state, k, v, q, decay, beta, mut fused_next, mut out_fused)
+        dhk.delta_net_update(ref_state, k, v, decay, beta, mut ref_next)
+        dhk.delta_net_readout(ref_next, q, mut out_ref)
+
+        assert max_abs_diff_2d(fused_next, ref_next) ≺ 0.000001
+        assert max_abs_diff_1d(out_fused, out_ref) ≺ 0.000001
+
+        fused_state ← copy fused_next
+        ref_state ← copy ref_next
+
+        # Feed the trajectory forward so drift cannot hide behind a fixed input.
+        for exclusive 12 let r {
+            v[[r]] ← v[[r]] * 0.75 + out_fused[[r]] * 0.125
+            q[[r]] ← q[[r]] * 0.875 - out_ref[[r]] * 0.0625
+        }
+    }
+}
+
+test "decode_hybrid_kernels fused four_proj + gates + update_readout chain matches the unfused chain over multiple steps" {
+    # Joint drift: D = 8, ConvCh = 12, RecRows = 6, VH = 2, RecCols = 3. Both fusions active
+    # on one side, four gemvs + separate update + readout on the other.
+    mut tensor<f32, [12, 8]> wqkv ← tf32[12, 8] {}
+    mut tensor<f32, [6, 8]> wgate ← tf32[6, 8] {}
+    mut tensor<f32, [2, 8]> wbeta ← tf32[2, 8] {}
+    mut tensor<f32, [2, 8]> walpha ← tf32[2, 8] {}
+    for exclusive 12 let r {
+        for exclusive 8 let c {
+            wqkv[[r, c]] ← (((r * 7 + c * 13) % 17) ↦ f32) * 0.03125 - 0.25
+        }
+    }
+    for exclusive 6 let r {
+        for exclusive 8 let c {
+            wgate[[r, c]] ← (((r * 11 + c * 5) % 13) ↦ f32) * 0.0625 - 0.375
+        }
+    }
+    for exclusive 2 let r {
+        for exclusive 8 let c {
+            wbeta[[r, c]] ← (((r * 3 + c * 7) % 11) ↦ f32) * 0.125 - 0.5
+            walpha[[r, c]] ← (((r * 5 + c * 3) % 9) ↦ f32) * 0.25 - 1.0
+        }
+    }
+    mut tensor<f32, [2]> dt_bias ← tf32[2] {}
+    mut tensor<f32, [2]> a_row ← tf32[2] {}
+    dt_bias[[0]] ← 0.25
+    dt_bias[[1]] ← -0.5
+    a_row[[0]] ← -1.0
+    a_row[[1]] ← -0.75
+
+    mut tensor<f32, [6]> k ← tf32[6] {}
+    mut tensor<f32, [6]> v ← tf32[6] {}
+    mut tensor<f32, [6]> q ← tf32[6] {}
+    for exclusive 6 let r {
+        k[[r]] ← (((r * 3) % 7) ↦ f32) * 0.25 - 0.625
+        v[[r]] ← (((r * 5) % 9) ↦ f32) * 0.5 - 1.5
+        q[[r]] ← (((r * 7) % 9) ↦ f32) * 0.25 - 0.875
+    }
+
+    mut tensor<f32, [6, 3]> fused_state ← tf32[6, 3] {}
+    mut tensor<f32, [6, 3]> fused_next ← tf32[6, 3] {}
+    mut tensor<f32, [6, 3]> ref_state ← tf32[6, 3] {}
+    mut tensor<f32, [6, 3]> ref_next ← tf32[6, 3] {}
+    for exclusive 6 let r {
+        for exclusive 3 let c {
+            fused_state[[r, c]] ← (((r * 7 + c * 5) % 13) ↦ f32) * 0.0625 - 0.375
+            ref_state[[r, c]] ← fused_state[[r, c]]
+        }
+    }
+
+    mut tensor<f32, [8]> xn ← tf32[8] {}
+    mut tensor<f32, [12]> qkv_fused ← tf32[12] {}
+    mut tensor<f32, [6]> z_fused ← tf32[6] {}
+    mut tensor<f32, [2]> beta_raw_fused ← tf32[2] {}
+    mut tensor<f32, [2]> alpha_fused ← tf32[2] {}
+    mut tensor<f32, [2]> decay_fused ← tf32[2] {}
+    mut tensor<f32, [2]> beta_fused ← tf32[2] {}
+    mut tensor<f32, [6]> out_fused ← tf32[6] {}
+    mut tensor<f32, [12]> qkv_ref ← tf32[12] {}
+    mut tensor<f32, [6]> z_ref ← tf32[6] {}
+    mut tensor<f32, [2]> beta_raw_ref ← tf32[2] {}
+    mut tensor<f32, [2]> alpha_ref ← tf32[2] {}
+    mut tensor<f32, [2]> decay_ref ← tf32[2] {}
+    mut tensor<f32, [2]> beta_ref ← tf32[2] {}
+    mut tensor<f32, [6]> out_ref ← tf32[6] {}
+
+    for range 0 ‥ 5 let step_no {
+        for exclusive 8 let c {
+            xn[[c]] ← ((((c * 3 + step_no * 5) % 7) ↦ f32) * 0.25 - 0.75)
+        }
+
+        dhk.deltanet_four_proj(wqkv, wgate, wbeta, walpha, xn, mut qkv_fused, mut z_fused, mut beta_raw_fused, mut alpha_fused)
+        dhk.deltanet_gates(alpha_fused, dt_bias, a_row, beta_raw_fused, mut decay_fused, mut beta_fused)
+        dhk.delta_net_update_readout(fused_state, k, v, q, decay_fused, beta_fused, mut fused_next, mut out_fused)
+
+        ds.gemv(wqkv, xn, mut qkv_ref)
+        ds.gemv(wgate, xn, mut z_ref)
+        ds.gemv(wbeta, xn, mut beta_raw_ref)
+        ds.gemv(walpha, xn, mut alpha_ref)
+        dhk.deltanet_gates(alpha_ref, dt_bias, a_row, beta_raw_ref, mut decay_ref, mut beta_ref)
+        dhk.delta_net_update(ref_state, k, v, decay_ref, beta_ref, mut ref_next)
+        dhk.delta_net_readout(ref_next, q, mut out_ref)
+
+        assert max_abs_1d(qkv_ref) ≻ 0.1
+        assert max_abs_1d(out_ref) ≻ 0.01
+        assert max_abs_diff_1d(qkv_fused, qkv_ref) ≺ 0.000001
+        assert max_abs_diff_1d(z_fused, z_ref) ≺ 0.000001
+        assert max_abs_diff_1d(beta_raw_fused, beta_raw_ref) ≺ 0.000001
+        assert max_abs_diff_1d(alpha_fused, alpha_ref) ≺ 0.000001
+        assert max_abs_diff_1d(decay_fused, decay_ref) ≺ 0.000001
+        assert max_abs_diff_1d(beta_fused, beta_ref) ≺ 0.000001
+        assert max_abs_diff_2d(fused_next, ref_next) ≺ 0.000001
+        assert max_abs_diff_1d(out_fused, out_ref) ≺ 0.000001
+
+        fused_state ← copy fused_next
+        ref_state ← copy ref_next
+        for exclusive 6 let r {
+            v[[r]] ← v[[r]] * 0.75 + out_fused[[r]] * 0.125
+            q[[r]] ← q[[r]] * 0.875 - out_ref[[r]] * 0.0625
+        }
+    }
 }

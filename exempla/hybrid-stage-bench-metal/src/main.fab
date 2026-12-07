@@ -4,7 +4,8 @@ locale = "en"
 +++ faber
 # hybrid-stage-bench-metal: timed #138 Seam-5 hybrid/esoteric Metal ladder rung
 #   - O(C) sink softmax (`row_softmax_sink`, H=32, C=1024)
-#   - O(dim^2) DeltaNet recurrence (`deltanet_gates` + `delta_net_update` + `delta_net_readout`, VH=16, dim=128)
+#   - O(dim^2) DeltaNet recurrence (`deltanet_gates` + fused `delta_net_update_readout`, VH=16, dim=128)
+#   - Fused 4-output DeltaNet projection (`deltanet_four_proj`, ConvCh=8192, RecRows=4096, VH=32, D=2048)
 #   - O(dh) two-pass per-head RMSNorm (`rmsnorm_heads_inv` + `rmsnorm_heads_apply`, H=32, DH=128)
 #   - Query-tiled batched prefill (`layer_batch_tiled`, B=32, TileB=8, D=256, F=512, H=4, C=64)
 #
@@ -13,6 +14,7 @@ locale = "en"
 import from "gradus:decode_hybrid_kernels" let dhk
 import from "gradus:decode_step" let ds
 import from "gradus:decode_token" let dt
+import from "gradus:dtype" let dtype
 import from "norma:time" let time
 
 const int CALLS_PER_PASS = 64
@@ -57,6 +59,36 @@ fn oracle_sink_softmax_row(tensor<f32, [32, 1024]> rsi, tensor<f32, [32]> rsink,
     return (rsi[[h, c]] - m).exp() / denom
 }
 
+# Complete-buffer parity: every element of both buffers must be finite (fail closed on
+# NaN/Inf); returns the maximum absolute difference over the whole buffer.
+fn max_abs_diff_1d<size N>(tensor<f32, [N]> got, tensor<f32, [N]> want) → f32 {
+    mut f32 worst ← 0.0 ∷ f32
+    for exclusive N let i {
+        let f32 g ← got[[i]]
+        let f32 w ← want[[i]]
+        assert dtype.finite(g)
+        assert dtype.finite(w)
+        let f32 e ← (g - w).abs()
+        if e ≻ worst { worst ← e }
+    }
+    return worst
+}
+
+fn max_abs_diff_2d<size R, size C>(tensor<f32, [R, C]> got, tensor<f32, [R, C]> want) → f32 {
+    mut f32 worst ← 0.0 ∷ f32
+    for exclusive R let r {
+        for exclusive C let c {
+            let f32 g ← got[[r, c]]
+            let f32 w ← want[[r, c]]
+            assert dtype.finite(g)
+            assert dtype.finite(w)
+            let f32 e ← (g - w).abs()
+            if e ≻ worst { worst ← e }
+        }
+    }
+    return worst
+}
+
 fn oracle_deltanet_readout_row(tensor<f32, [2048, 128]> prev_state, tensor<f32, [2048]> q, tensor<f32, [2048]> k, tensor<f32, [2048]> v, tensor<f32, [16]> alpha, tensor<f32, [16]> dt_bias, tensor<f32, [16]> a_row, tensor<f32, [16]> beta_raw, int r) → f32 {
     let int dim ← 128
     let int h ← r / dim
@@ -95,7 +127,7 @@ fn oracle_rmsnorm_head_elem(tensor<f32, [4096]> x, tensor<f32, [128]> w, int j, 
 
 fn print_bench(string name, int pass_no, int calls, int elapsed_ns, int bytes_per_call) → void {
     let int us_per_call ← elapsed_ns / calls / 1000
-    let f64 gbps ← ((bytes_per_call * calls) ↦ f64) ÷ (elapsed_ns ↦ f64)
+    let f64 gbps ← ((bytes_per_call ↦ f64) * (calls ↦ f64)) ÷ (elapsed_ns ↦ f64)
     print "§0 pass=§1 calls=§2 ns=§3 us_per_call=§4 gbps=§5"(name, pass_no, calls, elapsed_ns, us_per_call, gbps)
 }
 
@@ -153,17 +185,20 @@ main {
         print_bench("bench_sink_softmax", pass_no, CALLS_PER_PASS, elapsed, bytes_sink_softmax)
     }
 
-    # === 2. O(dim^2) DeltaNet recurrence: VH=16, RecCols=128, RecRows=2048 ===
+    # === 2. O(dim^2) DeltaNet recurrence: VH=16, RecCols=128, RecRows=2048 (fused update+readout) ===
     let tensor<f32, [2048, 128]> d_state ← tf32[2048, 128] {}
     mut tensor<f32, [2048, 128]> prev_state ← tf32[2048, 128] {}
     mut tensor<f32, [2048, 128]> next_state ← tf32[2048, 128] {}
+    mut tensor<f32, [2048, 128]> ref_state ← tf32[2048, 128] {}
     synth_f32_mat(d_state, mut prev_state, 23 ∷ i32, 0.1 ∷ f32)
 
     let tensor<f32, [2048]> d_dnv ← tf32[2048] {}
     mut tensor<f32, [2048]> dn_q ← tf32[2048] {}
     mut tensor<f32, [2048]> dn_k ← tf32[2048] {}
     mut tensor<f32, [2048]> dn_v ← tf32[2048] {}
+    mut tensor<f32, [2048]> dn_v_step ← tf32[2048] {}
     mut tensor<f32, [2048]> dn_out ← tf32[2048] {}
+    mut tensor<f32, [2048]> dn_ref_out ← tf32[2048] {}
     synth_f32_vec(d_dnv, mut dn_q, 29 ∷ i32, 0.25 ∷ f32)
     synth_f32_vec(d_dnv, mut dn_k, 31 ∷ i32, 0.25 ∷ f32)
     synth_f32_vec(d_dnv, mut dn_v, 37 ∷ i32, 0.5 ∷ f32)
@@ -181,7 +216,9 @@ main {
     synth_f32_vec(d_dng, mut dn_beta_raw, 53 ∷ i32, 0.3 ∷ f32)
 
     ds.prime2(next_state, mut sink)
+    ds.prime2(ref_state, mut sink)
     ds.prime1(dn_out, mut sink)
+    ds.prime1(dn_ref_out, mut sink)
     ds.prime1(dn_decay, mut sink)
     ds.prime1(dn_beta, mut sink)
 
@@ -191,22 +228,214 @@ main {
         let int started ← time.monotonic()
         for exclusive CALLS_PER_PASS let ? {
             dhk.deltanet_gates(dn_alpha, dn_dt_bias, dn_a_row, dn_beta_raw, mut dn_decay, mut dn_beta)
-            dhk.delta_net_update(prev_state, dn_k, dn_v, dn_decay, dn_beta, mut next_state)
-            dhk.delta_net_readout(next_state, dn_q, mut dn_out)
+            dhk.delta_net_update_readout(prev_state, dn_k, dn_v, dn_q, dn_decay, dn_beta, mut next_state, mut dn_out)
         }
         let f32 sync_dn ← dn_out[[0]]
         let int elapsed ← time.monotonic() - started
         if pass_no ≡ 1 {
+            # Complete-buffer parity against the unfused update + readout pair, plus the
+            # host oracle on every row (not a prefix).
+            dhk.delta_net_update(prev_state, dn_k, dn_v, dn_decay, dn_beta, mut ref_state)
+            dhk.delta_net_readout(ref_state, dn_q, mut dn_ref_out)
+            let f32 state_err ← max_abs_diff_2d(next_state, ref_state)
+            let f32 out_err ← max_abs_diff_1d(dn_out, dn_ref_out)
             mut f32 max_err ← 0.0
-            for exclusive 8 let r {
+            for exclusive 2048 let r {
                 let f32 err ← (dn_out[[r]] - oracle_deltanet_readout_row(prev_state, dn_q, dn_k, dn_v, dn_alpha, dn_dt_bias, dn_a_row, dn_beta_raw, r)).abs()
                 if err ≻ max_err { max_err ← err }
             }
-            print "verify_deltanet row0=§0 max_err=§1"(sync_dn, max_err)
+            print "verify_deltanet_fused row0=§0 state_err=§1 out_err=§2 oracle_err=§3"(sync_dn, state_err, out_err, max_err)
+            assert state_err ≺ 0.0001
+            assert out_err ≺ 0.0001
             assert max_err ≺ 0.0005
+
+            # Independent multi-step drift: each trajectory feeds its own state forward.
+            mut tensor<f32, [2048, 128]> fused_traj ← copy prev_state
+            mut tensor<f32, [2048, 128]> ref_traj ← copy prev_state
+            for range 0 ‥ 4 let step_no {
+                synth_f32_vec(d_dnv, mut dn_v_step, (37 + step_no * 3) ↦ i32 ⊥ 0, 0.5 ∷ f32)
+                dhk.delta_net_update_readout(fused_traj, dn_k, dn_v_step, dn_q, dn_decay, dn_beta, mut next_state, mut dn_out)
+                dhk.delta_net_update(ref_traj, dn_k, dn_v_step, dn_decay, dn_beta, mut ref_state)
+                dhk.delta_net_readout(ref_state, dn_q, mut dn_ref_out)
+                let f32 step_state_err ← max_abs_diff_2d(next_state, ref_state)
+                let f32 step_out_err ← max_abs_diff_1d(dn_out, dn_ref_out)
+                print "verify_deltanet_fused_step step=§0 state_err=§1 out_err=§2"(step_no, step_state_err, step_out_err)
+                assert step_state_err ≺ 0.0001
+                assert step_out_err ≺ 0.0001
+                fused_traj ← copy next_state
+                ref_traj ← copy ref_state
+            }
         }
         print_bench("bench_deltanet_recurrence", pass_no, CALLS_PER_PASS, elapsed, bytes_deltanet)
+
+        # Unfused comparison rung (separate update + readout) for the same work.
+        let int started_ref ← time.monotonic()
+        for exclusive CALLS_PER_PASS let ? {
+            dhk.delta_net_update(prev_state, dn_k, dn_v, dn_decay, dn_beta, mut ref_state)
+            dhk.delta_net_readout(ref_state, dn_q, mut dn_ref_out)
+        }
+        let f32 sync_dn_ref ← dn_ref_out[[0]]
+        let int elapsed_ref ← time.monotonic() - started_ref
+        print "sync_deltanet_unfused pass=§0 row0=§1"(pass_no, sync_dn_ref)
+        print_bench("bench_deltanet_recurrence_unfused", pass_no, CALLS_PER_PASS, elapsed_ref, bytes_deltanet)
     }
+
+    # === 2b. Fused 4-output DeltaNet projection at target widths: ConvCh=8192, RecRows=4096, VH=32, D=2048 ===
+    let tensor<f32, [8192, 2048]> d_wqkv ← tf32[8192, 2048] {}
+    mut tensor<f32, [8192, 2048]> fp_wqkv ← tf32[8192, 2048] {}
+    synth_f32_mat(d_wqkv, mut fp_wqkv, 107 ∷ i32, 0.02 ∷ f32)
+    let tensor<f32, [4096, 2048]> d_wgate ← tf32[4096, 2048] {}
+    mut tensor<f32, [4096, 2048]> fp_wgate ← tf32[4096, 2048] {}
+    synth_f32_mat(d_wgate, mut fp_wgate, 109 ∷ i32, 0.02 ∷ f32)
+    let tensor<f32, [32, 2048]> d_wsmall ← tf32[32, 2048] {}
+    mut tensor<f32, [32, 2048]> fp_wbeta ← tf32[32, 2048] {}
+    mut tensor<f32, [32, 2048]> fp_walpha ← tf32[32, 2048] {}
+    synth_f32_mat(d_wsmall, mut fp_wbeta, 113 ∷ i32, 0.05 ∷ f32)
+    synth_f32_mat(d_wsmall, mut fp_walpha, 127 ∷ i32, 0.05 ∷ f32)
+    let tensor<f32, [2048]> d_xn ← tf32[2048] {}
+    mut tensor<f32, [2048]> fp_xn ← tf32[2048] {}
+    synth_f32_vec(d_xn, mut fp_xn, 131 ∷ i32, 1.0 ∷ f32)
+
+    mut tensor<f32, [8192]> fp_qkv ← tf32[8192] {}
+    mut tensor<f32, [4096]> fp_z ← tf32[4096] {}
+    mut tensor<f32, [32]> fp_beta ← tf32[32] {}
+    mut tensor<f32, [32]> fp_alpha ← tf32[32] {}
+    mut tensor<f32, [8192]> fp_qkv_ref ← tf32[8192] {}
+    mut tensor<f32, [4096]> fp_z_ref ← tf32[4096] {}
+    mut tensor<f32, [32]> fp_beta_ref ← tf32[32] {}
+    mut tensor<f32, [32]> fp_alpha_ref ← tf32[32] {}
+    ds.prime1(fp_qkv, mut sink)
+    ds.prime1(fp_z, mut sink)
+    ds.prime1(fp_beta, mut sink)
+    ds.prime1(fp_alpha, mut sink)
+    ds.prime1(fp_qkv_ref, mut sink)
+    ds.prime1(fp_z_ref, mut sink)
+    ds.prime1(fp_beta_ref, mut sink)
+    ds.prime1(fp_alpha_ref, mut sink)
+
+    let int bytes_four_proj ← (8192 * 2048 + 4096 * 2048 + 32 * 2048 * 2 + 2048 + 8192 + 4096 + 64) * 4
+
+    for exclusive PASSES let pass_no {
+        let int started_fp ← time.monotonic()
+        for exclusive CALLS_PER_PASS let ? {
+            dhk.deltanet_four_proj(fp_wqkv, fp_wgate, fp_wbeta, fp_walpha, fp_xn, mut fp_qkv, mut fp_z, mut fp_beta, mut fp_alpha)
+        }
+        let f32 sync_fp ← fp_qkv[[0]]
+        let int elapsed_fp ← time.monotonic() - started_fp
+        print_bench("bench_deltanet_four_proj_fused", pass_no, CALLS_PER_PASS, elapsed_fp, bytes_four_proj)
+
+        let int started_fp_ref ← time.monotonic()
+        for exclusive CALLS_PER_PASS let ? {
+            ds.gemv(fp_wqkv, fp_xn, mut fp_qkv_ref)
+            ds.gemv(fp_wgate, fp_xn, mut fp_z_ref)
+            ds.gemv(fp_wbeta, fp_xn, mut fp_beta_ref)
+            ds.gemv(fp_walpha, fp_xn, mut fp_alpha_ref)
+        }
+        let f32 sync_fp_ref ← fp_qkv_ref[[0]]
+        let int elapsed_fp_ref ← time.monotonic() - started_fp_ref
+        print_bench("bench_deltanet_four_proj_separate", pass_no, CALLS_PER_PASS, elapsed_fp_ref, bytes_four_proj)
+
+        if pass_no ≡ 1 {
+            # Complete target-width buffers (8192 / 4096 / 32 / 32) over three successive
+            # inputs, every element checked finite.
+            for range 0 ‥ 3 let step_no {
+                synth_f32_vec(d_xn, mut fp_xn, (131 + step_no * 7) ↦ i32 ⊥ 0, 1.0 ∷ f32)
+                dhk.deltanet_four_proj(fp_wqkv, fp_wgate, fp_wbeta, fp_walpha, fp_xn, mut fp_qkv, mut fp_z, mut fp_beta, mut fp_alpha)
+                ds.gemv(fp_wqkv, fp_xn, mut fp_qkv_ref)
+                ds.gemv(fp_wgate, fp_xn, mut fp_z_ref)
+                ds.gemv(fp_wbeta, fp_xn, mut fp_beta_ref)
+                ds.gemv(fp_walpha, fp_xn, mut fp_alpha_ref)
+                let f32 qkv_err ← max_abs_diff_1d(fp_qkv, fp_qkv_ref)
+                let f32 z_err ← max_abs_diff_1d(fp_z, fp_z_ref)
+                let f32 beta_err ← max_abs_diff_1d(fp_beta, fp_beta_ref)
+                let f32 alpha_err ← max_abs_diff_1d(fp_alpha, fp_alpha_ref)
+                print "verify_deltanet_four_proj step=§0 qkv_err=§1 z_err=§2 beta_err=§3 alpha_err=§4 row0=§5/§6"(step_no, qkv_err, z_err, beta_err, alpha_err, sync_fp, sync_fp_ref)
+                assert qkv_err ≺ 0.0001
+                assert z_err ≺ 0.0001
+                assert beta_err ≺ 0.000001
+                assert alpha_err ≺ 0.000001
+            }
+            synth_f32_vec(d_xn, mut fp_xn, 131 ∷ i32, 1.0 ∷ f32)
+        }
+    }
+
+    # === 2c. Joint chain: four_proj -> gates -> update_readout, VH=32, RecCols=128, RecRows=4096 ===
+    mut tensor<f32, [32]> jg_alpha ← tf32[32] {}
+    mut tensor<f32, [32]> jg_dt_bias ← tf32[32] {}
+    mut tensor<f32, [32]> jg_a_row ← tf32[32] {}
+    mut tensor<f32, [32]> jg_beta_raw ← tf32[32] {}
+    mut tensor<f32, [32]> jg_decay ← tf32[32] {}
+    mut tensor<f32, [32]> jg_beta ← tf32[32] {}
+    mut tensor<f32, [32]> jg_beta_raw_ref ← tf32[32] {}
+    mut tensor<f32, [32]> jg_alpha_ref ← tf32[32] {}
+    mut tensor<f32, [32]> jg_decay_ref ← tf32[32] {}
+    mut tensor<f32, [32]> jg_beta_ref ← tf32[32] {}
+    let tensor<f32, [32]> d_g32 ← tf32[32] {}
+    synth_f32_vec(d_g32, mut jg_dt_bias, 137 ∷ i32, 0.2 ∷ f32)
+    synth_f32_vec(d_g32, mut jg_a_row, 139 ∷ i32, -0.5 ∷ f32)
+
+    let tensor<f32, [4096]> d_jv ← tf32[4096] {}
+    mut tensor<f32, [4096]> j_k ← tf32[4096] {}
+    mut tensor<f32, [4096]> j_v ← tf32[4096] {}
+    mut tensor<f32, [4096]> j_q ← tf32[4096] {}
+    mut tensor<f32, [4096]> j_out ← tf32[4096] {}
+    mut tensor<f32, [4096]> j_out_ref ← tf32[4096] {}
+    mut tensor<f32, [4096]> j_z_ref ← tf32[4096] {}
+    mut tensor<f32, [8192]> j_qkv_ref ← tf32[8192] {}
+    synth_f32_vec(d_jv, mut j_k, 149 ∷ i32, 0.25 ∷ f32)
+    synth_f32_vec(d_jv, mut j_v, 151 ∷ i32, 0.5 ∷ f32)
+    synth_f32_vec(d_jv, mut j_q, 157 ∷ i32, 0.25 ∷ f32)
+
+    let tensor<f32, [4096, 128]> d_jstate ← tf32[4096, 128] {}
+    mut tensor<f32, [4096, 128]> j_state ← tf32[4096, 128] {}
+    mut tensor<f32, [4096, 128]> j_state_ref ← tf32[4096, 128] {}
+    mut tensor<f32, [4096, 128]> j_next ← tf32[4096, 128] {}
+    mut tensor<f32, [4096, 128]> j_next_ref ← tf32[4096, 128] {}
+    synth_f32_mat(d_jstate, mut j_state, 163 ∷ i32, 0.1 ∷ f32)
+    j_state_ref ← copy j_state
+    ds.prime2(j_next, mut sink)
+    ds.prime2(j_next_ref, mut sink)
+    ds.prime1(j_out, mut sink)
+    ds.prime1(j_out_ref, mut sink)
+
+    for range 0 ‥ 4 let step_no {
+        synth_f32_vec(d_xn, mut fp_xn, (173 + step_no * 11) ↦ i32 ⊥ 0, 1.0 ∷ f32)
+
+        # Fused: one projection launch, one recurrence launch.
+        dhk.deltanet_four_proj(fp_wqkv, fp_wgate, fp_wbeta, fp_walpha, fp_xn, mut fp_qkv, mut fp_z, mut jg_beta_raw, mut jg_alpha)
+        dhk.deltanet_gates(jg_alpha, jg_dt_bias, jg_a_row, jg_beta_raw, mut jg_decay, mut jg_beta)
+        dhk.delta_net_update_readout(j_state, j_k, j_v, j_q, jg_decay, jg_beta, mut j_next, mut j_out)
+
+        # Unfused: four GEMVs, separate update and readout.
+        ds.gemv(fp_wqkv, fp_xn, mut j_qkv_ref)
+        ds.gemv(fp_wgate, fp_xn, mut j_z_ref)
+        ds.gemv(fp_wbeta, fp_xn, mut jg_beta_raw_ref)
+        ds.gemv(fp_walpha, fp_xn, mut jg_alpha_ref)
+        dhk.deltanet_gates(jg_alpha_ref, jg_dt_bias, jg_a_row, jg_beta_raw_ref, mut jg_decay_ref, mut jg_beta_ref)
+        dhk.delta_net_update(j_state_ref, j_k, j_v, jg_decay_ref, jg_beta_ref, mut j_next_ref)
+        dhk.delta_net_readout(j_next_ref, j_q, mut j_out_ref)
+
+        let f32 joint_qkv_err ← max_abs_diff_1d(fp_qkv, j_qkv_ref)
+        let f32 joint_z_err ← max_abs_diff_1d(fp_z, j_z_ref)
+        let f32 joint_beta_err ← max_abs_diff_1d(jg_beta_raw, jg_beta_raw_ref)
+        let f32 joint_alpha_err ← max_abs_diff_1d(jg_alpha, jg_alpha_ref)
+        let f32 joint_decay_err ← max_abs_diff_1d(jg_decay, jg_decay_ref)
+        let f32 joint_gate_err ← max_abs_diff_1d(jg_beta, jg_beta_ref)
+        let f32 joint_state_err ← max_abs_diff_2d(j_next, j_next_ref)
+        let f32 joint_out_err ← max_abs_diff_1d(j_out, j_out_ref)
+        print "verify_deltanet_joint step=§0 qkv_err=§1 z_err=§2 beta_raw_err=§3 alpha_err=§4 decay_err=§5 beta_err=§6 state_err=§7 out_err=§8"(step_no, joint_qkv_err, joint_z_err, joint_beta_err, joint_alpha_err, joint_decay_err, joint_gate_err, joint_state_err, joint_out_err)
+        assert joint_qkv_err ≺ 0.0001
+        assert joint_z_err ≺ 0.0001
+        assert joint_beta_err ≺ 0.000001
+        assert joint_alpha_err ≺ 0.000001
+        assert joint_decay_err ≺ 0.000001
+        assert joint_gate_err ≺ 0.000001
+        assert joint_state_err ≺ 0.0001
+        assert joint_out_err ≺ 0.0001
+        j_state ← copy j_next
+        j_state_ref ← copy j_next_ref
+    }
+    synth_f32_vec(d_xn, mut fp_xn, 131 ∷ i32, 1.0 ∷ f32)
 
     # === 3. O(dh) two-pass head norm: H=32, DH=128, N=4096 ===
     let tensor<f32, [4096]> d_hn ← tf32[4096] {}
