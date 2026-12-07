@@ -1,6 +1,8 @@
 # GOAL: dense-typed-assembly — pin weights at load; typed host graph
 
-**Status**: active — units 1–4 landed; REF-01 typed runners now call generic `load` + `TypedDenseLayer` + `dense_block_static`; unit 5 (delete bag wrappers, typed public routes for all geometries) still blocked on SEM008 size-param forwarding (need `687583b1`)
+**Status**: units 1–4 landed historically; the REF-01 runners and cached typed
+block have since retired. `dense_block_static` remains public in
+`gradus:transformer` with no in-tree consumer.
 **Created**: 2026-08-26
 **Campaign:** `—` (standalone; complementary to `kernel-purity-census`, not a purity wave)
 **Source:** operator session 2026-08-26 — contrast of `src/model/dense.fab` vs `src/kernel.fab`; Wave 0 carrier/admissions ruling
@@ -257,13 +259,14 @@ Closeout requires all of the following:
 ## Ledger
 
 Receipts describe their historical run; retired rows are not current APIs.
+Unit 5 records the original pending plan, not current caller work.
 
 | Unit | Status | Seat | Receipt | Notes |
 | --- | --- | --- | --- | --- |
 | 1 | done | direct | `faber check .` green | `DenseModel` + `load`; bag routes unchanged. Package MIR cannot execute `dense.load<16,…>` (namespace type args) — load is check-only until unit 4 unifies sizes from tensor/model args |
 | 2 | done | direct | `faber check .` green | `@ kernel @ public rmsnorm<size T, D>` + `swiglu_hidden`; bag renamed `rmsnorm_carrier` (SEM005) |
 | 3 | done | direct | `faber check .` green; `transformer.proba` dense-block rows still pass | `dense_block_static` ordinary assembler (the cached twin has since retired with the staged carrier); QKV uses typed kernels |
-| 4 | done (REF-01 on generic load) | direct | source rewrite; package proba still blocked on in-union `@ conversion` PARSE018 (`68c0e69e`) | `forward_ref01` / `prefill_ref01` / `decode_step_ref01` now `load<16,8,16,8,16>` + `_typed_ref01` + `dense_block_static` (the cached twin has since retired with the staged carrier). Deleted `DenseModelRef01` / `load_ref01` / `Ref01Layer` / `dense_block_ref01`. Bag `forward` still the public runner. `decode_block` still bag. |
+| 4 | done (REF-01 on generic load) | direct | source rewrite; package proba still blocked on in-union `@ conversion` PARSE018 (`68c0e69e`) | At landing, `forward_ref01` / `prefill_ref01` / `decode_step_ref01` used `load<16,8,16,8,16>` + `_typed_ref01` + `dense_block_static`; those runners have since retired. The unit deleted `DenseModelRef01` / `load_ref01` / `Ref01Layer` / `dense_block_ref01` and left the bag-based `forward` and `decode_block` in place at the time. |
 | 5 | pending | — | — | Callers, delete bag wrappers, docs still pending on SEM008 size-param forwarding (need `687583b1`: generic `forward<T,D,…>` cannot call `dense_block_static<T,D,…>`). Standalone `@ conversion` (`68c0e69e`) is the proof oracle, not a write blocker. |
 
 ## Open questions
