@@ -45,6 +45,11 @@ have to see load, diagnostics, or generation control inside a device body.
 
 ## Problem
 
+The problem statement, proposal, and lowering sketch below describe the
+original carrier-era plan, not the current public surface. The staged
+transformer rows and cached typed twin have since retired;
+`dense_block_static` remains.
+
 `src/kernel.fab` is a typed contract: shapes live in the signature
 (`tf32[8,960]`, `tf32[1,960]`, `tf32[36,960]`), bodies are glyphs (`·`,
 `⊙`, `.rms_norm`, `.transpose()`), and host admission stays outside the
@@ -74,10 +79,6 @@ The kernel-purity campaign explicitly does **not** own this file
 purity edits”). Leaving it unowned keeps the REF-01 host assembly on the
 carrier after Wave 0 said weights exit at load.
 
-The problem statement and proposal below describe the original carrier-era
-state, not the current public surface. The staged transformer rows and cached
-typed twin have since retired; `dense_block_static` remains.
-
 ## Proposal
 
 Split the dense surface on the Wave 0 seam. Do not pretty-print the bag
@@ -106,9 +107,9 @@ inside `forward`.
 
 ### 3. Typed block, then a kernel-shaped assembler
 
-`transformer.dense_block` and `dense_block_cached` stay bag-in, bag-out
-today (`src/transformer.fab` ~L408 / ~L475). The graph cannot become clean
-while it calls those. Land typed twins (`dense_block<size T, D, …>`) that
+At the time, `transformer.dense_block` and `dense_block_cached` were
+bag-in, bag-out. The graph could not become clean while it called those.
+The plan was to land typed twins (`dense_block<size T, D, …>`) that
 compose typed `nn.linear` and a typed `rmsnorm` (land the rmsnorm twin in
 this goal if purity Wave 1 has not). `dense.fab` remains an assembler: it
 does not inline the block glyphs and fork from `transformer.fab`.
