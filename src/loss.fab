@@ -670,6 +670,157 @@ kernel ce_masked_backward<size T, size V>(tensor<f32, [T, V]> logits, tensor<i32
     }
 }
 
+# Warp-coalesced single-pass strided online logsumexp phase 1 over [T, V] logits.
+# Lane `[t, p]` strides columns `c = p, p + P, ... < V` so adjacent lanes read
+# adjacent elements. Empty partitions (`p >= V`) and all--Inf partitions write
+# `pmx = -Inf, psm = 0.0` so phase 2 treats -Inf as zero mass whenever any finite
+# or +Inf logit exists in the row, while NaN always propagates via `pmx = NaN, psm = NaN`.
+@ public
+kernel ce_strided_part<size T, size V, size P>(tensor<f32, [T, P]> dom, tensor<f32, [T, V]> logits, mut tensor<f32, [T, P]> pmx, mut tensor<f32, [T, P]> psm) → void {
+    let i32 p_step ← P ↦ i32 ⊥ 1
+    let i32 v_len ← V ↦ i32 ⊥ 0
+
+    for from dom at [t, p] thread lane {
+        let f32 ninf ← -1.0 ∷ f32 / 0.0 ∷ f32
+        mut bool has_val ← false
+        mut bool has_nan ← false
+        mut f32 m ← ninf
+        mut f32 acc ← 0.0 ∷ f32
+
+        if p_step ≻ 0 and p ≺ v_len {
+            let i32 steps ← (v_len - 1 - p) / p_step + 1
+
+            for exclusive steps let step_idx {
+                let i32 c ← p + step_idx * p_step
+
+                if c ≽ 0 and c ≺ V {
+                    let f32 x ← logits[[t, c]]
+
+                    if x ≢ x {
+                        has_nan ← true
+                    }
+                    elif x ≢ ninf {
+                        if not has_val {
+                            m ← x
+                            acc ← 1.0 ∷ f32
+                            has_val ← true
+                        }
+                        elif x ≻ m {
+                            acc ← acc * (m - x).exp() + 1.0 ∷ f32
+                            m ← x
+                        }
+                        else {
+                            acc ← acc + (x - m).exp()
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_nan {
+            let f32 qnan ← 0.0 ∷ f32 / 0.0 ∷ f32
+            pmx[[t, p]] ← qnan
+            psm[[t, p]] ← qnan
+        }
+        elif has_val {
+            pmx[[t, p]] ← m
+            psm[[t, p]] ← acc
+        }
+        else {
+            pmx[[t, p]] ← ninf
+            psm[[t, p]] ← 0.0 ∷ f32
+        }
+    }
+}
+
+# Stage 2 of strided online cross-entropy: combines `P` partial `(pmx, psm)` pairs
+# into shift-invariant `row_max[t]`, shifted `row_logsum[t] = ln(sum_c exp(z_c - row_max[t]))`,
+# and `loss[t] = (row_max[t] - logits[t, targets[t]]) + row_logsum[t]`.
+# Keeping `row_max` and `row_logsum` separate preserves shift invariance even for large
+# constant offsets (e.g. +1e8). Out-of-range targets emit `loss[t] = 0.0` without OOB reads.
+@ public
+kernel ce_strided_fin<size T, size V, size P>(tensor<f32, [T]> dom, tensor<f32, [T, V]> logits, tensor<i32, [T]> targets, tensor<f32, [T, P]> pmx, tensor<f32, [T, P]> psm, mut tensor<f32, [T]> row_max, mut tensor<f32, [T]> row_logsum, mut tensor<f32, [T]> loss) → void {
+    for from dom at [t] thread lane {
+        let f32 ninf ← -1.0 ∷ f32 / 0.0 ∷ f32
+        mut bool has_any ← false
+        mut bool has_nan ← false
+        mut f32 m ← ninf
+
+        for exclusive P let p {
+            let f32 ps ← psm[[t, p]]
+            let f32 pm ← pmx[[t, p]]
+
+            if ps ≢ ps or pm ≢ pm {
+                has_nan ← true
+            }
+            elif ps ≻ 0.0 ∷ f32 {
+                if not has_any or pm ≻ m {
+                    m ← pm
+                    has_any ← true
+                }
+            }
+        }
+
+        mut f32 lse_shifted ← 0.0 ∷ f32
+
+        if has_nan or not has_any {
+            lse_shifted ← 0.0 ∷ f32 / 0.0 ∷ f32
+
+            if has_nan {
+                m ← 0.0 ∷ f32 / 0.0 ∷ f32
+            }
+        }
+        else {
+            mut f32 total ← 0.0 ∷ f32
+
+            for exclusive P let p {
+                let f32 ps ← psm[[t, p]]
+
+                if ps ≻ 0.0 ∷ f32 {
+                    total ← total + ps * (pmx[[t, p]] - m).exp()
+                }
+            }
+
+            lse_shifted ← total.ln()
+        }
+
+        row_max[[t]] ← m
+        row_logsum[[t]] ← lse_shifted
+        let i32 tok ← targets[[t]]
+
+        if tok ≽ 0 and tok ≺ V {
+            loss[[t]] ← m - logits[[t, tok]] + lse_shifted
+        }
+        else {
+            loss[[t]] ← 0.0 ∷ f32
+        }
+    }
+}
+
+# Shift-invariant unmasked cross-entropy logit gradient from `(row_max, row_logsum)`:
+#   p = exp((logits[t, v] - row_max[t]) - row_logsum[t])
+#   dlogits[t, v] = (p - 1[v == targets[t]]) * inv_rows
+# Rows with out-of-range targets emit exact 0.0, matching `ce_strided_fin`.
+@ public
+kernel ce_logit_grad<size T, size V>(tensor<f32, [T, V]> logits, tensor<i32, [T]> targets, tensor<f32, [T]> row_max, tensor<f32, [T]> row_logsum, f32 inv_rows, mut tensor<f32, [T, V]> dlogits) → void {
+    for from logits at [t, v] thread lane let x {
+        let i32 tok ← targets[[t]]
+
+        if tok ≺ 0 or tok ≽ V {
+            dlogits[[t, v]] ← 0.0 ∷ f32
+        }
+        else {
+            mut f32 hit ← 0.0 ∷ f32
+
+            if v ≅ tok {
+                hit ← 1.0 ∷ f32
+            }
+
+            dlogits[[t, v]] ← ((x - row_max[[t]] - row_logsum[[t]]).exp() - hit) * inv_rows
+        }
+    }
+}
+
 @ public
 class CrossEntropyBackward {
     mut CrossEntropyStats stats
@@ -1527,4 +1678,117 @@ test "ce_masked_chunk_stats and ce_masked_merge_stats match ce_masked_row_stats 
     assert erm[4] ≡ rerm[4]
     assert elo[4] ≢ elo[4]
     assert else_f[4] ≢ else_f[4]
+}
+
+test "ce_strided_part, ce_strided_fin, and ce_logit_grad match ce_masked_row_stats for V < P, V > P, +1e8 shift, invalid targets, -Inf, and NaN" {
+    # Case 1: V = 10 > P = 4
+    mut tf32[2, 10] logits10 ← tf32[2, 10] {}
+
+    for exclusive 2 let t {
+        for exclusive 10 let c {
+            logits10[[t, c]] ← ((t * 7 + c * 3) % 11 ↦ f32) * 0.25 ∷ f32 - 1.25 ∷ f32
+        }
+    }
+
+    let tensor<i32, [2]> tgt10 ← [3, 9] ↦ tensor<i32, [2]>
+    let tf32[2] msk10 ← [1.0, 1.0] ↦ tf32[2]
+    mut tf32[2] rmax_a ← tf32[2] {}
+    mut tf32[2] rlse_a ← tf32[2] {}
+    mut tf32[2] rloss_a ← tf32[2] {}
+    mut tensor<i32, [2]> rinv_a ← tensor<i32, [2]> {}
+    mut tf32[2, 10] dl_a ← tf32[2, 10] {}
+    loss.ce_masked_row_stats(logits10, tgt10, msk10, mut rmax_a, mut rlse_a, mut rloss_a, mut rinv_a)
+    loss.ce_masked_backward(logits10, tgt10, msk10, rmax_a, rlse_a, 0.5 ∷ f32, mut dl_a)
+
+    let tf32[2, 4] pdom ← tf32[2, 4] {}
+    let tf32[2] rdom ← tf32[2] {}
+    mut tf32[2, 4] pmx ← tf32[2, 4] {}
+    mut tf32[2, 4] psm ← tf32[2, 4] {}
+    mut tf32[2] rmax_s ← tf32[2] {}
+    mut tf32[2] rlse_s ← tf32[2] {}
+    mut tf32[2] loss_s ← tf32[2] {}
+    mut tf32[2, 10] dl_s ← tf32[2, 10] {}
+    loss.ce_strided_part(pdom, logits10, mut pmx, mut psm)
+    loss.ce_strided_fin(rdom, logits10, tgt10, pmx, psm, mut rmax_s, mut rlse_s, mut loss_s)
+    loss.ce_logit_grad(logits10, tgt10, rmax_s, rlse_s, 0.5 ∷ f32, mut dl_s)
+
+    for exclusive 2 let t {
+        assert loss_s[[t]].approx(rloss_a[[t]], 0.00001 ∷ f32)
+
+        for exclusive 10 let c {
+            assert dl_s[[t, c]].approx(dl_a[[t, c]], 0.00001 ∷ f32)
+        }
+    }
+
+    # Case 2: V = 2 < P = 4 with +1e8 uniform shift (row 0) and out-of-range target -1 (row 1)
+    mut tf32[2, 2] logits2 ← tf32[2, 2] {}
+    logits2[[0, 0]] ← 1.0e8 ∷ f32
+    logits2[[0, 1]] ← 1.0e8 ∷ f32
+    logits2[[1, 0]] ← 0.0 ∷ f32
+    logits2[[1, 1]] ← 0.0 ∷ f32
+    let tensor<i32, [2]> tgt2 ← [0, -1] ↦ tensor<i32, [2]>
+    mut tf32[2, 4] pmx2 ← tf32[2, 4] {}
+    mut tf32[2, 4] psm2 ← tf32[2, 4] {}
+    mut tf32[2] rmax2 ← tf32[2] {}
+    mut tf32[2] rlse2 ← tf32[2] {}
+    mut tf32[2] loss2 ← tf32[2] {}
+    mut tf32[2, 2] dl2 ← tf32[2, 2] {}
+    loss.ce_strided_part(pdom, logits2, mut pmx2, mut psm2)
+    loss.ce_strided_fin(rdom, logits2, tgt2, pmx2, psm2, mut rmax2, mut rlse2, mut loss2)
+    loss.ce_logit_grad(logits2, tgt2, rmax2, rlse2, 1.0 ∷ f32, mut dl2)
+
+    # Row 0: shift-invariant loss = ln(2), grad = [-0.5, +0.5]
+    assert loss2[[0]].approx(0.69314718 ∷ f32, 0.0001 ∷ f32)
+    assert dl2[[0, 0]].approx(-0.5 ∷ f32, 0.0001 ∷ f32)
+    assert dl2[[0, 1]].approx(0.5 ∷ f32, 0.0001 ∷ f32)
+    # Row 1: invalid target emits exact 0.0 loss AND exact 0.0 gradient
+    assert loss2[[1]] ≡ 0.0 ∷ f32
+    assert dl2[[1, 0]] ≡ 0.0 ∷ f32
+    assert dl2[[1, 1]] ≡ 0.0 ∷ f32
+
+    # Case 3: [-Inf, -Inf, 0] with P=1 AND P=3 must both give exact 0.0 loss and 0.0 grad;
+    # [-Inf, -Inf, -Inf] and [0, NaN, 1] must propagate NaN.
+    let f32 ninf ← -1.0 ∷ f32 / 0.0 ∷ f32
+    let f32 nan_v ← 0.0 ∷ f32 / 0.0 ∷ f32
+    mut tf32[3, 3] logits3 ← tf32[3, 3] {}
+    logits3[[0, 0]] ← ninf
+    logits3[[0, 1]] ← ninf
+    logits3[[0, 2]] ← 0.0 ∷ f32
+    logits3[[1, 0]] ← ninf
+    logits3[[1, 1]] ← ninf
+    logits3[[1, 2]] ← ninf
+    logits3[[2, 0]] ← 0.0 ∷ f32
+    logits3[[2, 1]] ← nan_v
+    logits3[[2, 2]] ← 1.0 ∷ f32
+    let tensor<i32, [3]> tgt3 ← [2, 0, 2] ↦ tensor<i32, [3]>
+    let tf32[3] rdom3 ← tf32[3] {}
+    let tf32[3, 1] pdom1 ← tf32[3, 1] {}
+    mut tf32[3, 1] pmx_p1 ← tf32[3, 1] {}
+    mut tf32[3, 1] psm_p1 ← tf32[3, 1] {}
+    mut tf32[3] rmax_p1 ← tf32[3] {}
+    mut tf32[3] rlse_p1 ← tf32[3] {}
+    mut tf32[3] loss_p1 ← tf32[3] {}
+    mut tf32[3, 3] dl_p1 ← tf32[3, 3] {}
+    loss.ce_strided_part(pdom1, logits3, mut pmx_p1, mut psm_p1)
+    loss.ce_strided_fin(rdom3, logits3, tgt3, pmx_p1, psm_p1, mut rmax_p1, mut rlse_p1, mut loss_p1)
+    loss.ce_logit_grad(logits3, tgt3, rmax_p1, rlse_p1, 1.0 ∷ f32, mut dl_p1)
+
+    assert loss_p1[[0]] ≡ 0.0 ∷ f32
+    assert dl_p1[[0, 0]] ≡ 0.0 ∷ f32
+    assert dl_p1[[0, 1]] ≡ 0.0 ∷ f32
+    assert dl_p1[[0, 2]] ≡ 0.0 ∷ f32
+    assert loss_p1[[1]] ≢ loss_p1[[1]]
+    assert loss_p1[[2]] ≢ loss_p1[[2]]
+
+    let tf32[3, 3] pdom3 ← tf32[3, 3] {}
+    mut tf32[3, 3] pmx_p3 ← tf32[3, 3] {}
+    mut tf32[3, 3] psm_p3 ← tf32[3, 3] {}
+    mut tf32[3] rmax_p3 ← tf32[3] {}
+    mut tf32[3] rlse_p3 ← tf32[3] {}
+    mut tf32[3] loss_p3 ← tf32[3] {}
+    loss.ce_strided_part(pdom3, logits3, mut pmx_p3, mut psm_p3)
+    loss.ce_strided_fin(rdom3, logits3, tgt3, pmx_p3, psm_p3, mut rmax_p3, mut rlse_p3, mut loss_p3)
+    assert loss_p3[[0]] ≡ 0.0 ∷ f32
+    assert loss_p3[[1]] ≢ loss_p3[[1]]
+    assert loss_p3[[2]] ≢ loss_p3[[2]]
 }
