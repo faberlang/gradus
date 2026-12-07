@@ -117,7 +117,8 @@ does not inline the block glyphs and fork from `transformer.fab`.
 Host routes then look like `kernel.fab`: gather, RMSNorm, `·`, residual
 `+`, `.transpose()` for a tied head. Handwritten `tok * D + d` and
 software `_transpose` go away. Cache overflow / gap stay a pre-graph
-admit; the cached step is the typed cached twin.
+admit; the plan used a typed cached twin, which has since retired with the
+staged carrier.
 
 ### 3b. Extract leaves; `@ kernel` when the body is pure
 
@@ -182,7 +183,7 @@ belong to `gradus:kernel`.
 | Surface | Role |
 | --- | --- |
 | `src/model/dense.fab` | `load` + rewrite of public routes; delete bag wrappers |
-| `src/transformer.fab` | typed `dense_block` / `dense_block_cached` twins |
+| `src/transformer.fab` | typed `dense_block_static` assembler; the planned cached twin has retired |
 | `src/nn.fab` | typed `rmsnorm` twin if still absent |
 | `src/generation.fab`, `src/block_verify.fab` | public-signature consumers |
 | `src/model/dense.proba`, `generation.proba`, `prepared_state.proba`, `block_verify.proba` | proof |
@@ -221,7 +222,7 @@ the invariant.
 | --- | --- | --- | --- |
 | 1 | `DenseModel` + `load`: pin each canonical tensor from the resolver; fail closed on missing / bad shape / bad config. Existing bag routes unchanged. | — | — |
 | 2 | Typed `@ kernel` `rmsnorm<size T, D>` leaf in `nn.fab` if purity Wave 1 has not landed it. Skip when that twin already exists. Same rule for any other algebra leaf this goal has to introduce (residual, SwiGLU, …): extract + `@ kernel`, do not inline. | — | — |
-| 3 | Typed `dense_block` / `dense_block_cached` **ordinary** assemblers in `transformer.fab` that compose `@ kernel` leaves (linear, rmsnorm, …). Not themselves `@ kernel`. Bag twins remain until unit 5. | 2 | — |
+| 3 | Planned typed ordinary block assemblers in `transformer.fab` composing `@ kernel` leaves (linear, rmsnorm, …), not themselves `@ kernel`. The non-cached assembler landed as `dense_block_static`; the cached twin and bag rows have since retired. | 2 | — |
 | 4 | Rewrite `forward` / `prefill_cached` / `decode_step` / `decode_block` to take the typed model and compose unit 3. Public signatures drop the in-graph resolver and `NumericBlock` logits. | 1, 3 | — |
 | 5 | Migrate callers and proofs listed in Blast radius. Delete bag wrappers (`_shape`, `_transpose`, `_collect`, `_linear`, `_rmsnorm`, `_block`, `_map_cached`). Truth-pass docs. | 4 | — |
 
