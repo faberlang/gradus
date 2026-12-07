@@ -80,6 +80,51 @@ kernel embedding_gather_grad_direct<size T, size V, size D>(tensor<f32, [T, D]> 
     }
 }
 
+# Chunked split-T gather-based embedding backward phase 1: splits the `T` token
+# scan across `P` contiguous chunks per `(vocab_row, dim)` so hot rows parallelize
+# across `P` lanes while untouched rows (`hits[r] == 0`) exit immediately.
+@ public
+kernel embedding_gather_grad_chunk<size T, size V, size D, size P>(tensor<f32, [T, D]> de, tensor<i32, [T]> tok, tensor<i32, [V]> hits, mut tensor<f32, [P, V, D]> part) → void {
+    let i32 t_i ← T ↦ i32 ⊥ 0
+    let i32 p_i ← P ↦ i32 ⊥ 1
+
+    for from part at [p, r, c] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        if hits[[r]] ≻ 0 and p_i ≻ 0 and t_i ≻ 0 {
+            let i32 chunk ← (t_i + p_i - 1) / p_i
+            let i32 base ← p * chunk
+
+            for exclusive chunk let k {
+                let i32 t ← base + k
+
+                if t ≽ 0 and t ≺ T {
+                    if tok[[t]] ≡ r {
+                        acc ← acc + de[[t, c]]
+                    }
+                }
+            }
+        }
+
+        part[[p, r, c]] ← acc
+    }
+}
+
+# Chunked split-T gather-based embedding backward phase 2: sums `P` partial
+# chunk gradients into `g[r, c]`.
+@ public
+kernel embedding_gather_grad_fin<size V, size D, size P>(tensor<f32, [P, V, D]> part, mut tensor<f32, [V, D]> g) → void {
+    for from g at [r, c] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive P let p {
+            acc ← acc + part[[p, r, c]]
+        }
+
+        g[[r, c]] ← acc
+    }
+}
+
 # Per-row L1 norm `ra[r] = sum_c |g[r, c]|` for sparse-row diagnostics and checks.
 @ public
 kernel embedding_row_abs<size V, size D>(tensor<f32, [V, D]> g, mut tensor<f32, [V]> ra) → void {
@@ -169,4 +214,55 @@ test "embedding_bwd handles duplicate tokens, untouched rows, and out-of-range i
     assert ra[[2]] ≻ 0.0 ∷ f32
     assert ra[[3]] ≻ 0.0 ∷ f32
     assert ra[[5]] ≡ 0.0 ∷ f32
+}
+
+test "embedding_gather_grad_chunk and fin match direct gather when duplicate ids span chunks" {
+    # T = 7, V = 6, D = 4, P = 3 (chunk = 3 -> chunks [0..3), [3..6), [6..7)):
+    # Token 2 appears in ALL THREE chunks (t = 0, 3, 6); token 3 spans chunks 0 and 1 (t = 1, 5);
+    # tokens -1 and 6 are out of range; rows 0, 1, 4, 5 are untouched.
+    mut tensor<i32, [7]> tok ← ti32[7] {}
+    tok[[0]] ← 2
+    tok[[1]] ← 3
+    tok[[2]] ← -1
+    tok[[3]] ← 2
+    tok[[4]] ← 6
+    tok[[5]] ← 3
+    tok[[6]] ← 2
+
+    mut tensor<f32, [7, 4]> de ← tf32[7, 4] {}
+
+    for exclusive 7 let t {
+        for exclusive 4 let d {
+            de[[t, d]] ← ((t + 1) * (d + 2) ↦ f32) * 0.25 ∷ f32
+        }
+    }
+
+    mut tensor<i32, [6]> hits ← ti32[6] {}
+    mut tensor<f32, [3, 6, 4]> part ← tf32[3, 6, 4] {}
+    mut tensor<f32, [6, 4]> g_chunk ← tf32[6, 4] {}
+    mut tensor<f32, [6, 4]> g_direct ← tf32[6, 4] {}
+
+    emb.embedding_row_hits(tok, mut hits)
+    assert hits[[2]] ≡ 3
+    assert hits[[3]] ≡ 2
+    assert hits[[0]] ≡ 0
+
+    emb.embedding_gather_grad_chunk(de, tok, hits, mut part)
+    emb.embedding_gather_grad_fin(part, mut g_chunk)
+    emb.embedding_gather_grad_direct(de, tok, mut g_direct)
+
+    for exclusive 6 let r {
+        for exclusive 4 let d {
+            assert close(g_chunk[[r, d]] ↦ f64, g_direct[[r, d]] ↦ f64, 1.0e-6)
+        }
+    }
+
+    for exclusive 4 let d {
+        let f64 want2 ← (de[[0, d]] ↦ f64) + (de[[3, d]] ↦ f64) + (de[[6, d]] ↦ f64)
+        let f64 want3 ← (de[[1, d]] ↦ f64) + (de[[5, d]] ↦ f64)
+        assert close(g_chunk[[2, d]] ↦ f64, want2, 1.0e-6)
+        assert close(g_chunk[[3, d]] ↦ f64, want3, 1.0e-6)
+        assert g_chunk[[0, d]] ≡ 0.0 ∷ f32
+        assert g_chunk[[4, d]] ≡ 0.0 ∷ f32
+    }
 }
