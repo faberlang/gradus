@@ -829,6 +829,10 @@ class LoraCheckpointMeta {
     let string architecture
     let f32 alpha
     let int step
+    let int total_steps
+    let int warmup_steps
+    let f32 lr
+    let f32 min_lr
     let int epoch
     let int cursor
     let int rng_state
@@ -1136,6 +1140,7 @@ fn encode_adapter_bank_safetensors<size D, size QD, size KVD, size F, size R>(Lo
         st.MetadataField { key = "num_layers", payload = num_layers ↦ string },
         st.MetadataField { key = "rank", payload = r_int ↦ string },
         st.MetadataField { key = "alpha", payload = meta.alpha ↦ string },
+        st.MetadataField { key = "alpha_bits", payload = f32_to_bits_str(meta.alpha) },
         st.MetadataField { key = "steps", payload = meta.steps ↦ string },
         st.MetadataField { key = "val_loss", payload = meta.val_loss ↦ string }
     ]
@@ -1171,8 +1176,10 @@ fn decode_adapter_bank_safetensors<size D, size QD, size KVD, size F, size R>(li
     let map<string, string> mm ← build_meta_map(dec.metadata)
 
     let string ∪ none schema ← mm.get("schema")
+    mut bool versioned ← false
     if schema is string {
         require schema ≡ ADAPTER_SCHEMA throw variant InvalidCheckpoint { message = "unsupported adapter schema: §"(schema) }
+        versioned ← true
     }
 
     let int r_int ← R ↦ int
@@ -1188,11 +1195,20 @@ fn decode_adapter_bank_safetensors<size D, size QD, size KVD, size F, size R>(li
         require parsed_l ≡ num_layers throw variant InvalidCheckpoint { message = "adapter num_layers metadata mismatch" }
     }
 
+    let string ∪ none meta_ab ← mm.get("alpha_bits")
+    if versioned {
+        if meta_ab is none then throw variant InvalidCheckpoint { message = "versioned adapter missing alpha_bits metadata" }
+    }
+    if meta_ab is string {
+        let f32 stored_a ← parse_f32_from_bits_str(meta_ab, "alpha_bits")
+        require dtype.finite(stored_a) and stored_a ≻ 0.0 ∷ f32 and stored_a ≡ alpha throw variant InvalidCheckpoint { message = "adapter alpha_bits metadata mismatch" }
+    }
+
     let string ∪ none meta_alpha ← mm.get("alpha")
     if meta_alpha is string {
         let f64 parsed_a ← parse_f64_meta(mm, "alpha")
         let f32 parsed_a32 ← parsed_a ↦ f32
-        require dtype.finite(parsed_a32) and (parsed_a32 - alpha).abs() ≼ 0.0001 ∷ f32 throw variant InvalidCheckpoint { message = "adapter alpha metadata mismatch" }
+        require dtype.finite(parsed_a32) and parsed_a32 ≻ 0.0 ∷ f32 and parsed_a32 ≡ alpha throw variant InvalidCheckpoint { message = "adapter alpha metadata mismatch" }
     }
 
     require dec.tensors.length() ≡ num_layers * 14 throw variant InvalidCheckpoint { message = "unexpected tensor count in adapter safetensors" }
@@ -1202,10 +1218,27 @@ fn decode_adapter_bank_safetensors<size D, size QD, size KVD, size F, size R>(li
     return decode_adapter_layers<size D, size QD, size KVD, size F, size R>(raw, dec, tidx, num_layers, "", scale)
 }
 
+fn validate_checkpoint_order_permutation(list<int> order) → void ⇥ LoraSftError {
+    let int n ← order.length()
+    if n ≡ 0 then return
+
+    let list<int> sorted_order ← order.sorted()
+
+    for exclusive n let i {
+        require sorted_order[i] ≡ i throw variant InvalidCheckpoint { message = "checkpoint order must be a permutation of 0..N-1" }
+    }
+}
+
 fn validate_checkpoint_meta(LoraCheckpointMeta m) → void ⇥ LoraSftError {
     require dtype.finite(m.alpha) and m.alpha ≻ 0.0 ∷ f32 throw variant InvalidCheckpoint { message = "checkpoint alpha must be finite and positive" }
 
-    require m.step ≽ 0 and m.epoch ≽ 0 and m.cursor ≽ 0 throw variant InvalidCheckpoint { message = "checkpoint step/epoch/cursor must be non-negative" }
+    require m.step ≽ 0 and m.total_steps ≽ 0 and m.step ≼ m.total_steps throw variant InvalidCheckpoint { message = "checkpoint step must be in 0..total_steps" }
+
+    require m.warmup_steps ≽ 0 and m.warmup_steps ≼ m.total_steps throw variant InvalidCheckpoint { message = "checkpoint warmup_steps must be in 0..total_steps" }
+
+    require dtype.finite(m.lr) and m.lr ≽ 0.0 ∷ f32 and dtype.finite(m.min_lr) and m.min_lr ≽ 0.0 ∷ f32 and m.min_lr ≼ m.lr throw variant InvalidCheckpoint { message = "checkpoint lr/min_lr must be finite with 0 <= min_lr <= lr" }
+
+    require m.epoch ≽ 0 and m.cursor ≽ 0 throw variant InvalidCheckpoint { message = "checkpoint epoch/cursor must be non-negative" }
 
     require m.rng_state ≢ 0 throw variant InvalidCheckpoint { message = "checkpoint rng_state must be non-zero" }
 
@@ -1214,6 +1247,8 @@ fn validate_checkpoint_meta(LoraCheckpointMeta m) → void ⇥ LoraSftError {
     require dtype.finite(m.beta2_pow) and m.beta2_pow ≻ 0.0 ∷ f32 and m.beta2_pow ≼ 1.0 ∷ f32 throw variant InvalidCheckpoint { message = "checkpoint beta2_pow must be in (0, 1]" }
 
     require not m.last_val_loss.nan() and not m.last_val_loss.infinite() throw variant InvalidCheckpoint { message = "checkpoint last_val_loss must be finite" }
+
+    validate_checkpoint_order_permutation(m.order)
 
     if m.order.length() ≡ 0 {
         require m.cursor ≡ 0 throw variant InvalidCheckpoint { message = "checkpoint cursor must be 0 when order is empty" }
@@ -1254,6 +1289,12 @@ fn encode_training_checkpoint<size D, size QD, size KVD, size F, size R>(LoraChe
         st.MetadataField { key = "alpha", payload = m.alpha ↦ string },
         st.MetadataField { key = "alpha_bits", payload = f32_to_bits_str(m.alpha) },
         st.MetadataField { key = "step", payload = m.step ↦ string },
+        st.MetadataField { key = "total_steps", payload = m.total_steps ↦ string },
+        st.MetadataField { key = "warmup_steps", payload = m.warmup_steps ↦ string },
+        st.MetadataField { key = "lr", payload = m.lr ↦ string },
+        st.MetadataField { key = "lr_bits", payload = f32_to_bits_str(m.lr) },
+        st.MetadataField { key = "min_lr", payload = m.min_lr ↦ string },
+        st.MetadataField { key = "min_lr_bits", payload = f32_to_bits_str(m.min_lr) },
         st.MetadataField { key = "epoch", payload = m.epoch ↦ string },
         st.MetadataField { key = "cursor", payload = m.cursor ↦ string },
         st.MetadataField { key = "rng_state", payload = m.rng_state ↦ string },
@@ -1322,6 +1363,17 @@ fn decode_training_checkpoint<size D, size QD, size KVD, size F, size R>(list<b8
     let f32 beta2_pow ← parse_f32_from_bits_str(b2_hit, "beta2_pow_bits")
 
     let int step ← parse_int_meta(mm, "step")
+    let int total_steps ← parse_int_meta(mm, "total_steps")
+    let int warmup_steps ← parse_int_meta(mm, "warmup_steps")
+
+    let string ∪ none lr_hit ← mm.get("lr_bits")
+    if lr_hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint lr_bits metadata" }
+    let f32 lr ← parse_f32_from_bits_str(lr_hit, "lr_bits")
+
+    let string ∪ none min_lr_hit ← mm.get("min_lr_bits")
+    if min_lr_hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint min_lr_bits metadata" }
+    let f32 min_lr ← parse_f32_from_bits_str(min_lr_hit, "min_lr_bits")
+
     let int epoch ← parse_int_meta(mm, "epoch")
     let int cursor ← parse_int_meta(mm, "cursor")
     let int rng_state ← parse_int_meta(mm, "rng_state")
@@ -1331,7 +1383,7 @@ fn decode_training_checkpoint<size D, size QD, size KVD, size F, size R>(list<b8
     if ord_hit is none then throw variant InvalidCheckpoint { message = "missing checkpoint order metadata" }
     let list<int> order ← decode_order_csv(ord_hit)
 
-    let LoraCheckpointMeta meta ← LoraCheckpointMeta { architecture = arch_hit, alpha = alpha, step = step, epoch = epoch, cursor = cursor, rng_state = rng_state, beta1_pow = beta1_pow, beta2_pow = beta2_pow, last_val_loss = last_val_loss, order = order }
+    let LoraCheckpointMeta meta ← LoraCheckpointMeta { architecture = arch_hit, alpha = alpha, step = step, total_steps = total_steps, warmup_steps = warmup_steps, lr = lr, min_lr = min_lr, epoch = epoch, cursor = cursor, rng_state = rng_state, beta1_pow = beta1_pow, beta2_pow = beta2_pow, last_val_loss = last_val_loss, order = order }
     validate_checkpoint_meta(meta)
 
     require dec.tensors.length() ≡ num_layers * 42 throw variant InvalidCheckpoint { message = "unexpected tensor count in training checkpoint" }
@@ -1506,6 +1558,7 @@ import from "gradus:decode_token" let dt
 import from "gradus:lora_block"
 import from "gradus:lora_sft"
 import from "gradus:random"
+import from "gradus:schedule"
 
 test "lora_sft widen_bf16_transpose_2d widens and transposes" {
     let tensor<bf16, [2, 3]> src ← [[1.0, -2.0, 0.5], [0.25, -0.5, 4.0]] ↦ tensor<bf16, [2, 3]>
@@ -1963,11 +2016,27 @@ test "lora_sft adapter safetensors round-trip and fail-closed validation" {
             }
         }
 
-        # Wrong alpha fails closed
+        # Wrong alpha fails closed (including small contradictory alpha within old 1e-4 tolerance)
         let _ bad_a ← trap {
             lora_sft.decode_adapter_bank_safetensors<size 4, size 4, size 2, size 6, size 2>(wire, 2, 8.0 ∷ f32)
         }
         match bad_a {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidCheckpoint let ? { }
+                    default { assert false }
+                }
+            }
+        }
+
+        let _ small_r ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 0.00005 ∷ f32, random.construct_seed(9))
+        let lora_sft.AdapterMetadata small_meta ← lora_sft.AdapterMetadata { architecture = "test-llama", alpha = 0.00005 ∷ f32, steps = 1, val_loss = 1.0 }
+        let list<b8> small_wire ← lora_sft.encode_adapter_bank_safetensors(small_r.bank, small_meta)
+        let _ bad_small_a ← trap {
+            lora_sft.decode_adapter_bank_safetensors<size 4, size 4, size 2, size 6, size 2>(small_wire, 1, 0.0001 ∷ f32)
+        }
+        match bad_small_a {
             case returned let ? { assert false }
             case thrown let err {
                 match err {
@@ -2022,10 +2091,26 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         let tensor<i32, [4]> ids0 ← [0, 1, 2, 3] ↦ tensor<i32, [4]>
         let tensor<i32, [4]> tgt0 ← [1, 2, 3, 4] ↦ tensor<i32, [4]>
         let tf32[4] mask0 ← [0.0, 0.0, 1.0, 1.0] ↦ tf32[4]
+        let tensor<i32, [4]> ids1 ← [2, 3, 4, 5] ↦ tensor<i32, [4]>
+        let tensor<i32, [4]> tgt1 ← [3, 4, 5, 0] ↦ tensor<i32, [4]>
+        let tf32[4] mask1 ← [0.0, 1.0, 1.0, 1.0] ↦ tf32[4]
+        let tensor<i32, [4]> ids2 ← [5, 0, 2, 1] ↦ tensor<i32, [4]>
+        let tensor<i32, [4]> tgt2 ← [0, 2, 1, 3] ↦ tensor<i32, [4]>
+        let tf32[4] mask2 ← [0.0, 0.0, 0.0, 1.0] ↦ tf32[4]
+        let list<tensor<i32, [4]>> all_ids ← [ids0, ids1, ids2]
+        let list<tensor<i32, [4]>> all_tgt ← [tgt0, tgt1, tgt2]
+        let list<tf32[4]> all_msk ← [mask0, mask1, mask2]
 
-        # Run A: 4 continuous steps
+        # Cosine LR schedule over total_steps=4, warmup=1 (split across step 2 with shuffled 3-record epoch boundary)
+        let schedule.Schedule sched ← schedule.construct_schedule(0.02 ∷ f32, 1, 4, 0.002 ∷ f32)
+
+        # Run A: 4 continuous scheduled + shuffled steps (grad_accum=2 over 3 records -> crosses epoch boundary!)
         let _ init_a ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, random.construct_seed(42))
         mut _ adp_a ← init_a.bank
+        mut random.Seed seed_a ← copy init_a.seed
+        mut list<int> order_a ← [2, 0, 1]
+        mut int cursor_a ← 0
+        mut int epoch_a ← 0
         mut _ g_a ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
         mut _ m_a ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
         mut _ v_a ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
@@ -2038,17 +2123,45 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         mut f64 last_loss_a ← 0.0
         mut f64 last_norm_a ← 0.0
 
-        for exclusive 4 {
+        for range 1 … 4 let step1 {
             b1p_a ← b1p_a * (0.9 ∷ f32)
             b2p_a ← b2p_a * (0.999 ∷ f32)
-            let lora_sft.StepOutcome sm ← lora_sft.run_microbatch_step(1, [ids0], [tgt0], [mask0], lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, 0.02 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_a, 1.0 ∷ f32 - b2p_a, head, base, cos_t, sin_t, mut adp_a, mut g_a, mut m_a, mut v_a, mut saved_a, mut sc_a)
+            let f32 cur_lr ← schedule.scheduled_rate(sched, step1)
+            mut list<tensor<i32, [4]>> mb_ids ← empty
+            mut list<tensor<i32, [4]>> mb_tgt ← empty
+            mut list<tf32[4]> mb_msk ← empty
+
+            for exclusive 2 {
+                if cursor_a ≽ 3 {
+                    let random.DrawF32 d ← random.next_f32(seed_a)
+                    seed_a ← d.seed
+                    let int swap_i ← ((d.payload ↦ f64) * 3.0) ↦ int via floor ⊥ 0
+                    let int tmp ← order_a[2]
+                    order_a[2] ← order_a[swap_i]
+                    order_a[swap_i] ← tmp
+                    cursor_a ← 0
+                    epoch_a ← epoch_a + 1
+                }
+
+                let int idx ← order_a[cursor_a]
+                cursor_a ← cursor_a + 1
+                mb_ids.append(all_ids[idx])
+                mb_tgt.append(all_tgt[idx])
+                mb_msk.append(all_msk[idx])
+            }
+
+            let lora_sft.StepOutcome sm ← lora_sft.run_microbatch_step(1, mb_ids, mb_tgt, mb_msk, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, cur_lr, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_a, 1.0 ∷ f32 - b2p_a, head, base, cos_t, sin_t, mut adp_a, mut g_a, mut m_a, mut v_a, mut saved_a, mut sc_a)
             last_loss_a ← sm.train_loss
             last_norm_a ← sm.grad_norm
         }
 
-        # Run B: 2 steps -> save checkpoint -> decode checkpoint -> 2 resumed steps
+        # Run B: 2 steps -> save checkpoint (preserving total_steps=4 schedule + order + rng_state) -> decode -> 2 resumed steps
         let _ init_b ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, random.construct_seed(42))
         mut _ adp_b ← init_b.bank
+        mut random.Seed seed_b ← copy init_b.seed
+        mut list<int> order_b ← [2, 0, 1]
+        mut int cursor_b ← 0
+        mut int epoch_b ← 0
         mut _ g_b ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
         mut _ m_b ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
         mut _ v_b ← lora_sft.alloc_grad_bank<size 4, size 4, size 2, size 6, size 2>(1)
@@ -2059,42 +2172,98 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         mut f32 b1p_b ← 1.0 ∷ f32
         mut f32 b2p_b ← 1.0 ∷ f32
 
-        for exclusive 2 {
+        for range 1 … 2 let step1 {
             b1p_b ← b1p_b * (0.9 ∷ f32)
             b2p_b ← b2p_b * (0.999 ∷ f32)
-            let _ ? ← lora_sft.run_microbatch_step(1, [ids0], [tgt0], [mask0], lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, 0.02 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_b, 1.0 ∷ f32 - b2p_b, head, base, cos_t, sin_t, mut adp_b, mut g_b, mut m_b, mut v_b, mut saved_b, mut sc_b)
+            let f32 cur_lr ← schedule.scheduled_rate(sched, step1)
+            mut list<tensor<i32, [4]>> mb_ids ← empty
+            mut list<tensor<i32, [4]>> mb_tgt ← empty
+            mut list<tf32[4]> mb_msk ← empty
+
+            for exclusive 2 {
+                if cursor_b ≽ 3 {
+                    let random.DrawF32 d ← random.next_f32(seed_b)
+                    seed_b ← d.seed
+                    let int swap_i ← ((d.payload ↦ f64) * 3.0) ↦ int via floor ⊥ 0
+                    let int tmp ← order_b[2]
+                    order_b[2] ← order_b[swap_i]
+                    order_b[swap_i] ← tmp
+                    cursor_b ← 0
+                    epoch_b ← epoch_b + 1
+                }
+
+                let int idx ← order_b[cursor_b]
+                cursor_b ← cursor_b + 1
+                mb_ids.append(all_ids[idx])
+                mb_tgt.append(all_tgt[idx])
+                mb_msk.append(all_msk[idx])
+            }
+
+            let _ ? ← lora_sft.run_microbatch_step(1, mb_ids, mb_tgt, mb_msk, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, cur_lr, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_b, 1.0 ∷ f32 - b2p_b, head, base, cos_t, sin_t, mut adp_b, mut g_b, mut m_b, mut v_b, mut saved_b, mut sc_b)
         }
 
-        let lora_sft.LoraCheckpointMeta ck_meta ← lora_sft.LoraCheckpointMeta { architecture = "test-llama", alpha = 2.0 ∷ f32, step = 2, epoch = 1, cursor = 2, rng_state = init_b.seed.status, beta1_pow = b1p_b, beta2_pow = b2p_b, last_val_loss = 1.5, order = [3, 0, 2, 1] }
+        let lora_sft.LoraCheckpointMeta ck_meta ← lora_sft.LoraCheckpointMeta { architecture = "test-llama", alpha = 2.0 ∷ f32, step = 2, total_steps = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, epoch = epoch_b, cursor = cursor_b, rng_state = seed_b.status, beta1_pow = b1p_b, beta2_pow = b2p_b, last_val_loss = 1.5, order = order_b }
         let _ ck_state ← lora_sft.LoraCheckpointState<size 4, size 4, size 2, size 6, size 2> { meta = ck_meta, adapters = adp_b, first_moment = m_b, second_moment = v_b }
         let list<b8> ck_wire ← lora_sft.encode_training_checkpoint(ck_state)
         let _ restored ← lora_sft.decode_training_checkpoint<size 4, size 4, size 2, size 6, size 2>(ck_wire, 1)
 
         assert restored.meta.step ≡ 2
-        assert restored.meta.epoch ≡ 1
-        assert restored.meta.cursor ≡ 2
-        assert restored.meta.rng_state ≡ init_b.seed.status
+        assert restored.meta.total_steps ≡ 4
+        assert restored.meta.warmup_steps ≡ 1
+        assert restored.meta.lr ≡ 0.02 ∷ f32
+        assert restored.meta.min_lr ≡ 0.002 ∷ f32
+        assert restored.meta.epoch ≡ epoch_b
+        assert restored.meta.cursor ≡ cursor_b
+        assert restored.meta.rng_state ≡ seed_b.status
         assert restored.meta.beta1_pow ≡ b1p_b
         assert restored.meta.beta2_pow ≡ b2p_b
-        assert restored.meta.order.length() ≡ 4
-        assert restored.meta.order[0] ≡ 3 and restored.meta.order[3] ≡ 1
 
+        let schedule.Schedule sched_r ← schedule.construct_schedule(restored.meta.lr, restored.meta.warmup_steps, restored.meta.total_steps, restored.meta.min_lr)
         mut _ adp_r ← restored.adapters
         mut _ m_r ← restored.first_moment
         mut _ v_r ← restored.second_moment
+        mut random.Seed seed_r ← random.construct_seed(restored.meta.rng_state)
+        mut list<int> order_r ← copy restored.meta.order
+        mut int cursor_r ← restored.meta.cursor
+        mut int epoch_r ← restored.meta.epoch
         mut f32 b1p_r ← restored.meta.beta1_pow
         mut f32 b2p_r ← restored.meta.beta2_pow
         mut f64 last_loss_r ← 0.0
         mut f64 last_norm_r ← 0.0
 
-        for exclusive 2 {
+        for range (restored.meta.step + 1) … restored.meta.total_steps let step1 {
             b1p_r ← b1p_r * (0.9 ∷ f32)
             b2p_r ← b2p_r * (0.999 ∷ f32)
-            let lora_sft.StepOutcome sm ← lora_sft.run_microbatch_step(1, [ids0], [tgt0], [mask0], lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, 0.02 ∷ f32, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_r, 1.0 ∷ f32 - b2p_r, head, base, cos_t, sin_t, mut adp_r, mut g_b, mut m_r, mut v_r, mut saved_b, mut sc_b)
+            let f32 cur_lr ← schedule.scheduled_rate(sched_r, step1)
+            mut list<tensor<i32, [4]>> mb_ids ← empty
+            mut list<tensor<i32, [4]>> mb_tgt ← empty
+            mut list<tf32[4]> mb_msk ← empty
+
+            for exclusive 2 {
+                if cursor_r ≽ 3 {
+                    let random.DrawF32 d ← random.next_f32(seed_r)
+                    seed_r ← d.seed
+                    let int swap_i ← ((d.payload ↦ f64) * 3.0) ↦ int via floor ⊥ 0
+                    let int tmp ← order_r[2]
+                    order_r[2] ← order_r[swap_i]
+                    order_r[swap_i] ← tmp
+                    cursor_r ← 0
+                    epoch_r ← epoch_r + 1
+                }
+
+                let int idx ← order_r[cursor_r]
+                cursor_r ← cursor_r + 1
+                mb_ids.append(all_ids[idx])
+                mb_tgt.append(all_tgt[idx])
+                mb_msk.append(all_msk[idx])
+            }
+
+            let lora_sft.StepOutcome sm ← lora_sft.run_microbatch_step(1, mb_ids, mb_tgt, mb_msk, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, cur_lr, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_r, 1.0 ∷ f32 - b2p_r, head, base, cos_t, sin_t, mut adp_r, mut g_b, mut m_r, mut v_r, mut saved_b, mut sc_b)
             last_loss_r ← sm.train_loss
             last_norm_r ← sm.grad_norm
         }
 
+        assert epoch_r ≡ epoch_a and cursor_r ≡ cursor_a and seed_r.status ≡ seed_a.status
         assert last_loss_r ≡ last_loss_a
         assert last_norm_r ≡ last_norm_a
         let list<f32> aq_a ↤ adp_a.layers[0].aq
@@ -2108,6 +2277,33 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             assert aq_r[i] ≡ aq_a[i]
             assert bq_r[i] ≡ bq_a[i]
             assert vr_f[i] ≡ va_f[i]
+        }
+
+        # Non-permutation orders ([0, 0, 2] duplicate, [0, 1, 3] out-of-bounds) must fail closed
+        let lora_sft.LoraCheckpointMeta dup_ord_meta ← lora_sft.LoraCheckpointMeta { architecture = "test-llama", alpha = 2.0 ∷ f32, step = 2, total_steps = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, epoch = 0, cursor = 1, rng_state = seed_b.status, beta1_pow = b1p_b, beta2_pow = b2p_b, last_val_loss = 1.5, order = [0, 0, 2] }
+        let _ dup_ord_ck ← lora_sft.LoraCheckpointState<size 4, size 4, size 2, size 6, size 2> { meta = dup_ord_meta, adapters = adp_r, first_moment = m_r, second_moment = v_r }
+        let _ dup_ord_res ← trap { lora_sft.encode_training_checkpoint(dup_ord_ck) }
+        match dup_ord_res {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidCheckpoint let ? { }
+                    default { assert false }
+                }
+            }
+        }
+
+        let lora_sft.LoraCheckpointMeta oob_ord_meta ← lora_sft.LoraCheckpointMeta { architecture = "test-llama", alpha = 2.0 ∷ f32, step = 2, total_steps = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, epoch = 0, cursor = 1, rng_state = seed_b.status, beta1_pow = b1p_b, beta2_pow = b2p_b, last_val_loss = 1.5, order = [0, 1, 3] }
+        let _ oob_ord_ck ← lora_sft.LoraCheckpointState<size 4, size 4, size 2, size 6, size 2> { meta = oob_ord_meta, adapters = adp_r, first_moment = m_r, second_moment = v_r }
+        let _ oob_ord_res ← trap { lora_sft.encode_training_checkpoint(oob_ord_ck) }
+        match oob_ord_res {
+            case returned let ? { assert false }
+            case thrown let err {
+                match err {
+                    case lora_sft.LoraSftError.InvalidCheckpoint let ? { }
+                    default { assert false }
+                }
+            }
         }
 
         # Negative second moment must fail closed on encode
