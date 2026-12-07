@@ -46,14 +46,16 @@ class Admission(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             checkpoint(path, changed, shape_change, missing)
-            return subprocess.run(['faber', 'run', '--library-home', LIBRARY_HOME,
-                                   str(RUNNER), '--', str(path), '--format', 'f16-widened'],
-                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+            result = subprocess.run(['faber', 'run', '--library-home', LIBRARY_HOME,
+                                     str(RUNNER), '--', str(path), '--format', 'f16-widened'],
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+            result.fixture_dir = path
+            return result
 
     def test_valid_reaches_tokenizer(self):
         result = self.run_case()
-        self.assertIn('tokenizer', result.stdout.lower(), result.stdout)
-        self.assertNotIn('f16-widened tensor', result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f'quant_corpus: cannot read tokenizer files in {result.fixture_dir}', result.stdout)
 
     def test_bf16_embedding(self):
         name = 'model.embed_tokens.weight'
