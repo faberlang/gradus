@@ -65,6 +65,13 @@ class PromptCase {
     let list<int> prompt_ids
 }
 
+@ public
+class DecodedCompletion {
+    let string text
+    let bool truncated
+    let int dropped_tokens
+}
+
 class LoadedEvalModel {
     let dd.DenseModelSpec spec
     let dd.DenseHeadWeights<size SMOL_V, size SMOL_D> head
@@ -540,6 +547,38 @@ fn first_line_preview(string text) → string {
     return ""
 }
 
+# Decode a completion without losing the batch. A byte-level BPE completion
+# can stop at EVAL_MAX_NEW mid-character, and the tokenizer's strict
+# `bpe.decode` (unchanged) rejects the incomplete trailing bytes. This helper
+# hands `bpe.decode` the longest prefix of the generated ids that decodes, so
+# the case reports its decoded prefix instead of aborting the run; the dropped
+# tail length stays visible in the case line and the summary count.
+@ public
+fn decode_completion(bpe.Tokenizer tok, list<int> gen_ids) → DecodedCompletion {
+    let int total ← gen_ids.length()
+    mut int keep ← total
+    mut bool decoded_ok ← false
+    mut DecodedCompletion out ← DecodedCompletion { text = "", truncated = total ≻ 0, dropped_tokens = total }
+
+    while keep ≽ 0 and not decoded_ok {
+        mut list<int> ids ← empty
+
+        for exclusive keep let i {
+            ids.append(gen_ids.get(i) coalesce 0)
+        }
+
+        do {
+            out ← DecodedCompletion { text = bpe.decode(tok, ids), truncated = keep ≺ total, dropped_tokens = total - keep }
+            decoded_ok ← true
+        }
+        catch err {
+            keep ← keep - 1
+        }
+    }
+
+    return out
+}
+
 fn run_eval() → void ⇥ string {
     let EvalConfig conf ← read_config()
     let int t_load0 ← time.monotonic()
@@ -581,6 +620,7 @@ fn run_eval() → void ⇥ string {
     mut int tn ← 0
     mut int total_gen_toks ← 0
     mut int total_decode_ms ← 0
+    mut int n_utf8_truncated ← 0
 
     for from cases let pc {
         if pc.prompt_ids.length() + conf.max_new ≻ (EVAL_C ↦ int) {
@@ -626,12 +666,11 @@ fn run_eval() → void ⇥ string {
             throw "lora_eval_smollm2: decode failed on §: §"(pc.tag, err.message)
         }
 
-        mut string decoded ← ""
-        do {
-            decoded ← bpe.decode(tok, gen_ids)
-        }
-        catch err {
-            throw "lora_eval_smollm2: bpe.decode failed on §"(pc.tag)
+        let DecodedCompletion completion ← decode_completion(tok, gen_ids)
+        let string decoded ← completion.text
+
+        if completion.truncated {
+            n_utf8_truncated ← n_utf8_truncated + 1
         }
 
         total_gen_toks ← total_gen_toks + gen_ids.length()
@@ -657,11 +696,11 @@ fn run_eval() → void ⇥ string {
             }
         }
 
-        print "case=§ tag=§ label=§ pred=§ prompt_toks=§ gen_toks=§ prefill_ms=§ decode_ms=§ preview=§"(pc.index ↦ string, pc.tag, pc.label, pred, pc.prompt_ids.length() ↦ string, gen_ids.length() ↦ string, prefill_ms ↦ string, decode_ms ↦ string, first_line_preview(decoded))
+        print "case=§ tag=§ label=§ pred=§ prompt_toks=§ gen_toks=§ prefill_ms=§ decode_ms=§ utf8_truncated=§ utf8_dropped_toks=§ preview=§"(pc.index ↦ string, pc.tag, pc.label, pred, pc.prompt_ids.length() ↦ string, gen_ids.length() ↦ string, prefill_ms ↦ string, decode_ms ↦ string, (completion.truncated ✓ "1" ✗ "0"), completion.dropped_tokens ↦ string, first_line_preview(decoded))
     }
 
     let f64 dec_tok_s ← total_decode_ms ≻ 0 ✓ ((total_gen_toks ↦ f64) * 1000.0 / (total_decode_ms ↦ f64)) ✗ 0.0
-    print "summary cases=§ gen_toks=§ decode_ms=§ decode_tok_s=§"(cases.length() ↦ string, total_gen_toks ↦ string, total_decode_ms ↦ string, dec_tok_s ↦ string)
+    print "summary cases=§ gen_toks=§ decode_ms=§ decode_tok_s=§ utf8_truncated=§"(cases.length() ↦ string, total_gen_toks ↦ string, total_decode_ms ↦ string, dec_tok_s ↦ string, n_utf8_truncated ↦ string)
 
     if n_labeled ≻ 0 {
         let f64 fmt_rate ← (format_ok ↦ f64) / (n_labeled ↦ f64)
@@ -685,6 +724,70 @@ main {
 
 +++ faber test
 import from "./main" let eval_main
+import from "gradus:tokenizer/bpe" let bpe
+
+# Complete byte sequences keep the plain decode text.
+test "decode_completion keeps a complete completion unchanged" {
+    do {
+        let bpe.Tokenizer tok ← bpe.build_tables([0, 1], ["A", "B"], [], [])
+        let eval_main.DecodedCompletion c ← eval_main.decode_completion(tok, [0, 1])
+        assert c.text ≡ "AB"
+        assert not c.truncated
+        assert c.dropped_tokens ≡ 0
+
+        let eval_main.DecodedCompletion e ← eval_main.decode_completion(tok, [])
+        assert e.text ≡ ""
+        assert not e.truncated
+        assert e.dropped_tokens ≡ 0
+    }
+    catch err {
+        assert false
+    }
+}
+
+# A trailing token whose bytes start a multi-byte character reports the
+# decodable prefix instead of failing the batch.
+test "decode_completion keeps the prefix of a truncation-aborted completion" {
+    do {
+        let bpe.Tokenizer tok ← bpe.build_tables([0, 1], ["A", "Ã"], [], [])
+        let eval_main.DecodedCompletion c ← eval_main.decode_completion(tok, [0, 1])
+        assert c.text ≡ "A"
+        assert c.truncated
+        assert c.dropped_tokens ≡ 1
+    }
+    catch err {
+        assert false
+    }
+
+    # The tokenizer's own strict contract stays unchanged.
+    do {
+        let bpe.Tokenizer tok ← bpe.build_tables([0, 1], ["A", "Ã"], [], [])
+        let string ? ← bpe.decode(tok, [0, 1])
+        assert false
+    }
+    catch err {
+        assert true
+    }
+}
+
+# A character split across two tokens decodes whole; half of it is dropped.
+test "decode_completion handles a multi-byte character split across tokens" {
+    do {
+        let bpe.Tokenizer tok ← bpe.build_tables([0, 1], ["Ã", "©"], [], [])
+        let eval_main.DecodedCompletion whole ← eval_main.decode_completion(tok, [0, 1])
+        assert not whole.truncated
+        assert whole.dropped_tokens ≡ 0
+        assert whole.text ≡ bpe.decode(tok, [0, 1])
+
+        let eval_main.DecodedCompletion half ← eval_main.decode_completion(tok, [0])
+        assert half.truncated
+        assert half.dropped_tokens ≡ 1
+        assert half.text ≡ ""
+    }
+    catch err {
+        assert false
+    }
+}
 
 test "parse_jsonl_prompt_line validates prompt_len and rejects explicit null" {
     do {
