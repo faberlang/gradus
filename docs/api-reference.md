@@ -293,7 +293,7 @@ and `src/generation/decoder.fab`
 - `union AccelerationMode` — Disabled, ContextLookup
 - `class AccelerationPolicy`
   - fields: string version, AccelerationMode mode, int min_block, int max_block
-- `union StopPolicy` — Eog, IgnoreEos. `Eog` emits the first configured EOG id then halts; `IgnoreEos` suppresses the configured EOG ids from sampling and runs to the `max_tokens` ceiling
+- `union StopPolicy` — Eog, IgnoreEos. `Eog` leaves configured EOG logits unchanged; `IgnoreEos` masks configured EOG logits with a finite, large-negative value before sampling. The policy predicate (`stops_on_eog`) identifies whether EOG is a stopping condition; these helpers do not emit tokens or control a generation loop. `max_tokens` is a ceiling, not a guarantee of output length.
 - `class GenerationConfig`
   - fields: int context, int max_prompt, int max_tokens, int seed, f32 temperature, int top_k, f32 top_p, f32 min_p, f32 repetition_penalty, list<int> eog_ids, AccelerationPolicy acceleration
   - methods:
