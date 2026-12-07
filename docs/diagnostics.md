@@ -26,7 +26,14 @@ identity lives in `gradus:tokenizer` (`TokenizerError.BadEog`) and in the
 per-format admission entries' own tokenizer checks; it does not surface as
 an `AdmissionError` variant.
 
-Generation stop-policy binds the same identity via `tokenizer.is_eog` (admitted EOG tokens `{0, 2}`): the default generate / generate_cancelled routes terminate after the **first** admitted EOG token; `max_tokens` is a ceiling, never a promise to emit that many tokens (`0d50d60`). The additive `StopPolicy` argument on `generate_with_stop` / `generate_cancelled_with_stop` keeps that default as `Eog`. `IgnoreEos` is the llama.cpp `ignore_eos` row: admitted EOG ids are suppressed from sampling (finite large-negative mask) and the loop runs to the `max_tokens` ceiling.
+The stop-policy helpers in `gradus:generation/decoder` are also exported by
+`gradus:generation`. `is_eog` checks whether a token ID is in the generation
+config's EOG set (`{0, 2}` for the pinned row above). `stops_on_eog` reports
+whether the policy stops on those tokens: true for `Eog`, false for
+`IgnoreEos`. Under `IgnoreEos`, `sample_logits` applies a finite
+large-negative mask to the configured EOG IDs that index the logits; under
+`Eog`, it leaves the logits unchanged. `max_tokens` is a ceiling, not a
+guaranteed output length.
 
 Pinned proba messages (do not drift):
 
