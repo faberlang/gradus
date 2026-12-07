@@ -24,8 +24,9 @@ KV-cache values, mutation rules, cache identity, identity serialization, and KV 
 - `union VLayout` — Transposed, Straight
 - `union KvSharing` — Single, GqaShared
 - `union AttentionFamily` — Classic, Flash
+- `class KVStorage` — encoded bytes, representation/block metadata, logical shape and row count
 - `class KVCache`
-  - fields: string model, string model_version, string config, string tokenizer, list<int> history, int layers, string dtype, string layout, tensor.NumericBlock key, tensor.NumericBlock payload, int version, int dimension, int capacity
+  - fields: string model, string model_version, string config, string tokenizer, list<int> history, int layers, string layout, KVStorage key_storage, KVStorage value_storage, int version, int dimension, int capacity
   - methods:
     - `fn model() → string`
     - `fn model_version() → string`
@@ -33,10 +34,7 @@ KV-cache values, mutation rules, cache identity, identity serialization, and KV 
     - `fn tokenizer() → string`
     - `fn history() → list<int>`
     - `fn layers() → int`
-    - `fn dtype() → string`
     - `fn layout() → string`
-    - `fn key() → tensor.NumericBlock`
-    - `fn payload() → tensor.NumericBlock`
     - `fn version() → int`
     - `fn dimension() → int`
     - `fn capacity() → int`
@@ -78,11 +76,11 @@ KV-cache values, mutation rules, cache identity, identity serialization, and KV 
 ### Public functions
 
 - `fn message(CacheError e) → string`
-- `fn cache_equal(KVCache a, KVCache b) → bool`
 - `fn empty_cache(string model, string model_version, string config, string tokenizer, int layers, int dimension) → KVCache ⇥ CacheError`
+- `fn empty_cache_with_capacity(string model, string model_version, string config, string tokenizer, int layers, int dimension, int capacity) → KVCache ⇥ CacheError`
 - `fn default() → KVCache`
-- `fn append(KVCache c, int token_id, tensor.NumericBlock key, tensor.NumericBlock payload) → KVCache ⇥ CacheError`
-- `fn extend(KVCache c, list<int> tokens, tensor.NumericBlock key, tensor.NumericBlock payload) → KVCache ⇥ CacheError`
+- `fn append_encoded(KVCache c, int token_id, list<b8> key, list<b8> value) → KVCache ⇥ CacheError`
+- `fn extend_encoded(KVCache c, list<int> tokens, list<b8> key, list<b8> value) → KVCache ⇥ CacheError`
 - `fn reset(KVCache c) → KVCache ⇥ CacheError`
 - `fn cache_identity_equal(CacheIdentity a, CacheIdentity b) → bool`
 - `fn cache_identity(KVCache c) → CacheIdentity`
@@ -1023,7 +1021,7 @@ Parameter identity, trainable/frozen status, mutation, registry traversal, and i
 
 ## gradus:prepared_state
 
-Canonical prepared identity, typed prepared state, and wire v2 arena round-tripping.
+Canonical prepared identity and wire v2 arena round-tripping.
 
 **Source**: `src/prepared_state.fab`
 
@@ -1031,9 +1029,6 @@ Canonical prepared identity, typed prepared state, and wire v2 arena round-tripp
 
 - `union PreparedStateError` — BadWire, UnknownVersion, InvalidIdentity, PayloadMismatch
 - `class PreparedIdentity`
-- `class DeclaredStateSlot`
-- `class PreparedState`
-- `class AttachResult`
 - `class PreparedSessionState<size C, size W, size KVD>`
 - `class PreparedHybridSession<size C, size W, size KVD, size ConvRows, size ConvCh, size RecRows, size RecCols>`
 
@@ -1043,17 +1038,6 @@ Canonical prepared identity, typed prepared state, and wire v2 arena round-tripp
 - `fn prepared_identity_equal(PreparedIdentity a, PreparedIdentity b) → bool`
 - `fn serialize_identity(PreparedIdentity i) → string ⇥ PreparedStateError`
 - `fn deserialize_identity(string wire) → PreparedIdentity ⇥ PreparedStateError`
-- `fn state_family_recurrent() → string`
-- `fn state_family_ssm() → string`
-- `fn state_family_conv() → string`
-- `fn construct_state(PreparedIdentity i, list<kv.KVCache> layers, list<DeclaredStateSlot> slots) → PreparedState ⇥ PreparedStateError`
-- `fn state_equal(PreparedState a, PreparedState b) → bool`
-- `fn copy_state(PreparedState s) → PreparedState`
-- `fn reset_state(PreparedState s) → PreparedState ⇥ PreparedStateError`
-- `fn admit_candidate(PreparedState candidate, PreparedIdentity request) → PreparedState ⇥ PreparedStateError`
-- `fn bind_payload(PreparedState s, PreparedIdentity request) → PreparedState ⇥ PreparedStateError`
-- `fn attach(list<PreparedState> candidates, PreparedIdentity request) → AttachResult ⇥ PreparedStateError`
-- `fn continue_state(PreparedState s, list<int> suffix, list<kv.KVCache> next_layers) → PreparedState ⇥ PreparedStateError`
 - `fn serialize_session_state<size C, size W, size KVD>(PreparedIdentity ident, sess_mod.SessionState<C, W, KVD> s) → list<b8> ⇥ PreparedStateError`
 - `fn deserialize_session_state<size C, size W, size KVD>(list<b8> wire) → PreparedSessionState<C, W, KVD> ⇥ PreparedStateError`
 - `fn serialize_hybrid_session<size C, size W, size KVD, size ConvRows, size ConvCh, size RecRows, size RecCols>(PreparedIdentity ident, hybrid.HybridSession<C, W, KVD, ConvRows, ConvCh, RecRows, RecCols> hs) → list<b8> ⇥ PreparedStateError`
