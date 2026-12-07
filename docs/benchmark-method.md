@@ -236,11 +236,11 @@ Version history:
   former token-generation row is withdrawn (the consumer no longer
   exists and `./scripta/check-compile` no longer checks it), and §4.2 /
   §4.3 name `exempla/training-loop-mlp` with the gate's `--library-home`
-  argument. The withdrawn row's bounded-generation token expectations
-  survive only as the structural `src/decode.fab` suite pins
-  (`docs/regression-corpus.md` §4.1/§4.2), which this method does not time
-  and does not claim executed. Warmups, sample counts, and claim rules are
-  unchanged.
+  argument. The withdrawn row's bounded-generation expectations are
+  historical; the narrower replay and config assertions are listed in
+  `docs/regression-corpus.md` §4.1/§4.2. The MLP check neither runs training
+  nor establishes bounded-generation coverage. Warmups, sample counts, and
+  claim rules are unchanged.
 - **v1.1.0** (2026-08-27, bench-harness GB-U6) — harness delta: committed
   `scripta/bench` driver (materialize/build/run/capture/gate/clean), the
   `bench/` 7-label case package, the stage ladder (smoke/dev/rough/full;

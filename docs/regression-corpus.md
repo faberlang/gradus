@@ -57,10 +57,10 @@ Selected historical inventory below; `.proba` paths refer to the former layout, 
 | `src/mlp.proba` | training composition | U6 convergence / resume trajectory and generic optimizer updates |
 | `src/metrics.proba` | `gradus:metrics` | Accuracy / metric record |
 | `src/tokenizer.fab` | `gradus:tokenizer` | Identity + EOG admission rejects + **LIB-02-U2 byte-level BPE word oracle** (`transformers` → `[4549, 382]`, `สวัสดี` → `[34469, 168607]`, `人工智能` → `[109015]`, decode round-trips, typed error rows) + **LIB-02-U3 composed full-prompt oracle** (scanner + special/EOG/BOS/chat policy rows, Probe A/B exact id lists §4.8) |
-| `src/decode.fab` (co-located `+++ faber test`) | `gradus:decode` | Logits @ **5e-4**; **tokens `[0]` / `[1, 1]`**; reset/replay; first-token-divergence |
+| `src/decode.fab` (co-located `+++ faber test`) | `gradus:decode` | Fixed-logit sampling replay (`[1, 1]` in the plain case); equal-input replay |
 | `src/cache.fab` | `gradus:cache` | KV identity + reset |
 | `src/sampling.proba` | `gradus:sampling` | Softmax / filters @ **5e-4** |
-| `src/generation_test.fab` | `gradus:generation` | Config + cursor limits + `cursor_reset` |
+| `src/generation_test.fab` | `gradus:generation` | Config (including EOG admission and seed mapping), cursor limits/reset, and separate EOG stop-policy divergence |
 | `src/gradus.proba` | facade composition | MLP / GELU composition @ **5e-4** |
 | `src/model/capsule.proba` | capsule admission (schema 2) | Schema-2 admission (identity + manifest) + **schema-1 rejection** (`SchemaVetus`) + identity wire |
 | `src/model/safetensors.proba` | Safetensors row | Fixture bytes + digest + tokenizer mismatch |
@@ -112,32 +112,33 @@ Architecture / training / inference rows (matrix rows 3–6) use
 
 ## 4. Named pins (must not silently drift)
 
-These pins are the load-bearing regression contracts called out by
-PML6-U4 / the correctness wave. Loss of any pin is a corpus defect.
+These sections record the PML6-U4 correctness contracts and distinguish
+historical aggregate expectations from the narrower current assertions.
 
-### 4.1 EOG-stop greedy tokens `[0]`
+### 4.1 Historical greedy EOG-stop expectation `[0]`
 
-| Field | Value |
-| --- | --- |
-| **Pin** | Greedy bounded generation emits **`[0]`** (length 1), not `[0,0]` |
-| **Why** | First drawn token `0` is an admitted EOG token; EOG-stop terminates (`0d50d60`) |
-| **EOG set** | `{0, 2}` via `decoder.is_eog` on the generation config |
-| **Ceiling** | `maxima_verborum` is a ceiling, never a promise of exact length |
-| **Live** | `src/decode.fab` (co-located `+++ faber test`) — `"the greedy bounded run (temp 0) draws the f64-oracle tokens [0] ..."` |
-| **Evidence class** | Structural oracle expectation — the expected list is an f64 evaluation of the documented decode → sampling → cursor arithmetic, asserted in the co-located suite. This is **not** executed token identity against an external model oracle, a passing corpus case, or consumer coverage. |
-| **Consumer** | None. The former token-generation consumer is deleted from the tree; no exemplum carries this pin today. |
+The PML5-U6 aggregate expected `[0]`, not `[0, 0]`: token `0` was in
+its configured EOG set `{0, 2}`, so it stopped the run at the first token.
+The token budget was a ceiling, not a promised length.
 
-### 4.2 Seeded stochastic tokens `[1, 1]`
+### 4.2 Historical seeded EOG-stop expectation `[1, 2]`
 
-| Field | Value |
-| --- | --- |
-| **Pin** | Seeded run asserts **`[1, 1]`** (length 2) |
-| **Seed** | request seed `6078976838730937422` (`ORACLE_REQUEST_SEED`); its splitmix64 whitening (`config.seed`) is the oracle stream state `8742514861359412281` the f64 xorshift pins run on (`src/decode.fab:1245–1253`) |
-| **Config** | `temperatura 1.0`, neutral top-k / top-p / min-p / penalty; `maxima_verborum 2`; admitted EOG ids `[0, 2]` |
-| **Why** | If the structural expectation holds, neither token is EOG and the two-token ceiling binds. The loop appends before checking EOG, so an EOG token would be included. |
-| **Live** | `src/decode.fab` (co-located `+++ faber test`) — `"the seeded stochastic bounded run ... draws the f64-oracle tokens [1, 1]"` |
-| **Evidence class** | Structural oracle expectation, same limit as §4.1 — an f64 evaluation of the documented arithmetic checked by the co-located case (the current aggregate asserts `[1, 1]`), not token identity against an external oracle and not a consumer receipt. |
-| **Consumer** | None. The former token-generation consumer is deleted from the tree. |
+The earlier PML5-U6 oracle expected `[1, 2]` for request seed
+`6078976838730937422` (derived stream state `8742514861359412281`).
+The loop appended token `2` before checking EOG, so it was included in
+output. It was both an EOG token and the last slot of the two-token budget;
+the ceiling alone does not explain the stop.
+
+Neither historical structural oracle expectation counts as a current aggregate
+pin, executed external-oracle token identity, or a passing corpus case. The
+former consumer is gone. The narrower source assertions are:
+
+- `src/decode.fab`: the plain replay expects `[1, 1]` from fixed logit rows
+  and an explicit seed. This is a sampling replay, not seeded generation.
+- `src/generation_test.fab`: config construction carries explicit artifact
+  EOG IDs, and seed projection checks the SplitMix64 mapping. Neither config
+  assertion tests a generated token sequence. The separate stop-policy
+  assertion is listed in §4.4.
 
 ### 4.3 Capsule schema-1 rejection pin (schema-2 boundary)
 
@@ -148,16 +149,15 @@ PML6-U4 / the correctness wave. Loss of any pin is a corpus defect.
 | **Message class** | `schema 1 is retired — capsule schema is 2.0.0` (`RetiredSchema`) |
 | **Why** | Schema 1 is retired at the schema-2 boundary; a schema-1 call site also fails to compile (the schema-2 constructor has no schema-1 signature) |
 | **Live** | `src/model/capsule.fab` — the `"capsule schema-1 rejection"` probandum (`construct_manifest rejects a schema-1 stamp`, `verify rejects a schema-1-stamped capsule`, `deserialization rejects a schema-1-stamped wire`) |
-| **Sibling** | `src/tokenizer.fab` accepts `"1,5"` and rejects non-sorted EOG; the decode fixture uses `decoder.is_eog` with its configured `{0,2}` |
+| **Sibling** | `src/tokenizer.fab` accepts `"1,5"` and rejects non-sorted EOG; the generation tests separately cover explicit EOG IDs and stop-policy behavior |
 
 ### 4.4 Reset / replay determinism
 
 | Field | Value |
 | --- | --- |
-| **Pin** | Same seed + input → same tokens (two independent runs; `prima_divergentia` = no divergence) |
-| **Reset** | `decode.reset` / `decoder.cursor_reset` restore fresh position/context rules |
-| **Live** | `src/decode.fab` (co-located `+++ faber test`) — `"reset/replay determinism: same seed + input → same tokens"`; PML5-U5 session reset block; `src/generation_test.fab` cursor reset; `src/cache.fab` cache reset |
-| **Rule** | First-token-divergence comparison only — never text similarity (`src/decode.fab` first-token-divergence suite) |
+| **Replay** | `src/decode.fab` — `"equal inputs produce equal token sequences (pure, no hidden state)"` compares two replays with the same fixed logits, config, history, and seed. It does not assert determinism of the former generation aggregate. |
+| **Reset** | Separate assertions in `src/generation_test.fab` (`cursor_reset`) and `src/cache.fab` (clears rows and advances generation while preserving capacity and identity). |
+| **Divergence** | `src/generation_test.fab` — `"Eog stops at the first EOG while IgnoreEos diverges at that boundary"` asserts different first token IDs for two stop policies on a synthetic fixture. It is not the replay test and does not compare text similarity. |
 
 ### 4.5 Supporting numeric / training pins (corpus, not retuned)
 
@@ -303,24 +303,28 @@ rejection row).
 
 ### 5.2 Pin-consistency greps (U4)
 
+These lookups locate source assertions and fixtures; they do not execute tests.
+
 ```bash
 cd /path/to/faberlang/gradus
 
-# Named token pins (co-located decode suite; structural assertions only)
-rg -n 'test "the (greedy|seeded stochastic) bounded run' src/decode.fab
-rg -n 'ORACLE_REQUEST_SEED = 6078976838730937422' src/decode.fab
+# Narrower assertions: fixed-logit replay and generation config, not a bounded-run oracle
+rg -n -F 'test "the plain replay (temp 1, no filters, seed A) draws the f64-oracle tokens [1, 1]"' src/decode.fab
+rg -n -F 'test "construct_generation carries the explicit artifact EOG set"' src/generation_test.fab
+rg -n -F 'test "seed projects the request seed onto the U5 Seed through one splitmix64 round"' src/generation_test.fab
 
 # Capsule schema-1 rejection (schema-2 boundary)
 rg -n 'schema 1 is retired — capsule schema is 2\.0\.0' src/model/capsule.fab
 rg -n 'rejects a malformed EOG set|"1,5"' src/tokenizer.fab
 
-# Reset / replay + first-token-divergence
-rg -n 'reset/replay determinism|prima_divergentia|first-token-divergence|decode.reset' src/decode.fab
+# Equal-input replay, separate stop-policy divergence, and reset
+rg -n -F 'test "equal inputs produce equal token sequences (pure, no hidden state)"' src/decode.fab
+rg -n -F 'test "Eog stops at the first EOG while IgnoreEos diverges at that boundary"' src/generation_test.fab
 rg -n 'cursor_reset resets' src/generation_test.fab
 rg -n 'test "reset keeps capacity' src/cache.fab
 
 # is_eog binding
-rg -n 'decoder.is_eog' src/decode.fab src/generation_test.fab
+rg -n -F 'decoder.is_eog' src/generation_test.fab
 
 # Fixture files present
 test -f fixtures/safetensors/smollm2-360m-scaled-row.safetensors
@@ -362,9 +366,10 @@ test -f exempla/qwen35moe-layer-probe/README.md
 When the FMIR lever opens:
 
 1. Auditor runs the cargo-backed `faber test` path over the corpus.
-2. Token pins `[0]` and `[1, 1]`, SGD / loss / forward bands, and
-   reset/replay are checked as **executed** value-identity under
-   `docs/numeric-tolerances.md`.
+2. Record results for the surviving fixed-logit replay, generation config,
+   stop-policy and reset assertions, and check SGD / loss / forward bands
+   under `docs/numeric-tolerances.md`. Do not count the historical aggregate
+   expectations as executed cases.
 3. Receipt cites `numeric-policy v1.0.0` where device/FD comparisons
    apply.
 4. A single closeout pass is enough; no Hand dev-loop suite is added.
@@ -382,7 +387,7 @@ Until then, §5.1–§5.2 are the only green criteria for this document.
 | 3 BERT-tiny training arch | `src/nn.proba`, `src/attention.proba`, `src/transformer.proba`, `src/gradus.proba` |
 | 4 SmolLM2-360M scaled inference arch | `src/attention.proba`, `src/transformer.proba`, `src/model/dense_llama.proba` + GGUF fixture facts + `exempla/dense-rope` (REF-01-U1.3 executed proof) + `exempla/dense-llama-adapter` (REF-01-U1.6) |
 | 5 PML4 training layer | `src/loss.proba`, `src/gradient.proba`, `src/optimize.proba`, `src/mlp.proba`, `src/metrics.proba`, `exempla/training-loop-mlp` |
-| 6 PML5 inference layer | `src/decode.fab` (structural token pins), `src/cache.fab`, `src/sampling.fab`, `src/generation_test.fab`, `src/tokenizer.fab` |
+| 6 PML5 inference layer | `src/decode.fab` (fixed-logit replay), `src/cache.fab`, `src/sampling.fab`, `src/generation_test.fab` (config, cursor, and stop policy), `src/tokenizer.fab` |
 | 7 REF-01 dense reference — RMSNorm | `src/nn.proba` (rmsnorm rows), `exempla/dense-rmsnorm` (32 PASS / 0 FAIL) |
 
 Reject-log rows (R3/R4/R5/R9/R10/R11 and "no executed-identity upgrade")
