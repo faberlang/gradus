@@ -1475,6 +1475,55 @@ fn next_microbatch_indices(int grad_accum, mut list<int> order, mut int cursor, 
 }
 
 @ public
+class LoraStepWindow {
+    let int start_step
+    let int stop_step
+}
+
+# Resolve the active training step window `(start_step, stop_step]` from the
+# total LR-schedule horizon (`total_steps`), requested stop boundary
+# (`stop_step`), and starting step (`resumed_step`, 0 for fresh runs).
+@ public
+fn resolve_step_window(int total_steps, int stop_step, int resumed_step) → LoraStepWindow ⇥ LoraSftError {
+    require total_steps ≽ 0 throw variant InvalidConfig { message = "total_steps must be >= 0" }
+
+    require stop_step ≽ 0 and stop_step ≼ total_steps throw variant InvalidConfig { message = "stop_step must be within [0, total_steps]" }
+
+    require resumed_step ≽ 0 throw variant InvalidCheckpoint { message = "resumed_step must be >= 0" }
+
+    require resumed_step ≼ stop_step throw variant InvalidCheckpoint { message = "resume checkpoint step exceeds stop_step" }
+
+    return LoraStepWindow { start_step = resumed_step, stop_step = stop_step }
+}
+
+# Return the exact 1-based training step numbers executed in `win`, honoring
+# both `resumed_step` and early-stop `stop_step` boundaries.
+@ public
+fn scheduled_step_numbers(LoraStepWindow win) → list<int> {
+    mut list<int> steps ← empty
+
+    if win.stop_step ≻ win.start_step {
+        for range (win.start_step + 1) … win.stop_step let step {
+            steps.append(step)
+        }
+    }
+
+    return steps
+}
+
+# Return whether evaluation should run after `step` inside `win`.
+@ public
+fn should_eval_step(LoraStepWindow win, int step, int eval_every) → bool {
+    if step ≡ 0 then return win.start_step ≡ 0
+
+    if step ≼ win.start_step then return false
+
+    if step ≡ win.stop_step then return true
+
+    return eval_every ≻ 0 and step % eval_every ≡ 0
+}
+
+@ public
 class LoraResumePlan {
     let f32 alpha
     let int total_steps
@@ -1499,9 +1548,7 @@ fn validate_resume_plan(LoraCheckpointMeta meta, LoraResumePlan plan) → void �
 
     require meta.lr ≡ plan.lr and meta.min_lr ≡ plan.min_lr throw variant InvalidCheckpoint { message = "resume checkpoint lr/min_lr schedule mismatch" }
 
-    require plan.stop_step ≽ 0 and plan.stop_step ≼ plan.total_steps throw variant InvalidConfig { message = "resume stop_step must be within [0, total_steps]" }
-
-    require meta.step ≼ plan.stop_step throw variant InvalidCheckpoint { message = "resume checkpoint step exceeds stop_step" }
+    let LoraStepWindow ? ← resolve_step_window(plan.total_steps, plan.stop_step, meta.step)
 
     if plan.num_records ≻ 0 {
         require meta.order.length() ≡ plan.num_records throw variant InvalidCheckpoint { message = "resume checkpoint order length does not match dataset" }
@@ -2215,7 +2262,10 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         # Cosine LR schedule over total_steps=4, warmup=1 (split across step 2 with shuffled 3-record epoch boundary)
         let schedule.Schedule sched ← schedule.construct_schedule(0.02 ∷ f32, 1, 4, 0.002 ∷ f32)
 
-        # Run A: 4 continuous scheduled + shuffled steps using production order/microbatch helpers
+        # Run A: 4 continuous scheduled + shuffled steps using production step-window/order/microbatch helpers
+        let lora_sft.LoraStepWindow win_a ← lora_sft.resolve_step_window(4, 4, 0)
+        let list<int> steps_a ← lora_sft.scheduled_step_numbers(win_a)
+        assert steps_a.length() ≡ 4
         let _ init_a ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, random.construct_seed(42))
         mut _ adp_a ← init_a.bank
         mut random.Seed seed_a ← copy init_a.seed
@@ -2234,7 +2284,7 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         mut f64 last_loss_a ← 0.0
         mut f64 last_norm_a ← 0.0
 
-        for range 1 … 4 let step1 {
+        for from steps_a let step1 {
             b1p_a ← b1p_a * (0.9 ∷ f32)
             b2p_a ← b2p_a * (0.999 ∷ f32)
             let f32 cur_lr ← schedule.scheduled_rate(sched, step1)
@@ -2254,7 +2304,13 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             last_norm_a ← sm.grad_norm
         }
 
-        # Run B: 2 steps -> save checkpoint -> decode -> validate_resume_plan -> 2 resumed steps
+        # Run B: first half stops at stop_step=2 (total_steps=4) via resolve_step_window -> save -> decode -> validate_resume_plan -> resume through stop_step=4
+        let lora_sft.LoraStepWindow win_b1 ← lora_sft.resolve_step_window(4, 2, 0)
+        let list<int> steps_b1 ← lora_sft.scheduled_step_numbers(win_b1)
+        assert steps_b1.length() ≡ 2 and steps_b1[0] ≡ 1 and steps_b1[1] ≡ 2
+        assert lora_sft.should_eval_step(win_b1, 0, 10)
+        assert lora_sft.should_eval_step(win_b1, 2, 10)
+
         let _ init_b ← lora_sft.init_adapter_bank<size 4, size 4, size 2, size 6, size 2>(1, 2.0 ∷ f32, random.construct_seed(42))
         mut _ adp_b ← init_b.bank
         mut random.Seed seed_b ← copy init_b.seed
@@ -2270,8 +2326,9 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         mut _ sc_b ← lora_sft.alloc_model_scratch<size 4, size 6, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
         mut f32 b1p_b ← 1.0 ∷ f32
         mut f32 b2p_b ← 1.0 ∷ f32
+        mut int ran_b1 ← 0
 
-        for range 1 … 2 let step1 {
+        for from steps_b1 let step1 {
             b1p_b ← b1p_b * (0.9 ∷ f32)
             b2p_b ← b2p_b * (0.999 ∷ f32)
             let f32 cur_lr ← schedule.scheduled_rate(sched, step1)
@@ -2287,9 +2344,12 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             }
 
             let _ ? ← lora_sft.run_microbatch_step(1, mb_ids, mb_tgt, mb_msk, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, cur_lr, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_b, 1.0 ∷ f32 - b2p_b, head, base, cos_t, sin_t, mut adp_b, mut g_b, mut m_b, mut v_b, mut saved_b, mut sc_b)
+            ran_b1 ← ran_b1 + 1
         }
 
-        let lora_sft.LoraCheckpointMeta ck_meta ← lora_sft.LoraCheckpointMeta { architecture = "test-llama", alpha = 2.0 ∷ f32, step = 2, total_steps = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, epoch = epoch_b, cursor = cursor_b, rng_state = seed_b.status, beta1_pow = b1p_b, beta2_pow = b2p_b, last_val_loss = 1.5, order = order_b }
+        assert ran_b1 ≡ 2
+
+        let lora_sft.LoraCheckpointMeta ck_meta ← lora_sft.LoraCheckpointMeta { architecture = "test-llama", alpha = 2.0 ∷ f32, step = win_b1.stop_step, total_steps = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, epoch = epoch_b, cursor = cursor_b, rng_state = seed_b.status, beta1_pow = b1p_b, beta2_pow = b2p_b, last_val_loss = 1.5, order = order_b }
         let _ ck_state ← lora_sft.LoraCheckpointState<size 4, size 4, size 2, size 6, size 2> { meta = ck_meta, adapters = adp_b, first_moment = m_b, second_moment = v_b }
         let list<b8> ck_wire ← lora_sft.encode_training_checkpoint(ck_state)
         let _ restored ← lora_sft.decode_training_checkpoint<size 4, size 4, size 2, size 6, size 2>(ck_wire, 1)
@@ -2312,6 +2372,17 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
 
         let lora_sft.LoraResumePlan ok_plan ← lora_sft.LoraResumePlan { alpha = 2.0 ∷ f32, total_steps = 4, stop_step = 4, warmup_steps = 1, lr = 0.02 ∷ f32, min_lr = 0.002 ∷ f32, num_records = 3 }
         lora_sft.validate_resume_plan(restored.meta, ok_plan)
+
+        # Verify early-stop and zero-step windows from a resumed checkpoint
+        let lora_sft.LoraStepWindow win_mid ← lora_sft.resolve_step_window(4, 3, restored.meta.step)
+        let list<int> steps_mid ← lora_sft.scheduled_step_numbers(win_mid)
+        assert steps_mid.length() ≡ 1 and steps_mid[0] ≡ 3
+        assert not lora_sft.should_eval_step(win_mid, 0, 10)
+        assert not lora_sft.should_eval_step(win_mid, 2, 10)
+        assert lora_sft.should_eval_step(win_mid, 3, 10)
+
+        let lora_sft.LoraStepWindow win_noop ← lora_sft.resolve_step_window(4, 2, restored.meta.step)
+        assert lora_sft.scheduled_step_numbers(win_noop).length() ≡ 0
 
         # Negative resume-plan validation: schedule horizon, warmup, lr, alpha, stop_step, dataset size
         let list<lora_sft.LoraResumePlan> bad_plans ← [
@@ -2336,6 +2407,10 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             }
         }
 
+        let lora_sft.LoraStepWindow win_b2 ← lora_sft.resolve_step_window(ok_plan.total_steps, ok_plan.stop_step, restored.meta.step)
+        let list<int> steps_b2 ← lora_sft.scheduled_step_numbers(win_b2)
+        assert steps_b2.length() ≡ 2 and steps_b2[0] ≡ 3 and steps_b2[1] ≡ 4
+
         let schedule.Schedule sched_r ← schedule.construct_schedule(restored.meta.lr, restored.meta.warmup_steps, restored.meta.total_steps, restored.meta.min_lr)
         mut _ adp_r ← restored.adapters
         mut _ m_r ← restored.first_moment
@@ -2348,8 +2423,9 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
         mut f32 b2p_r ← restored.meta.beta2_pow
         mut f64 last_loss_r ← 0.0
         mut f64 last_norm_r ← 0.0
+        mut int ran_b2 ← 0
 
-        for range (restored.meta.step + 1) … restored.meta.total_steps let step1 {
+        for from steps_b2 let step1 {
             b1p_r ← b1p_r * (0.9 ∷ f32)
             b2p_r ← b2p_r * (0.999 ∷ f32)
             let f32 cur_lr ← schedule.scheduled_rate(sched_r, step1)
@@ -2367,7 +2443,10 @@ test "lora_sft training checkpoint resume matches continuous training bit-for-bi
             let lora_sft.StepOutcome sm ← lora_sft.run_microbatch_step(1, mb_ids, mb_tgt, mb_msk, lora_block.rope_half_layout(), 0.00001 ∷ f32, 0.70710678 ∷ f32, 1.0 ∷ f32, cur_lr, 0.01 ∷ f32, 0.9 ∷ f32, 0.999 ∷ f32, 0.00000001 ∷ f32, 1.0 ∷ f32 - b1p_r, 1.0 ∷ f32 - b2p_r, head, base, cos_t, sin_t, mut adp_r, mut g_b, mut m_r, mut v_r, mut saved_b, mut sc_b)
             last_loss_r ← sm.train_loss
             last_norm_r ← sm.grad_norm
+            ran_b2 ← ran_b2 + 1
         }
+
+        assert ran_b2 ≡ 2
 
         assert epoch_r ≡ epoch_a and cursor_r ≡ cursor_a and seed_r.status ≡ seed_a.status
         assert last_loss_r ≡ last_loss_a
