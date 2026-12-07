@@ -247,10 +247,7 @@ fn deltanet_conv_part<size D, size ConvCh, size RecRows, size VH, size K, size C
 
     do device {
         ds.rmsnorm(hin, anorm, mut xn, eps)
-        ds.gemv(wqkv, xn, mut qkv_mixed)
-        ds.gemv(wgate, xn, mut z)
-        ds.gemv(wbeta, xn, mut beta_raw)
-        ds.gemv(walpha, xn, mut alpha_raw)
+        dhk.deltanet_four_proj(wqkv, wgate, wbeta, walpha, xn, mut qkv_mixed, mut z, mut beta_raw, mut alpha_raw)
         dhk.deltanet_gates(alpha_raw, dt_bias, a_row, beta_raw, mut decay, mut beta)
     }
 
@@ -286,20 +283,19 @@ fn deltanet_rec_part<size D, size ConvCh, size RecRows, size VH, size RecCols>(t
     let int r_idx ← find_slot_index(rec_arena.slot_ids, slot_id)
     let tensor<f32, [RecRows, RecCols]> prev_state ← rec_arena.states[r_idx]
     mut tensor<f32, [RecRows, RecCols]> next_state ← tf32[RecRows, RecCols] {}
+    mut tensor<f32, [RecRows]> core_out ← tf32[RecRows] {}
 
     do device {
-        dhk.delta_net_update(prev_state, k_rep, v_rep, decay, beta, mut next_state)
+        dhk.delta_net_update_readout(prev_state, k_rep, v_rep, q_rep, decay, beta, mut next_state, mut core_out)
     }
     hybrid.recurrent_update(mut rec_arena, slot_id, next_state)
 
-    mut tensor<f32, [RecRows]> core_out ← tf32[RecRows] {}
     mut tensor<f32, [VH]> z_inv ← tf32[VH] {}
     mut tensor<f32, [RecRows]> final_out ← tf32[RecRows] {}
     mut tensor<f32, [D]> proj_out ← tf32[D] {}
 
     let i32 rec_cols ← ssm_norm.length() ↦ i32 ⊥ 1
     do device {
-        dhk.delta_net_readout(next_state, q_rep, mut core_out)
         dhk.rmsnorm_heads_inv<size VH, size RecRows>(core_out, mut z_inv, rec_cols, eps)
         dhk.z_gated_rmsnorm_apply(core_out, z, ssm_norm, z_inv, mut final_out)
         ds.gemv(wout, final_out, mut proj_out)
@@ -1280,6 +1276,106 @@ test "decode_stages end-to-end Slice B Qwen3.6 ModelConfig + ExecutionSchedule +
         for exclusive 256 let j {
             assert close(hout_q4k[[j]], h1_list[j] + ref_moe_out[j])
         }
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "decode_stages deltanet_hybrid_stage fused kernels publish recurrent state per step and fail closed on unknown slot or open transaction" {
+    let string q36_json ← «{"model_type": "qwen35moe", "hidden_size": 2, "num_hidden_layers": 4, "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 2, "intermediate_size": 4, "moe_intermediate_size": 4, "vocab_size": 32, "full_attention_interval": 4, "rope_dimension_sections": [1, 0, 0, 0], "num_local_experts": 2, "num_experts_per_tok": 2}»
+    let model_schedule.ExecutionSchedule sched ← must_schedule_from_json(q36_json)
+
+    do {
+        mut hybrid.HybridSession<8, 1, 2, 3, 6, 2, 2> hs ← hybrid.from_schedule<size 8, size 1, size 2, size 3, size 6, size 2, size 2>(sched, 1, 3, false)
+        assert hs.recurrent.slot_ids.length() ≡ 3
+
+        mut tensor<f32, [2]> hin ← tf32[2] {}
+        hin[[0]] ← 1.0
+        hin[[1]] ← 1.0
+        mut tensor<f32, [2]> ones2 ← tf32[2] {}
+        ones2[[0]] ← 1.0
+        ones2[[1]] ← 1.0
+        mut tensor<f32, [6, 2]> wqkv ← tf32[6, 2] {}
+        wqkv[[0, 0]] ← 1.0
+        wqkv[[2, 0]] ← 1.0
+        wqkv[[4, 0]] ← 1.0
+        mut tensor<f32, [2, 2]> eye2 ← tf32[2, 2] {}
+        eye2[[0, 0]] ← 1.0
+        eye2[[1, 1]] ← 1.0
+        mut tensor<f32, [6, 4]> conv_w ← tf32[6, 4] {}
+        conv_w[[0, 3]] ← 1.0
+        conv_w[[2, 3]] ← 1.0
+        conv_w[[4, 3]] ← 1.0
+        mut tensor<f32, [1]> dt_bias ← tf32[1] {}
+        mut tensor<f32, [1]> a_row ← tf32[1] {}
+        a_row[[0]] ← -1.0
+        mut tensor<f32, [1, 2]> wba ← tf32[1, 2] {}
+        mut tensor<f32, [2]> h1 ← tf32[2] {}
+
+        # Step 0: the fused update+readout result is what reaches the recurrent arena.
+        stages.deltanet_hybrid_stage(hin, mut h1, ones2, wqkv, eye2, conv_w, dt_bias, a_row, wba, wba, ones2, eye2, 1, 2, 0.00001, 0, 3, mut hs, 0)
+        assert hs.conv.steps_written[0] ≡ 1
+        assert hs.recurrent.steps_written[0] ≡ 1
+        let tensor<f32, [2, 2]> pub0 ← hs.recurrent.states[0]
+        mut f32 published_max ← 0.0 ∷ f32
+        for exclusive 2 let r {
+            for exclusive 2 let c {
+                assert pub0[[r, c]].finite()
+                if pub0[[r, c]].abs() ≻ published_max { published_max ← pub0[[r, c]].abs() }
+            }
+        }
+        assert published_max ≻ 0.0
+
+        # Step 1: a second fused step publishes again.
+        stages.deltanet_hybrid_stage(hin, mut h1, ones2, wqkv, eye2, conv_w, dt_bias, a_row, wba, wba, ones2, eye2, 1, 2, 0.00001, 1, 3, mut hs, 0)
+        assert hs.recurrent.steps_written[0] ≡ 2
+        let tensor<f32, [2, 2]> pub1 ← hs.recurrent.states[0]
+        for exclusive 2 let r {
+            for exclusive 2 let c {
+                assert pub1[[r, c]].finite()
+            }
+        }
+
+        # Unknown slot: the publication seam rejects it and the step count is unchanged.
+        do {
+            stages.deltanet_hybrid_stage(hin, mut h1, ones2, wqkv, eye2, conv_w, dt_bias, a_row, wba, wba, ones2, eye2, 1, 2, 0.00001, 1, 3, mut hs, 9)
+            assert false
+        }
+        catch err {
+            match err {
+                case sess_mod.SessionError.SlotArenaMismatch let ? {
+                }
+                case _ {
+                    assert false
+                }
+            }
+        }
+        assert hs.recurrent.steps_written[0] ≡ 2
+
+        # Open transaction: the publication seam refuses and the step count is unchanged.
+        mut hybrid.HybridTxn<8, 1, 2, 3, 6, 2, 2> txn ← hybrid.hybrid_branch(mut hs)
+        do {
+            stages.deltanet_hybrid_stage(hin, mut h1, ones2, wqkv, eye2, conv_w, dt_bias, a_row, wba, wba, ones2, eye2, 1, 2, 0.00001, 1, 3, mut hs, 0)
+            assert false
+        }
+        catch err {
+            match err {
+                case sess_mod.SessionError.TxnOpen let ? {
+                }
+                case _ {
+                    assert false
+                }
+            }
+        }
+        assert hs.recurrent.steps_written[0] ≡ 2
+        hybrid.hybrid_rollback(mut hs, mut txn)
+
+        # After rollback the fused stage publishes normally again.
+        stages.deltanet_hybrid_stage(hin, mut h1, ones2, wqkv, eye2, conv_w, dt_bias, a_row, wba, wba, ones2, eye2, 1, 2, 0.00001, 1, 3, mut hs, 0)
+        assert hs.recurrent.steps_written[0] ≡ 3
+        assert h1[[0]].finite()
+        assert h1[[1]].finite()
     }
     catch err {
         assert false
