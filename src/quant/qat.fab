@@ -1,0 +1,158 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic Quantization-Aware Training (QAT) group-16 symmetric 4-bit
+# clipped Straight-Through Estimator (STE) linear forward/backward kernels,
+# admitted on Cranelift CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:quant/qat" let qat
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# For master weight `w [K, N]` grouped into contiguous 16-element micro-blocks
+# along `N` (`G = ceil(N / 16)` groups per row):
+#   amax_g  = max_{j in 0..16} |w[k, 16 * g + j]|
+#   s_g     = amax_g * scale_factor   (e.g. 0.125 for clip = 0.875 and q_max = 7)
+#   q       = clamp(round_half_even(w / s_g), -7, 7)
+#   w_q     = q * s_g
+#   mask    = 1.0 if |w| <= 7 * s_g (or s_g <= 0), else 0.0
+#
+# Clipped STE backward:
+#   dx        = dy ⋅ w_q^T
+#   dw_q      = x^T ⋅ dy
+#   dw_master = dw_q ⊙ mask
+
+# Compute per-group-16 absmax scales `scales[k, g] = amax * scale_factor`.
+@ public
+kernel qat_group16_scales<size K, size N, size G>(tensor<f32, [K, N]> w, mut tensor<f32, [K, G]> scales, f32 scale_factor) → void {
+    for from scales at [k, g] thread lane {
+        let i32 base ← g * 16
+        mut f32 amax ← 0.0 ∷ f32
+
+        for exclusive 16 let j {
+            let i32 col ← base + j
+
+            if col ≽ 0 and col ≺ N {
+                let f32 av ← w[[k, col]].abs()
+
+                if av ≻ amax {
+                    amax ← av
+                }
+            }
+        }
+
+        scales[[k, g]] ← amax * scale_factor
+    }
+}
+
+# Fake-quantize master weight `w [K, N]` into `w_q [K, N]` using group-16 scales
+# and emit the clipped STE pass-through mask `mask [K, N]` (1 inside `[-7*s, 7*s]`, 0 outside).
+@ public
+kernel qat_int4_ste_apply<size K, size N, size G>(tensor<f32, [K, N]> w, tensor<f32, [K, G]> scales, mut tensor<f32, [K, N]> w_q, mut tensor<f32, [K, N]> mask) → void {
+    for from w at [k, n] thread lane let v {
+        let i32 g ← n / 16
+        mut f32 s ← 0.0 ∷ f32
+
+        if g ≽ 0 and g ≺ G {
+            s ← scales[[k, g]]
+        }
+
+        if s ≻ 0.0 ∷ f32 {
+            let f32 q ← (⌊v / s⌉ ↦ f32).maximum(-7.0 ∷ f32).minimum(7.0 ∷ f32)
+            w_q[[k, n]] ← q * s
+
+            if v.abs() ≼ s * 7.0 ∷ f32 {
+                mask[[k, n]] ← 1.0 ∷ f32
+            }
+            else {
+                mask[[k, n]] ← 0.0 ∷ f32
+            }
+        }
+        else {
+            w_q[[k, n]] ← 0.0 ∷ f32
+            mask[[k, n]] ← 1.0 ∷ f32
+        }
+    }
+}
+
+# Activation gradient `dx = dy ⋅ w_q^T`.
+@ public
+kernel qat_grad_x<size T, size K, size N>(tensor<f32, [T, N]> dy, tensor<f32, [K, N]> w_q, mut tensor<f32, [T, K]> dx) → void {
+    let _ wt ← w_q.transpose()
+    dx ⇇ dy ⋅ wt
+}
+
+# Unmasked weight gradient `dw_q = x^T ⋅ dy`.
+@ public
+kernel qat_grad_w<size T, size K, size N>(tensor<f32, [T, K]> x, tensor<f32, [T, N]> dy, mut tensor<f32, [K, N]> dw_q) → void {
+    let _ xt ← x.transpose()
+    dw_q ⇇ xt ⋅ dy
+}
+
+# Elementwise clipped STE mask application `dw_master = dw_q ⊙ mask`.
+@ public
+kernel qat_apply_ste_mask<size K, size N>(tensor<f32, [K, N]> dw_q, tensor<f32, [K, N]> mask, mut tensor<f32, [K, N]> dw_master) → void {
+    for from dw_q at [k, n] thread lane let v {
+        dw_master[[k, n]] ← v * mask[[k, n]]
+    }
+}
+
++++ faber test
+import from "gradus:quant/qat" let qat
+
+test "qat group-16 symmetric int4 STE matches exact clipped quant and gradients" {
+    # K = 2, N = 32 (G = 2 groups per row), T = 2
+    mut tensor<f32, [2, 2]> x ← tf32[2, 2] {}
+    mut tensor<f32, [2, 32]> w ← tf32[2, 32] {}
+    mut tensor<f32, [2, 32]> dy ← tf32[2, 32] {}
+
+    for exclusive 2 let t {
+        for exclusive 2 let k {
+            x[[t, k]] ← ((t * 3 + k * 5 + 1) ↦ f32) * 0.25 ∷ f32
+        }
+
+        for exclusive 32 let n {
+            dy[[t, n]] ← (((t * 5 + n * 3 + 1) % 7 - 3) ↦ f32) * 0.25 ∷ f32
+        }
+    }
+
+    # Row 0: active weights with peak 1.0 -> s = 0.125, limit = 0.875 (peak clipped!)
+    # Row 1: all zeros -> s = 0.0 -> w_q = 0, mask = 1.0
+    for exclusive 32 let n {
+        w[[0, n]] ← (((n * 7 + 3) % 17 - 8) ↦ f32) * 0.125 ∷ f32
+        w[[1, n]] ← 0.0 ∷ f32
+    }
+
+    mut tensor<f32, [2, 2]> scales ← tf32[2, 2] {}
+    mut tensor<f32, [2, 32]> w_q ← tf32[2, 32] {}
+    mut tensor<f32, [2, 32]> mask ← tf32[2, 32] {}
+    mut tensor<f32, [2, 2]> dx ← tf32[2, 2] {}
+    mut tensor<f32, [2, 32]> dw_q ← tf32[2, 32] {}
+    mut tensor<f32, [2, 32]> dw_master ← tf32[2, 32] {}
+
+    qat.qat_group16_scales(w, mut scales, 0.125 ∷ f32)
+    qat.qat_int4_ste_apply(w, scales, mut w_q, mut mask)
+    qat.qat_grad_x(dy, w_q, mut dx)
+    qat.qat_grad_w(x, dy, mut dw_q)
+    qat.qat_apply_ste_mask(dw_q, mask, mut dw_master)
+
+    assert scales[[0, 0]] ≡ 0.125 ∷ f32
+    assert scales[[1, 0]] ≡ 0.0 ∷ f32
+
+    for exclusive 32 let n {
+        let f32 v ← w[[0, n]]
+
+        if v.abs() ≻ 0.875 ∷ f32 {
+            assert mask[[0, n]] ≡ 0.0 ∷ f32
+            assert dw_master[[0, n]] ≡ 0.0 ∷ f32
+        }
+        else {
+            assert mask[[0, n]] ≡ 1.0 ∷ f32
+            assert dw_master[[0, n]] ≡ dw_q[[0, n]]
+        }
+
+        assert w_q[[1, n]] ≡ 0.0 ∷ f32
+        assert mask[[1, n]] ≡ 1.0 ∷ f32
+        assert dw_master[[1, n]] ≡ dw_q[[1, n]]
+    }
+}

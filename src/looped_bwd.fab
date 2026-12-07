@@ -1,0 +1,355 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic looped-layer BPTT-in-depth forward/backward device kernels:
+# 3-slot depthwise AttnRes, cross-pass tanh forget/gain controller, SiLU
+# forward/backward, and tensor accumulation helpers, admitted on Cranelift
+# CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:looped_bwd" let looped
+# Zero imports: self-contained under the compiler's kernel subset.
+
+# 3-slot depthwise AttnRes score + softmax over normalized bank views `rn0..rn2`.
+@ public
+kernel attnres3_softmax<size T, size D>(tensor<f32, [T, D]> rn0, tensor<f32, [T, D]> rn1, tensor<f32, [T, D]> rn2, tensor<f32, [D, 3]> q, mut tensor<f32, [T, 3]> alpha) → void {
+    for from alpha at [t, c] thread lane {
+        mut f32 s0 ← 0.0 ∷ f32
+        mut f32 s1 ← 0.0 ∷ f32
+        mut f32 s2 ← 0.0 ∷ f32
+
+        for exclusive D let d {
+            s0 ← s0 + rn0[[t, d]] * q[[d, 0]]
+            s1 ← s1 + rn1[[t, d]] * q[[d, 1]]
+            s2 ← s2 + rn2[[t, d]] * q[[d, 2]]
+        }
+
+        mut f32 mx ← s0
+
+        if s1 ≻ mx {
+            mx ← s1
+        }
+
+        if s2 ≻ mx {
+            mx ← s2
+        }
+
+        let f32 e0 ← (s0 - mx).exp()
+        let f32 e1 ← (s1 - mx).exp()
+        let f32 e2 ← (s2 - mx).exp()
+        let f32 inv ← 1.0 ∷ f32 / (e0 + e1 + e2)
+        mut f32 w ← e0 * inv
+
+        if c ≡ 1 {
+            w ← e1 * inv
+        }
+        elif c ≡ 2 {
+            w ← e2 * inv
+        }
+
+        alpha[[t, c]] ← w
+    }
+}
+
+# 3-slot depthwise AttnRes weighted combination of bank tensors `b0..b2`.
+@ public
+kernel attnres3_mix<size T, size D>(tensor<f32, [T, 3]> alpha, tensor<f32, [T, D]> b0, tensor<f32, [T, D]> b1, tensor<f32, [T, D]> b2, mut tensor<f32, [T, D]> cur) → void {
+    for from cur at [t, d] thread lane {
+        cur[[t, d]] ← alpha[[t, 0]] * b0[[t, d]] + alpha[[t, 1]] * b1[[t, d]] + alpha[[t, 2]] * b2[[t, d]]
+    }
+}
+
+# Cross-pass tanh forget/gain controller forward:
+#   state = (1 - tanh(fz)) * cur + tanh(gz) * msg.
+@ public
+kernel ctrl_blend_fwd<size T, size D>(tensor<f32, [T, D]> cur, tensor<f32, [T, D]> msg, tensor<f32, [T, D]> fz, tensor<f32, [T, D]> gz, mut tensor<f32, [T, D]> state) → void {
+    for from state at [t, d] thread lane {
+        let f32 fg ← fz[[t, d]].tanh()
+        let f32 gg ← gz[[t, d]].tanh()
+        state[[t, d]] ← (1.0 ∷ f32 - fg) * cur[[t, d]] + gg * msg[[t, d]]
+    }
+}
+
+# Elementwise 2D SiLU forward `h = z * sigmoid(z)`.
+@ public
+kernel silu_fwd_2d<size T, size H>(tensor<f32, [T, H]> z, mut tensor<f32, [T, H]> h) → void {
+    for from h at [t, j] thread lane {
+        let f32 v ← z[[t, j]]
+        h[[t, j]] ← v / (1.0 ∷ f32 + (-v).exp())
+    }
+}
+
+# Elementwise 2D SiLU backward `dz = dh * sigmoid(z) * (1 + z * (1 - sigmoid(z)))`.
+@ public
+kernel silu_bwd_2d<size T, size H>(tensor<f32, [T, H]> z, tensor<f32, [T, H]> dh, mut tensor<f32, [T, H]> dz) → void {
+    for from dz at [t, j] thread lane {
+        let f32 v ← z[[t, j]]
+        let f32 sig ← 1.0 ∷ f32 / (1.0 ∷ f32 + (-v).exp())
+        dz[[t, j]] ← dh[[t, j]] * sig * (1.0 ∷ f32 + v * (1.0 ∷ f32 - sig))
+    }
+}
+
+# Cross-pass tanh forget/gain controller backward (accumulates into `d_msg_acc`).
+@ public
+kernel ctrl_blend_bwd<size T, size D>(tensor<f32, [T, D]> cur, tensor<f32, [T, D]> msg, tensor<f32, [T, D]> fz, tensor<f32, [T, D]> gz, tensor<f32, [T, D]> d_state, mut tensor<f32, [T, D]> d_cur, mut tensor<f32, [T, D]> d_msg_acc, mut tensor<f32, [T, D]> d_fz, mut tensor<f32, [T, D]> d_gz) → void {
+    for from d_cur at [t, d] thread lane {
+        let f32 ds ← d_state[[t, d]]
+        let f32 fg ← fz[[t, d]].tanh()
+        let f32 gg ← gz[[t, d]].tanh()
+        d_cur[[t, d]] ← ds * (1.0 ∷ f32 - fg)
+        d_msg_acc[[t, d]] ← d_msg_acc[[t, d]] + ds * gg
+        d_fz[[t, d]] ← -ds * cur[[t, d]] * (1.0 ∷ f32 - fg * fg)
+        d_gz[[t, d]] ← ds * msg[[t, d]] * (1.0 ∷ f32 - gg * gg)
+    }
+}
+
+# 3-slot depthwise AttnRes softmax backward producing pre-softmax score grad `ds`.
+@ public
+kernel attnres3_bwd_ds<size T, size D>(tensor<f32, [T, 3]> alpha, tensor<f32, [T, D]> b0, tensor<f32, [T, D]> b1, tensor<f32, [T, D]> b2, tensor<f32, [T, D]> d_cur, mut tensor<f32, [T, 3]> ds) → void {
+    for from ds at [t, c] thread lane {
+        mut f32 da0 ← 0.0 ∷ f32
+        mut f32 da1 ← 0.0 ∷ f32
+        mut f32 da2 ← 0.0 ∷ f32
+
+        for exclusive D let d {
+            let f32 dc ← d_cur[[t, d]]
+            da0 ← da0 + dc * b0[[t, d]]
+            da1 ← da1 + dc * b1[[t, d]]
+            da2 ← da2 + dc * b2[[t, d]]
+        }
+
+        let f32 a0 ← alpha[[t, 0]]
+        let f32 a1 ← alpha[[t, 1]]
+        let f32 a2 ← alpha[[t, 2]]
+        let f32 dot ← a0 * da0 + a1 * da1 + a2 * da2
+        mut f32 out ← a0 * (da0 - dot)
+
+        if c ≡ 1 {
+            out ← a1 * (da1 - dot)
+        }
+        elif c ≡ 2 {
+            out ← a2 * (da2 - dot)
+        }
+
+        ds[[t, c]] ← out
+    }
+}
+
+# 3-slot depthwise AttnRes input backward: accumulates mix grads into `d_b0..d_b2`
+# and emits normalized-view grads `d_rn0..d_rn2`.
+@ public
+kernel attnres3_bwd_inputs<size T, size D>(tensor<f32, [T, 3]> alpha, tensor<f32, [T, 3]> ds, tensor<f32, [D, 3]> q, tensor<f32, [T, D]> d_cur, mut tensor<f32, [T, D]> d_b0_acc, mut tensor<f32, [T, D]> d_b1_acc, mut tensor<f32, [T, D]> d_b2_acc, mut tensor<f32, [T, D]> d_rn0, mut tensor<f32, [T, D]> d_rn1, mut tensor<f32, [T, D]> d_rn2) → void {
+    for from d_rn0 at [t, d] thread lane {
+        let f32 dc ← d_cur[[t, d]]
+        d_b0_acc[[t, d]] ← d_b0_acc[[t, d]] + dc * alpha[[t, 0]]
+        d_b1_acc[[t, d]] ← d_b1_acc[[t, d]] + dc * alpha[[t, 1]]
+        d_b2_acc[[t, d]] ← d_b2_acc[[t, d]] + dc * alpha[[t, 2]]
+        d_rn0[[t, d]] ← ds[[t, 0]] * q[[d, 0]]
+        d_rn1[[t, d]] ← ds[[t, 1]] * q[[d, 1]]
+        d_rn2[[t, d]] ← ds[[t, 2]] * q[[d, 2]]
+    }
+}
+
+# 3-slot depthwise AttnRes query gradient accumulation `dq_acc[d, c] += sum_t rn_c[t, d] * ds[t, c]`.
+@ public
+kernel attnres3_dq_accum<size T, size D>(tensor<f32, [T, D]> rn0, tensor<f32, [T, D]> rn1, tensor<f32, [T, D]> rn2, tensor<f32, [T, 3]> ds, mut tensor<f32, [D, 3]> dq_acc) → void {
+    for from dq_acc at [d, c] thread lane let prev {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive T let t {
+            mut f32 rn ← rn0[[t, d]]
+
+            if c ≡ 1 {
+                rn ← rn1[[t, d]]
+            }
+            elif c ≡ 2 {
+                rn ← rn2[[t, d]]
+            }
+
+            acc ← acc + rn * ds[[t, c]]
+        }
+
+        dq_acc[[d, c]] ← prev + acc
+    }
+}
+
+# Matrix multiply `c = a * b`.
+@ public
+kernel matmul_into<size M, size K, size N>(tensor<f32, [M, K]> a, tensor<f32, [K, N]> b, mut tensor<f32, [M, N]> c) → void {
+    c ⇇ a ⋅ b
+}
+
+# 2D matrix transpose `dst[r, c] = src[c, r]`.
+@ public
+kernel transpose_into<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [C, R]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← src[[c, r]]
+    }
+}
+
+# Zero-initializes a 1D f32 tensor.
+@ public
+kernel zero_1d<size N>(mut tensor<f32, [N]> x) → void {
+    for from x at [i] thread lane {
+        x[[i]] ← 0.0 ∷ f32
+    }
+}
+
+# Zero-initializes a 2D f32 tensor.
+@ public
+kernel zero_2d<size R, size C>(mut tensor<f32, [R, C]> x) → void {
+    for from x at [r, c] thread lane {
+        x[[r, c]] ← 0.0 ∷ f32
+    }
+}
+
+# Copies a 2D f32 tensor.
+@ public
+kernel copy_2d<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← src[[r, c]]
+    }
+}
+
+# In-place 2D accumulation `acc += delta`.
+@ public
+kernel add_into_2d<size R, size C>(mut tensor<f32, [R, C]> acc, tensor<f32, [R, C]> delta) → void {
+    for from acc at [r, c] thread lane let v {
+        acc[[r, c]] ← v + delta[[r, c]]
+    }
+}
+
+# Out-of-place 2D addition `out = a + b`.
+@ public
+kernel add_two_2d<size R, size C>(tensor<f32, [R, C]> a, tensor<f32, [R, C]> b, mut tensor<f32, [R, C]> out) → void {
+    for from out at [r, c] thread lane {
+        out[[r, c]] ← a[[r, c]] + b[[r, c]]
+    }
+}
+
++++ faber test
+import from "gradus:looped_bwd" let looped
+
+fn close(f64 a, f64 b, f64 tol) → bool {
+    return (a - b).abs() ≼ tol
+}
+
+fn ref_attnres_ctrl_loss(tensor<f32, [4, 6]> b0, tensor<f32, [4, 6]> b1, tensor<f32, [4, 6]> b2, tensor<f32, [6, 3]> q, tensor<f32, [4, 6]> msg, tensor<f32, [4, 6]> fz, tensor<f32, [4, 6]> gz, tensor<f32, [4, 6]> d_state) → f64 {
+    mut tensor<f32, [4, 3]> alpha ← tf32[4, 3] {}
+    mut tensor<f32, [4, 6]> cur ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> state ← tf32[4, 6] {}
+    looped.attnres3_softmax(b0, b1, b2, q, mut alpha)
+    looped.attnres3_mix(alpha, b0, b1, b2, mut cur)
+    looped.ctrl_blend_fwd(cur, msg, fz, gz, mut state)
+
+    mut f64 total ← 0.0
+
+    for exclusive 4 let t {
+        for exclusive 6 let d {
+            total ← total + (state[[t, d]] ↦ f64) * (d_state[[t, d]] ↦ f64)
+        }
+    }
+
+    return total
+}
+
+test "looped_bwd AttnRes, controller, and SiLU backward match central finite differences" {
+    mut tensor<f32, [4, 6]> b0 ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> b1 ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> b2 ← tf32[4, 6] {}
+    mut tensor<f32, [6, 3]> q ← tf32[6, 3] {}
+    mut tensor<f32, [4, 6]> msg ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> fz ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> gz ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_state ← tf32[4, 6] {}
+
+    for exclusive 4 let t {
+        for exclusive 6 let d {
+            b0[[t, d]] ← (((t * 7 + d * 3 + 1) % 11 - 5) ↦ f32) * 0.15 ∷ f32
+            b1[[t, d]] ← (((t * 5 + d * 11 + 2) % 9 - 4) ↦ f32) * 0.15 ∷ f32
+            b2[[t, d]] ← (((t * 3 + d * 13 + 4) % 13 - 6) ↦ f32) * 0.12 ∷ f32
+            msg[[t, d]] ← (((t * 11 + d * 5 + 3) % 9 - 4) ↦ f32) * 0.15 ∷ f32
+            fz[[t, d]] ← (((t * 3 + d * 7 + 1) % 7 - 3) ↦ f32) * 0.2 ∷ f32
+            gz[[t, d]] ← (((t * 5 + d * 3 + 2) % 7 - 3) ↦ f32) * 0.2 ∷ f32
+            d_state[[t, d]] ← (((t * 7 + d * 5 + 3) % 9 - 4) ↦ f32) * 0.125 ∷ f32
+        }
+    }
+
+    for exclusive 6 let d {
+        for exclusive 3 let c {
+            q[[d, c]] ← (((d * 3 + c * 7 + 1) % 9 - 4) ↦ f32) * 0.1 ∷ f32
+        }
+    }
+
+    mut tensor<f32, [4, 3]> alpha ← tf32[4, 3] {}
+    mut tensor<f32, [4, 6]> cur ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> state ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_cur ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_msg ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_fz ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_gz ← tf32[4, 6] {}
+    mut tensor<f32, [4, 3]> ds ← tf32[4, 3] {}
+    mut tensor<f32, [4, 6]> d_b0 ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_b1 ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_b2 ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_rn0 ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_rn1 ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> d_rn2 ← tf32[4, 6] {}
+    mut tensor<f32, [6, 3]> dq ← tf32[6, 3] {}
+
+    looped.attnres3_softmax(b0, b1, b2, q, mut alpha)
+    looped.attnres3_mix(alpha, b0, b1, b2, mut cur)
+    looped.ctrl_blend_fwd(cur, msg, fz, gz, mut state)
+    looped.ctrl_blend_bwd(cur, msg, fz, gz, d_state, mut d_cur, mut d_msg, mut d_fz, mut d_gz)
+    looped.attnres3_bwd_ds(alpha, b0, b1, b2, d_cur, mut ds)
+    looped.attnres3_bwd_inputs(alpha, ds, q, d_cur, mut d_b0, mut d_b1, mut d_b2, mut d_rn0, mut d_rn1, mut d_rn2)
+    looped.attnres3_dq_accum(b0, b1, b2, ds, mut dq)
+    looped.add_into_2d(mut d_b0, d_rn0)
+    looped.add_into_2d(mut d_b1, d_rn1)
+    looped.add_into_2d(mut d_b2, d_rn2)
+
+    let f32 eps ← 1.0e-3 ∷ f32
+    let f64 inv2e ← 1.0 / (2.0 * (eps ↦ f64))
+
+    let f32 ob1 ← b1[[2, 3]]
+    b1[[2, 3]] ← ob1 + eps
+    let f64 lp_b1 ← ref_attnres_ctrl_loss(b0, b1, b2, q, msg, fz, gz, d_state)
+    b1[[2, 3]] ← ob1 - eps
+    let f64 lm_b1 ← ref_attnres_ctrl_loss(b0, b1, b2, q, msg, fz, gz, d_state)
+    b1[[2, 3]] ← ob1
+    assert close(d_b1[[2, 3]] ↦ f64, (lp_b1 - lm_b1) * inv2e, 5.0e-4)
+
+    let f32 oq ← q[[3, 1]]
+    q[[3, 1]] ← oq + eps
+    let f64 lp_q ← ref_attnres_ctrl_loss(b0, b1, b2, q, msg, fz, gz, d_state)
+    q[[3, 1]] ← oq - eps
+    let f64 lm_q ← ref_attnres_ctrl_loss(b0, b1, b2, q, msg, fz, gz, d_state)
+    q[[3, 1]] ← oq
+    assert close(dq[[3, 1]] ↦ f64, (lp_q - lm_q) * inv2e, 5.0e-4)
+
+    let f32 ofz ← fz[[1, 4]]
+    fz[[1, 4]] ← ofz + eps
+    let f64 lp_fz ← ref_attnres_ctrl_loss(b0, b1, b2, q, msg, fz, gz, d_state)
+    fz[[1, 4]] ← ofz - eps
+    let f64 lm_fz ← ref_attnres_ctrl_loss(b0, b1, b2, q, msg, fz, gz, d_state)
+    fz[[1, 4]] ← ofz
+    assert close(d_fz[[1, 4]] ↦ f64, (lp_fz - lm_fz) * inv2e, 5.0e-4)
+
+    let f32 ogz ← gz[[1, 4]]
+    gz[[1, 4]] ← ogz + eps
+    let f64 lp_gz ← ref_attnres_ctrl_loss(b0, b1, b2, q, msg, fz, gz, d_state)
+    gz[[1, 4]] ← ogz - eps
+    let f64 lm_gz ← ref_attnres_ctrl_loss(b0, b1, b2, q, msg, fz, gz, d_state)
+    gz[[1, 4]] ← ogz
+    assert close(d_gz[[1, 4]] ↦ f64, (lp_gz - lm_gz) * inv2e, 5.0e-4)
+
+    # Verify SiLU forward & backward.
+    mut tensor<f32, [4, 6]> h_act ← tf32[4, 6] {}
+    mut tensor<f32, [4, 6]> dz ← tf32[4, 6] {}
+    looped.silu_fwd_2d(fz, mut h_act)
+    looped.silu_bwd_2d(fz, d_state, mut dz)
+    let f64 zv ← fz[[2, 3]] ↦ f64
+    let f64 sig ← 1.0 / (1.0 + (-zv).exp())
+    assert close(h_act[[2, 3]] ↦ f64, zv * sig, 1.0e-5)
+    assert close(dz[[2, 3]] ↦ f64, (d_state[[2, 3]] ↦ f64) * sig * (1.0 + zv * (1.0 - sig)), 1.0e-5)
+}
