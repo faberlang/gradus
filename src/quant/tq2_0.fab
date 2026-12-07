@@ -284,6 +284,275 @@ kernel linear_matvec_combine<size Out, size KParts>(tensor<f32, [Out, KParts]> p
     }
 }
 
+# Zero-multiply ternary add/sub accumulation: q in {0, 1, 2, 3} -> {-1, 0, +1, +2}.
+kernel acc_trit(f32 acc, u32 q, f32 xv) → f32 {
+    if q ≡ 2 ∷ u32 {
+        return acc + xv
+    }
+    elif q ≡ 0 ∷ u32 {
+        return acc - xv
+    }
+    elif q ≡ 3 ∷ u32 {
+        return acc + xv + xv
+    }
+    return acc
+}
+
+# Exhaustive 81x4 valid TQ2_0 2-bit ternary byte decode probe (324 IEEE-754 f32 bit patterns).
+@ public
+kernel probe_tq2_81x4(tensor<u32, [81, 4]> dom, mut tensor<u32, [81, 4]> out_bits) unsafe → void {
+    for from dom at [idx, s] thread lane {
+        let i32 ii ← idx ↦ i32
+        # Exact reciprocal division by 3 for 0 <= v < 81: floor(2^10 / 3) = 341 (+1 -> 342).
+        let i32 q1 ← (ii * 342) ⇒ 10
+        let i32 t0 ← ii - q1 * 3
+        let i32 q2 ← (q1 * 342) ⇒ 10
+        let i32 t1 ← q1 - q2 * 3
+        let i32 t3 ← (q2 * 342) ⇒ 10
+        let i32 t2 ← q2 - t3 * 3
+        let b32 packed ← ((t0 ↦ u32 ⊥ 0 ∷ u32) ↦ b32) ∨ (((t1 ↦ u32 ⊥ 0 ∷ u32) ↦ b32) ⇐ 2) ∨ (((t2 ↦ u32 ⊥ 0 ∷ u32) ↦ b32) ⇐ 4) ∨ (((t3 ↦ u32 ⊥ 0 ∷ u32) ↦ b32) ⇐ 6)
+        let u32 sh ← ((s ↦ i32) * 2) ↦ u32 ⊥ 0 ∷ u32
+        let u32 q ← ((packed ⇒ sh) ↦ u32) ∧ 3 ∷ u32
+        let f32 v ← acc_trit(0.0 ∷ f32, q, 1.0 ∷ f32)
+        out_bits[[idx, s]] ← (v ↦ b32) ↦ u32
+    }
+}
+
+# Pack flat split u32 TQ2_0 payload words ([TotalBlocks*16]) and f16 scales
+# ([TotalBlocks]) into flat contiguous 66-byte GGML TQ2_0 blocks ([TotalBlocks*66]).
+@ public
+kernel pack_tq2_bytes_flat<size WFlat, size SFlat, size RFlat>(tensor<u32, [WFlat]> qs_u32, tensor<f16, [SFlat]> scales, mut tensor<u8, [RFlat]> raw) unsafe → void {
+    assert SFlat ∈ 1 … 32537631 and (WFlat ↦ int) ≡ (SFlat ↦ int) * 16 and (RFlat ↦ int) ≡ (SFlat ↦ int) * 66 and (RFlat ↦ int) ≼ 2147483647 panic "pack_tq2_bytes_flat: invalid geometry"
+
+    for from raw at [idx] thread lane {
+        let u32 iu ← idx ↦ u32 ⊥ 0 ∷ u32
+        let u32 bu ← iu / 66 ∷ u32
+        let u32 off ← iu % 66 ∷ u32
+        let i32 b ← bu ↦ i32 ⊥ 0
+
+        if off ≺ 64 ∷ u32 {
+            let i32 wi ← b * 16 + ((off ⇒ 2 ∷ u32) ↦ i32 ⊥ 0)
+            let u32 sh ← (off ∧ 3 ∷ u32) * 8 ∷ u32
+            let b32 word ← qs_u32[[wi]] ↦ b32
+            raw[[idx]] ← (((word ⇒ sh) ↦ u32) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+        elif off ≡ 64 ∷ u32 {
+            let u32 d_bits ← ((scales[[b]] ↦ b16) ↦ u16) ↦ u32
+            raw[[idx]] ← (d_bits ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+        else {
+            let u32 d_bits ← ((scales[[b]] ↦ b16) ↦ u16) ↦ u32
+            raw[[idx]] ← ((d_bits ⇒ 8 ∷ u32) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+    }
+}
+
+# Dequantize u32-packed TQ2_0 weights + f16 scales into IEEE-754 f32 bit patterns.
+@ public
+kernel dequant_tq2_u32_bits<size R, size WCols, size BCols, size C>(tensor<u32, [R, WCols]> qs_u32, tensor<f16, [R, BCols]> scales, mut tensor<u32, [R, C]> out_bits) unsafe → void {
+    assert R ∈ 1 … 65536 and BCols ∈ 1 … 1024 and (BCols ↦ int) * 256 ≡ (C ↦ int) and (WCols ↦ int) ≡ (BCols ↦ int) * 16 and (R ↦ int) * (C ↦ int) ≼ 2147483647 panic "dequant_tq2_u32_bits: invalid geometry"
+
+    for from out_bits at [r, j] thread lane {
+        let i32 jj ← j ↦ i32
+        let i32 b ← jj ⇒ 8
+        let i32 ki ← jj ∧ 255
+        let i32 qs_idx ← ((ki ⇒ 7) * 32) + (ki ∧ 31)
+        let i32 wi ← b * 16 + (qs_idx ⇒ 2)
+        let u32 sh ← (((qs_idx ∧ 3) * 8) + (((ki ⇒ 5) ∧ 3) * 2)) ↦ u32 ⊥ 0 ∷ u32
+        let b32 word ← qs_u32[[r, wi]] ↦ b32
+        let i32 q ← (((word ⇒ sh) ↦ u32) ∧ 3 ∷ u32) ↦ wrapping<i32>
+        let f32 val ← ((q - 1) ↦ f32) * (scales[[r, b]] ↦ f32)
+        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+# Dequantize structured tensor<TQ2_0, [R, BCols]> into IEEE-754 f32 bit patterns.
+@ public
+kernel dequant_tq2_blk_bits<size R, size BCols, size C>(tensor<TQ2_0, [R, BCols]> blocks, mut tensor<u32, [R, C]> out_bits) unsafe → void {
+    assert R ∈ 1 … 65536 and BCols ∈ 1 … 1024 and (BCols ↦ int) * 256 ≡ (C ↦ int) and (R ↦ int) * (C ↦ int) ≼ 2147483647 panic "dequant_tq2_blk_bits: invalid geometry"
+
+    for from out_bits at [r, j] thread lane {
+        let i32 jj ← j ↦ i32
+        let i32 b ← jj ⇒ 8
+        let i32 ki ← jj ∧ 255
+        let TQ2_0 blk ← blocks[[r, b]]
+        let i32 qs_idx ← ((ki ⇒ 7) * 32) + (ki ∧ 31)
+        let u32 sh ← (((ki ⇒ 5) ∧ 3) * 2) ↦ wrapping<u32>
+        let i32 q ← ((((blk.qs[qs_idx] ↦ u32) ↦ b32) ⇒ sh) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        let f32 val ← ((q - 1) ↦ f32) * (blk.d ↦ f32)
+        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+# Specialized TQ2_0 u32-packed Split-K GEMV (unsafe, 1D flat weight [Out*WCols]
+# and scales [Out*Blocks] with hoisted i32 row bases, zero-multiply add/sub,
+# dual accumulator ILP).
+@ public
+kernel linear_matvec_u32_part<size Out, size WFlat, size SFlat, size In, size KParts>(tensor<u32, [WFlat]> qs_u32, tensor<f16, [SFlat]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) unsafe → void {
+    assert Out ∈ 1 … 65536 and In ∈ 256 … 131072 and (In ↦ int) % 256 ≡ 0 and KParts ∈ 1 … 256 and ((In ↦ int) / 256) % (KParts ↦ int) ≡ 0 and (SFlat ↦ int) ≡ (Out ↦ int) * ((In ↦ int) / 256) and (WFlat ↦ int) ≡ (SFlat ↦ int) * 16 and (WFlat ↦ int) ≼ 2147483647 and (Out ↦ int) * (KParts ↦ int) ≼ 2147483647 panic "linear_matvec_u32_part: invalid geometry"
+    let i32 n_blocks ← (In ↦ i32) / 256
+    let i32 w_cols ← n_blocks * 16
+    let i32 blks_per_part ← n_blocks / (KParts ↦ i32)
+
+    for from partials at [row, part] thread lane {
+        let i32 ri ← row ↦ i32
+        let i32 s_row ← ri * n_blocks
+        let i32 w_row ← ri * w_cols
+        let i32 b_start ← (part ↦ i32) * blks_per_part
+        mut f32 y_acc ← 0.0 ∷ f32
+
+        for exclusive blks_per_part let db ↦ i32 {
+            let i32 bi ← b_start + db
+            let f32 d ← scales[[s_row + bi]] ↦ f32
+            let i32 w_blk ← w_row + bi * 16
+            let i32 x_blk ← bi * 256
+            mut f32 acc0 ← 0.0 ∷ f32
+            mut f32 acc1 ← 0.0 ∷ f32
+
+            for exclusive 2 let half ↦ i32 {
+                let i32 w_half ← w_blk + half * 8
+                let i32 x_half ← x_blk + half * 128
+
+                for exclusive 8 let wi ↦ i32 {
+                    let u32 w ← qs_u32[[w_half + wi]]
+                    let i32 xb0 ← x_half + wi * 4
+                    let i32 xb1 ← xb0 + 32
+                    let i32 xb2 ← xb0 + 64
+                    let i32 xb3 ← xb0 + 96
+
+                    acc0 ← acc_trit(acc0, w ∧ 3 ∷ u32, x[[xb0]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 1]])
+                    acc0 ← acc_trit(acc0, (w ⇒ 16 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 24 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 3]])
+
+                    acc0 ← acc_trit(acc0, (w ⇒ 2 ∷ u32) ∧ 3 ∷ u32, x[[xb1]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 10 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 1]])
+                    acc0 ← acc_trit(acc0, (w ⇒ 18 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 26 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 3]])
+
+                    acc0 ← acc_trit(acc0, (w ⇒ 4 ∷ u32) ∧ 3 ∷ u32, x[[xb2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 12 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 1]])
+                    acc0 ← acc_trit(acc0, (w ⇒ 20 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 28 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 3]])
+
+                    acc0 ← acc_trit(acc0, (w ⇒ 6 ∷ u32) ∧ 3 ∷ u32, x[[xb3]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 14 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 1]])
+                    acc0 ← acc_trit(acc0, (w ⇒ 22 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 30 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 3]])
+                }
+            }
+
+            let f32 blk_sum ← acc0 + acc1
+            if blk_sum.finite() {
+                y_acc ← d.fma(blk_sum, y_acc)
+            }
+            else {
+                # Replay in ascending activation order k = 0..255 with scale-first products.
+                for exclusive 256 let k ↦ i32 {
+                    let i32 qs_idx ← ((k ⇒ 7) * 32) + (k ∧ 31)
+                    let u32 sh ← (((qs_idx ∧ 3) * 8) + (((k ⇒ 5) ∧ 3) * 2)) ↦ u32 ⊥ 0 ∷ u32
+                    let b32 word ← qs_u32[[w_blk + (qs_idx ⇒ 2)]] ↦ b32
+                    let i32 q ← (((word ⇒ sh) ↦ u32) ∧ 3 ∷ u32) ↦ i32 ⊥ 0
+                    y_acc ← (TQ_LUT[q] * d).fma(x[[x_blk + k]], y_acc)
+                }
+            }
+        }
+
+        partials[[row, part]] ← y_acc
+    }
+}
+
+# Output-sharded 1D-lane TQ2_0 u32 slab GEMV (unsafe, 1 launch, 1D flat weight
+# [Out*WCols] and scales [Out*Blocks] with hoisted i32 row bases).
+@ public
+kernel linear_matvec_u32_slab<size Out, size WFlat, size SFlat, size In>(tensor<u32, [WFlat]> qs_u32, tensor<f16, [SFlat]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out]> y) unsafe → void {
+    assert Out ∈ 1 … 65536 and In ∈ 256 … 131072 and (In ↦ int) % 256 ≡ 0 and (SFlat ↦ int) ≡ (Out ↦ int) * ((In ↦ int) / 256) and (WFlat ↦ int) ≡ (SFlat ↦ int) * 16 and (WFlat ↦ int) ≼ 2147483647 panic "linear_matvec_u32_slab: invalid geometry"
+    let i32 n_blocks ← (In ↦ i32) / 256
+    let i32 w_cols ← n_blocks * 16
+
+    for from y at [row] thread lane {
+        let i32 ri ← row ↦ i32
+        let i32 s_row ← ri * n_blocks
+        let i32 w_row ← ri * w_cols
+        mut f32 y_acc ← 0.0 ∷ f32
+
+        for exclusive n_blocks let bi ↦ i32 {
+            let f32 d ← scales[[s_row + bi]] ↦ f32
+            let i32 w_blk ← w_row + bi * 16
+            let i32 x_blk ← bi * 256
+            mut f32 acc0 ← 0.0 ∷ f32
+            mut f32 acc1 ← 0.0 ∷ f32
+
+            for exclusive 2 let half ↦ i32 {
+                let i32 w_half ← w_blk + half * 8
+                let i32 x_half ← x_blk + half * 128
+
+                for exclusive 8 let wi ↦ i32 {
+                    let u32 w ← qs_u32[[w_half + wi]]
+                    let i32 xb0 ← x_half + wi * 4
+                    let i32 xb1 ← xb0 + 32
+                    let i32 xb2 ← xb0 + 64
+                    let i32 xb3 ← xb0 + 96
+
+                    acc0 ← acc_trit(acc0, w ∧ 3 ∷ u32, x[[xb0]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 1]])
+                    acc0 ← acc_trit(acc0, (w ⇒ 16 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 24 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 3]])
+
+                    acc0 ← acc_trit(acc0, (w ⇒ 2 ∷ u32) ∧ 3 ∷ u32, x[[xb1]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 10 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 1]])
+                    acc0 ← acc_trit(acc0, (w ⇒ 18 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 26 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 3]])
+
+                    acc0 ← acc_trit(acc0, (w ⇒ 4 ∷ u32) ∧ 3 ∷ u32, x[[xb2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 12 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 1]])
+                    acc0 ← acc_trit(acc0, (w ⇒ 20 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 28 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 3]])
+
+                    acc0 ← acc_trit(acc0, (w ⇒ 6 ∷ u32) ∧ 3 ∷ u32, x[[xb3]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 14 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 1]])
+                    acc0 ← acc_trit(acc0, (w ⇒ 22 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 2]])
+                    acc1 ← acc_trit(acc1, (w ⇒ 30 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 3]])
+                }
+            }
+
+            let f32 blk_sum ← acc0 + acc1
+            if blk_sum.finite() {
+                y_acc ← d.fma(blk_sum, y_acc)
+            }
+            else {
+                # Replay in ascending activation order k = 0..255 with scale-first products.
+                for exclusive 256 let k ↦ i32 {
+                    let i32 qs_idx ← ((k ⇒ 7) * 32) + (k ∧ 31)
+                    let u32 sh ← (((qs_idx ∧ 3) * 8) + (((k ⇒ 5) ∧ 3) * 2)) ↦ u32 ⊥ 0 ∷ u32
+                    let b32 word ← qs_u32[[w_blk + (qs_idx ⇒ 2)]] ↦ b32
+                    let i32 q ← (((word ⇒ sh) ↦ u32) ∧ 3 ∷ u32) ↦ i32 ⊥ 0
+                    y_acc ← (TQ_LUT[q] * d).fma(x[[x_blk + k]], y_acc)
+                }
+            }
+        }
+
+        y[[row]] ← y_acc
+    }
+}
+
+# Unsafe Split-K combine for TQ2_0 partial sums.
+@ public
+kernel splitk_combine<size Out, size KParts>(tensor<f32, [Out, KParts]> partials, mut tensor<f32, [Out]> y) unsafe → void {
+    assert Out ∈ 1 … 131072 and KParts ∈ 1 … 256 and (Out ↦ int) * (KParts ↦ int) ≼ 2147483647 panic "splitk_combine: invalid geometry"
+    let i32 kp_n ← KParts ↦ i32
+
+    for from y at [row] thread lane {
+        mut f32 s ← 0.0 ∷ f32
+
+        for exclusive kp_n let kp ↦ i32 {
+            s ← s + partials[[row, kp]]
+        }
+
+        y[[row]] ← s
+    }
+}
+
 # Resident TQ2_0 embedding gather: out[j] = dequant(blocks[ids[0]])[j].
 @ public
 kernel gather<size V, size Blocks, size D>(tensor<TQ2_0, [V, Blocks]> blocks, tensor<i32, [1]> ids, mut tensor<f32, [D]> out) → void {
@@ -487,6 +756,154 @@ test "TQ2_0 linear_matvec and Split-K match host decode_block across strided ite
         assert (sb_y[[0]] - (2.0e38 ∷ f32)).abs() ≼ (2.0e33 ∷ f32)
         assert (sb_ysk[[0]] - (2.0e38 ∷ f32)).abs() ≼ (2.0e33 ∷ f32)
         assert sb_p[[0, 1]] ≡ 0.0 ∷ f32
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "TQ2_0 probe, pack_tq2_bytes_flat, dequant bits, fast u32 Split-K, and u32 slab agree with reference" {
+    let tensor<u32, [81, 4]> dom81 ← tu32[81, 4] {}
+    mut tensor<u32, [81, 4]> out81 ← tu32[81, 4] {}
+    tq2_0.probe_tq2_81x4(dom81, mut out81)
+    mut wrapping<u64> h_probe ← 14695981039346656037
+    for exclusive 81 let r {
+        for exclusive 4 let c {
+            h_probe ← (h_probe ⊻ ((out81[[r, c]] ↦ u64) ↦ wrapping<u64>)) * 1099511628211
+        }
+    }
+    let u64 exp_probe ← 5555962742267354357
+    assert (h_probe ↦ u64) ≡ exp_probe
+
+    # Out=4, Blocks=2 (In=512, WCols=32, KParts=2)
+    mut tensor<u32, [4, 32]> qs_u32 ← tu32[4, 32] {}
+    mut tensor<f16, [4, 2]> scales ← tf16[4, 2] {}
+    mut tensor<u32, [128]> qs_flat ← tu32[128] {}
+    mut tensor<f16, [8]> s_flat ← tf16[8] {}
+    mut tensor<f32, [512]> x ← tf32[512] {}
+
+    for exclusive 4 let r {
+        for exclusive 32 let c {
+            let u32 ru ← r ↦ u32 ⊥ 0 ∷ u32
+            let u32 cu ← c ↦ u32 ⊥ 0 ∷ u32
+            let wrapping<u32> x0 ← (ru ↦ wrapping<u32>) * 2654435761 + (cu ↦ wrapping<u32>) * 2246822519 + 17
+            let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+            let b32 h ← (x1 ↦ u32) ↦ b32
+            let b32 both_ones ← h ∧ (h ⇒ 1) ∧ (1431655765 ∷ b32)
+            let u32 wv ← (h ⊻ (both_ones ⇐ 1)) ↦ u32
+            qs_u32[[r, c]] ← wv
+            qs_flat[[r * 32 + c]] ← wv
+        }
+        for exclusive 2 let b {
+            let f32 sv ← ((r * 3 + b * 5 + 1) % 7 - 3 ↦ f32) * 0.125 ∷ f32 + 0.0625 ∷ f32
+            let f16 sh ← sv ↦ f16
+            scales[[r, b]] ← sh
+            s_flat[[r * 2 + b]] ← sh
+        }
+    }
+    for exclusive 512 let j {
+        x[[j]] ← ((j * 19 + 7) % 97 - 48 ↦ f32) * 0.02 ∷ f32
+    }
+
+    mut tensor<u8, [528]> raw_flat ← tu8[528] {}
+    tq2_0.pack_tq2_bytes_flat(qs_flat, s_flat, mut raw_flat)
+    let list<b8> raw_buf ↤ raw_flat via le
+
+    do {
+        let tensor<tq2_0.TQ2_0, [4, 2]> blks ← raw_buf ↦ tensor<tq2_0.TQ2_0, [4, 2]> via le
+        mut tensor<u32, [4, 512]> rec_u32 ← tu32[4, 512] {}
+        mut tensor<u32, [4, 512]> rec_blk ← tu32[4, 512] {}
+        tq2_0.dequant_tq2_u32_bits(qs_u32, scales, mut rec_u32)
+        tq2_0.dequant_tq2_blk_bits(blks, mut rec_blk)
+
+        for exclusive 4 let r {
+            for exclusive 512 let c {
+                assert rec_u32[[r, c]] ≡ rec_blk[[r, c]]
+            }
+        }
+
+        mut tensor<f32, [4]> y_ref ← tf32[4] {}
+        mut tensor<f32, [4, 2]> p_u32 ← tf32[4, 2] {}
+        mut tensor<f32, [4]> y_u32 ← tf32[4] {}
+        mut tensor<f32, [4]> y_slab ← tf32[4] {}
+
+        tq2_0.linear_matvec(blks, x, mut y_ref)
+        tq2_0.linear_matvec_u32_part(qs_flat, s_flat, x, mut p_u32)
+        tq2_0.splitk_combine(p_u32, mut y_u32)
+        tq2_0.linear_matvec_u32_slab(qs_flat, s_flat, x, mut y_slab)
+
+        for exclusive 4 let r {
+            let f32 want ← y_ref[[r]]
+            let f32 tol ← 0.001 ∷ f32 + 0.0005 ∷ f32 * want.abs()
+            assert (y_u32[[r]] - want).abs() ≼ tol
+            assert (y_slab[[r]] - want).abs() ≼ tol
+        }
+
+        # Code 3 (+2) and scale-before-product overflow regression on both fast u32 Split-K and slab:
+        # 1) Single code 3 (q=2.0), d=0.5, x[0]=2e38 -> 2e38 (no +Inf, and code 3 not dropped).
+        # 2) Two +1 weights (code 2), d=0.5, x[0]=2e38, x[1]=2e38 -> 2e38 (unscaled sum overflows -> scale-first fallback).
+        mut tensor<u32, [16]> c3_w ← tu32[16] {}
+        for exclusive 16 let wi { c3_w[[wi]] ← 0x55555555 ∷ u32 }
+        c3_w[[0]] ← 0x55555557 ∷ u32
+        mut tensor<f16, [1]> c3_s ← tf16[1] {}
+        c3_s[[0]] ← (0.5 ∷ f32) ↦ f16
+        mut tensor<f32, [256]> c3_x ← tf32[256] {}
+        c3_x[[0]] ← 2.0e38 ∷ f32
+        mut tensor<f32, [1, 1]> c3_p ← tf32[1, 1] {}
+        mut tensor<f32, [1]> c3_yp ← tf32[1] {}
+        mut tensor<f32, [1]> c3_ys ← tf32[1] {}
+        tq2_0.linear_matvec_u32_part(c3_w, c3_s, c3_x, mut c3_p)
+        tq2_0.splitk_combine(c3_p, mut c3_yp)
+        tq2_0.linear_matvec_u32_slab(c3_w, c3_s, c3_x, mut c3_ys)
+        assert (c3_yp[[0]] - (2.0e38 ∷ f32)).abs() ≼ (2.0e33 ∷ f32)
+        assert (c3_ys[[0]] - (2.0e38 ∷ f32)).abs() ≼ (2.0e33 ∷ f32)
+
+        # Two +1 weights (code 2 at byte 0 and byte 1 -> 0x55555656), d=0.5, x[0]=x[1]=2e38 -> 2e38
+        c3_w[[0]] ← 0x55555656 ∷ u32
+        c3_x[[1]] ← 2.0e38 ∷ f32
+        tq2_0.linear_matvec_u32_part(c3_w, c3_s, c3_x, mut c3_p)
+        tq2_0.splitk_combine(c3_p, mut c3_yp)
+        tq2_0.linear_matvec_u32_slab(c3_w, c3_s, c3_x, mut c3_ys)
+        assert (c3_yp[[0]] - (2.0e38 ∷ f32)).abs() ≼ (2.0e33 ∷ f32)
+        assert (c3_ys[[0]] - (2.0e38 ∷ f32)).abs() ≼ (2.0e33 ∷ f32)
+
+        # Ordered cancellation regression: +1 at indices 0, 4, 32, d=0.75, x=[+2.5e38, -2.5e38, +2.5e38] -> ~1.875e38
+        # Index 0 = qs[0] bits 0..1 (code 2), index 32 = qs[0] bits 2..3 (code 2) -> byte 0 = 0x5a (0b01_01_10_10)
+        # Index 4 = qs[4] bits 0..1 (code 2) -> word 1 byte 0 = 0x56
+        for exclusive 16 let wi { c3_w[[wi]] ← 0x55555555 ∷ u32 }
+        c3_w[[0]] ← 0x5555555a ∷ u32
+        c3_w[[1]] ← 0x55555556 ∷ u32
+        c3_s[[0]] ← (0.75 ∷ f32) ↦ f16
+        mut tensor<f32, [256]> oc_x ← tf32[256] {}
+        oc_x[[0]] ← 2.5e38 ∷ f32
+        oc_x[[4]] ← -2.5e38 ∷ f32
+        oc_x[[32]] ← 2.5e38 ∷ f32
+        tq2_0.linear_matvec_u32_part(c3_w, c3_s, oc_x, mut c3_p)
+        tq2_0.splitk_combine(c3_p, mut c3_yp)
+        tq2_0.linear_matvec_u32_slab(c3_w, c3_s, oc_x, mut c3_ys)
+        assert (c3_yp[[0]] - (1.875e38 ∷ f32)).abs() ≼ (2.0e33 ∷ f32)
+        assert (c3_ys[[0]] - (1.875e38 ∷ f32)).abs() ≼ (2.0e33 ∷ f32)
+
+        # Independent little-endian byte fixture for pack_tq2_bytes_flat (payload words + f16 scale bytes):
+        # word 0 = 0x04030201 -> bytes [1, 2, 3, 4], word 15 = 0xdeadbeef -> bytes [0xef, 0xbe, 0xad, 0xde] at 60..63,
+        # scale = 0.5 (f16 0x3800) -> bytes [0x00, 0x38] at 64..65.
+        mut tensor<u32, [16]> le_w ← tu32[16] {}
+        le_w[[0]] ← 0x04030201 ∷ u32
+        le_w[[15]] ← 0xdeadbeef ∷ u32
+        mut tensor<f16, [1]> le_s ← tf16[1] {}
+        le_s[[0]] ← (0.5 ∷ f32) ↦ f16
+        mut tensor<u8, [66]> le_raw ← tu8[66] {}
+        tq2_0.pack_tq2_bytes_flat(le_w, le_s, mut le_raw)
+        assert le_raw[[0]] ≡ 0x01 ∷ u8
+        assert le_raw[[1]] ≡ 0x02 ∷ u8
+        assert le_raw[[2]] ≡ 0x03 ∷ u8
+        assert le_raw[[3]] ≡ 0x04 ∷ u8
+        assert le_raw[[60]] ≡ 0xef ∷ u8
+        assert le_raw[[61]] ≡ 0xbe ∷ u8
+        assert le_raw[[62]] ≡ 0xad ∷ u8
+        assert le_raw[[63]] ≡ 0xde ∷ u8
+        assert le_raw[[64]] ≡ 0x00 ∷ u8
+        assert le_raw[[65]] ≡ 0x38 ∷ u8
     }
     catch err {
         assert false
