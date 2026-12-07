@@ -161,17 +161,11 @@ Source: `src/decode.fab`. Render with module `message(e)`.
 
 | Code | Class / when | Live messages (representative) | Resolution |
 | --- | --- | --- | --- |
-| `DecodeError.IdExtra` | Token id outside the admitted range. | `token id out of vocabulary range` | Keep token ids in the admitted range for the row. |
-| `DecodeError.InvalidPosition` | Invalid position / epoch / step (negative or out of range). | `position out of context`<br>`prompt exceeds the context limit` | Correct the field to the documented admitted range and re-construct. |
-| `DecodeError.Terminus` | A configured ceiling was reached (context, tokens, …). | `context limit reached` | Reduce the request or fix indices so they stay within the configured ceiling. |
-| `DecodeError.InvalidDecoder` | Decode model / config construction failed. | `context length must be at least one`<br>`embedding columns must equal the dimension`<br>`embedding dimension must be at least one`<br>`embedding must be rank-2`<br>`embedding rows must equal the vocabulary`<br>`invalid attention scale`<br>`output projection bias must be [vocab]`<br>`output projection must be rank-2`<br>`output projection shape must be [dim, vocab]`<br>`vocabulary must be non-empty` | Correct the field to the documented admitted range and re-construct. |
-| `DecodeError.ShapeMismatch` | Shape mismatch between operands or against a required layout. | `bias does not match output width` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `DecodeError.DtypeMismatch` | Dtype mismatch or unsupported dtype for this surface. | `dtype mismatch` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `DecodeError.ElementMismatch` | Element-count / emptiness failure. | `empty prompt`<br>`unreachable` (internal) | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `DecodeError.Incompatibilis` | Operands are not compatible under the operation rules. | `inner dimensions mismatch` | Fix caller shapes, ranks, dtypes, and element counts so they satisfy the operation contract. |
-| `DecodeError.InvalidDimension` | Invalid dimension parameter (e.g. RoPE dim, embedding width). | `unknown attention mode` | Correct the field to the documented admitted range and re-construct. |
-| `DecodeError.Cancelata` | Cooperative cancellation requested. | `cancellation requested` | Clear the cancellation flag or end the run; cancellation fails closed. |
-| `DecodeError.SamplingDefecta` | Sampling step failed (mapped). | _(reserved / mapped — no direct literal `iace` site; code is live on the `discretio`)_ | Fix the sampling configuration or logits before drawing. |
+| `DecodeError.IdOutOfRange`, `InvalidPosition`, `ShapeMismatch`, `DtypeMismatch`, `ElementMismatch`, `Incompatible`, `InvalidDimension` | Reserved vocabulary; no direct throw in this module. | — | Consult the originating consumer if supplied. |
+| `DecodeError.LimitReached` | Session context limit reached. | `context limit reached` | Stay within the session context limit. |
+| `DecodeError.InvalidDecoder` | Invalid session context. | `context length must be at least one` | Supply a positive context length. |
+| `DecodeError.Cancelled` | Cooperative cancellation requested. | `cancellation requested` | Clear the cancellation flag or end the run; cancellation fails closed. |
+| `DecodeError.SamplingFailure` | Sampling step failed (mapped from `SamplingError`). | Inner sampling message preserved. | Fix the sampling configuration or logits before drawing. |
 
 ## `gradus:dtype` — `DTypeError`
 
