@@ -470,6 +470,107 @@ kernel ce_masked_row_stats<size T, size V>(tensor<f32, [T, V]> logits, tensor<i3
     }
 }
 
+# Two-stage parallel shift-invariant logsumexp and masked NLL loss over [T, V] logits.
+# Stage 1 partitions V across P contiguous column chunks per row ([T, P] parallel lanes).
+@ public
+kernel ce_masked_chunk_stats<size T, size V, size P>(tensor<f32, [T, V]> logits, mut tensor<f32, [T, P]> chunk_max, mut tensor<f32, [T, P]> chunk_se) → void {
+    assert V ∈ 1 … 1048576 panic "ce_masked_chunk_stats: invalid V"
+    assert P ∈ 1 … 1024 panic "ce_masked_chunk_stats: invalid P"
+
+    let i32 v_len ← V ↦ i32 ⊥ 1
+    let i32 p_len ← P ↦ i32 ⊥ 1
+    let i32 chunk ← (v_len + p_len - 1) / p_len
+
+    for from chunk_max at [t, p] thread lane {
+        let i32 start ← p * chunk
+        mut i32 stop ← start + chunk
+
+        if stop ≻ v_len {
+            stop ← v_len
+        }
+
+        if start ≺ v_len {
+            mut f32 mx ← logits[[t, start]]
+
+            for range start ‥ stop let c {
+                if c ≽ 0 and c ≺ V {
+                    let f32 v ← logits[[t, c]]
+
+                    if v ≻ mx {
+                        mx ← v
+                    }
+                }
+            }
+
+            mut f32 se ← 0.0 ∷ f32
+
+            for range start ‥ stop let c {
+                if c ≽ 0 and c ≺ V {
+                    se ← se + (logits[[t, c]] - mx).exp()
+                }
+            }
+
+            chunk_max[[t, p]] ← mx
+            chunk_se[[t, p]] ← se
+        }
+        else {
+            chunk_max[[t, p]] ← -1.0 ∷ f32 / 0.0 ∷ f32
+            chunk_se[[t, p]] ← 0.0 ∷ f32
+        }
+    }
+}
+
+# Stage 2 merges P per-chunk (chunk_max, chunk_se) pairs into exact row stats.
+@ public
+kernel ce_masked_merge_stats<size T, size V, size P>(tensor<f32, [T, V]> logits, tensor<i32, [T]> targets, tensor<f32, [T]> mask, tensor<f32, [T, P]> chunk_max, tensor<f32, [T, P]> chunk_se, mut tensor<f32, [T]> row_max, mut tensor<f32, [T]> row_logsum, mut tensor<f32, [T]> row_loss, mut tensor<i32, [T]> row_invalid) → void {
+    assert V ∈ 1 … 1048576 panic "ce_masked_merge_stats: invalid V"
+    assert P ∈ 1 … 1024 panic "ce_masked_merge_stats: invalid P"
+
+    for from row_max at [t] thread lane {
+        mut f32 mx ← chunk_max[[t, 0]]
+
+        for exclusive P let p {
+            let f32 m ← chunk_max[[t, p]]
+
+            if m ≻ mx {
+                mx ← m
+            }
+        }
+
+        mut f32 se ← 0.0 ∷ f32
+
+        for exclusive P let p {
+            let f32 s ← chunk_se[[t, p]]
+
+            if s ≢ 0.0 ∷ f32 {
+                se ← se + s * (chunk_max[[t, p]] - mx).exp()
+            }
+        }
+
+        let f32 lse_shifted ← se.ln()
+        row_max[[t]] ← mx
+        row_logsum[[t]] ← lse_shifted
+        let f32 w ← mask[[t]]
+
+        if w ≡ 0.0 ∷ f32 {
+            row_loss[[t]] ← 0.0 ∷ f32
+            row_invalid[[t]] ← 0
+        }
+        else {
+            let i32 y ← targets[[t]]
+
+            if y ≽ 0 and y ≺ V {
+                row_loss[[t]] ← w * (mx - logits[[t, y]] + lse_shifted)
+                row_invalid[[t]] ← 0
+            }
+            else {
+                row_loss[[t]] ← 0.0 ∷ f32
+                row_invalid[[t]] ← 1
+            }
+        }
+    }
+}
+
 # Shift-invariant masked cross-entropy logit gradient scaled by inv_valid:
 #   p = exp((logits[[t, c]] - row_max[[t]]) - row_logsum[[t]])
 #   dlogits[[t, c]] = (mask[[t]] * inv_valid) * (p - 1[c == targets[[t]]])
@@ -1180,4 +1281,65 @@ test "asymmetric 2-microbatch valid-token-weighted backward matches concatenated
         case returned let ? { }
         case thrown let ? { assert false }
     }
+}
+
+test "ce_masked_chunk_stats and ce_masked_merge_stats match ce_masked_row_stats for V < P and V > P" {
+    # Case 1: V < P (V=4, P=8) + shift invariance + masked row + invalid target
+    let tf32[3, 4] logits ← [[100000000.5, 99999999.75, 100000001.0, 100000000.0], [1.2, 0.3, -0.7, 0.4], [-0.5, 0.8, 0.1, -0.2]] ↦ tf32[3, 4]
+    let tensor<i32, [3]> targets ← [99, 0, 7] ↦ tensor<i32, [3]>
+    let tf32[3] mask ← [0.0, 1.0, 1.0] ↦ tf32[3]
+    mut tf32[3] rmax1 ← tf32[3] {}
+    mut tf32[3] rlse1 ← tf32[3] {}
+    mut tf32[3] rloss1 ← tf32[3] {}
+    mut tensor<i32, [3]> rinv1 ← tensor<i32, [3]> {}
+    loss.ce_masked_row_stats(logits, targets, mask, mut rmax1, mut rlse1, mut rloss1, mut rinv1)
+
+    mut tf32[3, 8] cmax ← tf32[3, 8] {}
+    mut tf32[3, 8] cse ← tf32[3, 8] {}
+    mut tf32[3] rmax2 ← tf32[3] {}
+    mut tf32[3] rlse2 ← tf32[3] {}
+    mut tf32[3] rloss2 ← tf32[3] {}
+    mut tensor<i32, [3]> rinv2 ← tensor<i32, [3]> {}
+    loss.ce_masked_chunk_stats(logits, mut cmax, mut cse)
+    loss.ce_masked_merge_stats(logits, targets, mask, cmax, cse, mut rmax2, mut rlse2, mut rloss2, mut rinv2)
+
+    let list<f32> m1 ↤ rmax1
+    let list<f32> m2 ↤ rmax2
+    let list<f32> l1 ↤ rlse1
+    let list<f32> l2 ↤ rlse2
+    let list<f32> lo1 ↤ rloss1
+    let list<f32> lo2 ↤ rloss2
+    let list<i32> inv1 ↤ rinv1
+    let list<i32> inv2 ↤ rinv2
+
+    for exclusive 3 let i {
+        assert m2[i].approx(m1[i], 0.00001 ∷ f32)
+        assert l2[i].approx(l1[i], 0.00001 ∷ f32)
+        assert lo2[i].approx(lo1[i], 0.00001 ∷ f32)
+        assert inv2[i] ≡ inv1[i]
+    }
+
+    # Case 2: V > P (V=10, P=3, non-multiple)
+    let tf32[2, 10] logits10 ← [[0.1, -0.2, 0.5, 1.3, -0.7, 0.2, 0.8, -0.4, 0.0, 0.9], [-1.0, 2.0, -0.5, 0.3, 1.1, -0.9, 0.4, 0.7, -0.2, 1.5]] ↦ tf32[2, 10]
+    let tensor<i32, [2]> tgt10 ← [3, 9] ↦ tensor<i32, [2]>
+    let tf32[2] msk10 ← [1.0, 1.0] ↦ tf32[2]
+    mut tf32[2] rmax_a ← tf32[2] {}
+    mut tf32[2] rlse_a ← tf32[2] {}
+    mut tf32[2] rloss_a ← tf32[2] {}
+    mut tensor<i32, [2]> rinv_a ← tensor<i32, [2]> {}
+    loss.ce_masked_row_stats(logits10, tgt10, msk10, mut rmax_a, mut rlse_a, mut rloss_a, mut rinv_a)
+
+    mut tf32[2, 3] cmax10 ← tf32[2, 3] {}
+    mut tf32[2, 3] cse10 ← tf32[2, 3] {}
+    mut tf32[2] rmax_b ← tf32[2] {}
+    mut tf32[2] rlse_b ← tf32[2] {}
+    mut tf32[2] rloss_b ← tf32[2] {}
+    mut tensor<i32, [2]> rinv_b ← tensor<i32, [2]> {}
+    loss.ce_masked_chunk_stats(logits10, mut cmax10, mut cse10)
+    loss.ce_masked_merge_stats(logits10, tgt10, msk10, cmax10, cse10, mut rmax_b, mut rlse_b, mut rloss_b, mut rinv_b)
+
+    let list<f32> la ↤ rloss_a
+    let list<f32> lb ↤ rloss_b
+    assert lb[0].approx(la[0], 0.00001 ∷ f32)
+    assert lb[1].approx(la[1], 0.00001 ∷ f32)
 }
