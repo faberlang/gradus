@@ -171,6 +171,62 @@ kernel linear_matvec<size Out, size Blocks, size In>(tensor<Q4_1, [Out, Blocks]>
     }
 }
 
+# Strided Split-K half of the coalesced GEMV: lane `(row, part)` accumulates
+# blocks `part, part + KParts, ...` of row `row` into `partials[row, part]`.
+# Block metadata is hoisted once per strided iteration; an idle partition
+# (`part >= Blocks`) writes `0.0` so the combine stays exact.
+@ public
+kernel linear_matvec_part<size Out, size Blocks, size In, size KParts>(tensor<Q4_1, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out, KParts]> partials) → void {
+    assert (Blocks ↦ int) * 32 ≡ (In ↦ int) and Blocks ∈ 1 … 65536 and KParts ∈ 1 … 256 and In ∈ 1 … 16777216 panic "linear_matvec_part: invalid geometry"
+
+    for from partials at [row, part] thread lane {
+        let i32 n_blocks ← Blocks ↦ i32
+        let i32 k_parts ← KParts ↦ i32
+        let i32 b_start ← part ↦ i32
+        mut f32 acc ← 0.0 ∷ f32
+
+        if b_start ≺ n_blocks and k_parts ≻ 0 {
+            let wrapping<i32> kp_w ← k_parts ↦ wrapping<i32>
+            mut wrapping<i32> b_w ← b_start ↦ wrapping<i32>
+
+            while ((b_w ↦ i32) ∧ 0x7fffffff) ≺ n_blocks {
+                let i32 b ← (b_w ↦ i32) ∧ 0x7fffffff
+                let Q4_1 blk ← blocks[[row, b]]
+
+
+                let f32 d ← blk.d ↦ f32
+                let f32 m ← blk.m ↦ f32
+                let wrapping<i32> x_base_w ← b_w * 32
+
+                for exclusive 32 let k {
+                    let i32 xi ← ((x_base_w + (k ↦ wrapping<i32>)) ↦ i32) ∧ 0x7fffffff
+                    let i32 q ← k ≺ 16 ✓ (blk.qs[k] ↦ i32) % 16 ✗ (blk.qs[k - 16] ↦ i32) / 16
+                    let f32 wv ← (q ↦ f32) * d + m
+                    acc ← wv.fma(x[[xi]], acc)
+                }
+                b_w ← b_w + kp_w
+            }
+        }
+
+        partials[[row, part]] ← acc
+    }
+}
+
+# Combine half: y[row] = sum over the KParts partials of row `row`.
+@ public
+kernel linear_matvec_combine<size Out, size KParts>(tensor<f32, [Out, KParts]> partials, mut tensor<f32, [Out]> y) → void {
+    assert KParts ∈ 1 … 256 panic "linear_matvec_combine: invalid KParts"
+
+    for from y at [row] thread lane {
+        let i32 k_parts ← KParts ↦ i32
+        mut f32 acc ← 0.0 ∷ f32
+        for exclusive k_parts let p {
+            acc ← acc + partials[[row, p]]
+        }
+        y[[row]] ← acc
+    }
+}
+
 # Resident Q4_1 embedding gather: out[j] = dequant(blocks[ids[0]])[j].
 @ public
 kernel gather<size V, size Blocks, size D>(tensor<Q4_1, [V, Blocks]> blocks, tensor<i32, [1]> ids, mut tensor<f32, [D]> out) → void {
@@ -409,6 +465,90 @@ test "Q4_1 decode_tensor preserves negative zero min and non-uniform nibble lane
         assert bits_of(out[[2, 0]]) ≡ bits_of(-0.0 ∷ f32)
         assert bits_of(out[[2, 0]]) ≢ bits_of(0.0 ∷ f32)
         assert out[[2, 16]] ≡ -1.0 ∷ f32
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "Split-K linear_matvec_part/combine matches the dequant reference across strided parts and idle lanes" {
+    # 2 output rows x 3 blocks. KParts=2 exercises two strided iterations on part 0
+    # (blocks 0 and 2); KParts=4 exercises an idle partition (part 3 owns no
+    # block) whose partial must be overwritten with 0.0.
+    mut list<list<u8>> blks ← empty
+    mut list<u8> raw ← empty
+    for exclusive 6 let bi {
+        mut list<u8> blk ← empty
+        for exclusive 20 let k {
+            # Bytes < 0x70 keep every f16 scale exponent finite (never NaN/Inf).
+            blk.append((((bi * 37 + k * 11 + 5) % 112) ↦ u8 ⊥ (0 ∷ u8)))
+        }
+        blks.append(blk)
+        for from blk let v {
+            raw.append(v)
+        }
+    }
+    let list<b8> buf ↤ raw
+
+    mut list<f32> xv ← empty
+    for exclusive 96 let j {
+        xv.append((((j % 17) - 8) ↦ f32) * (0.25 ∷ f32))
+    }
+    mut tensor<f32, [96]> xt ← tf32[96] {}
+    for exclusive 96 let j {
+        xt[[j]] ← xv[j]
+    }
+
+    # Reference: the genus block decoder times the same activations, per block.
+    mut list<f32> ref ← empty
+    for exclusive 6 let bi {
+        do {
+            let list<f32> w ← q4_1.decode_block(blks[bi])
+            mut f32 s ← 0.0 ∷ f32
+            for exclusive 32 let k {
+                s ← s + w[k] * xv[(bi % 3) * 32 + k]
+            }
+            ref.append(s)
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    do {
+        let tensor<Q4_1, [2, 3]> w ← buf ↦ tensor<Q4_1, [2, 3]> via le
+        mut tensor<f32, [2]> y1d ← tf32[2] {}
+        mut tensor<f32, [2, 2]> p2 ← tf32[2, 2] {}
+        mut tensor<f32, [2]> y2 ← tf32[2] {}
+        mut tensor<f32, [2, 4]> p4 ← tf32[2, 4] {}
+        mut tensor<f32, [2]> y4 ← tf32[2] {}
+
+        # Nonzero sentinels: every lane, idle ones included, must write its slot.
+        for exclusive 2 let r {
+            for exclusive 2 let p { p2[[r, p]] ← 123.5 ∷ f32 }
+            for exclusive 4 let p { p4[[r, p]] ← 123.5 ∷ f32 }
+        }
+
+        q4_1.linear_matvec(w, xt, mut y1d)
+        q4_1.linear_matvec_part(w, xt, mut p2)
+        q4_1.linear_matvec_combine(p2, mut y2)
+        q4_1.linear_matvec_part(w, xt, mut p4)
+        q4_1.linear_matvec_combine(p4, mut y4)
+
+        for exclusive 2 let r {
+            let f32 ref_total ← ref[r * 3] + ref[r * 3 + 1] + ref[r * 3 + 2]
+            let f32 ref_p0 ← ref[r * 3] + ref[r * 3 + 2]
+            let f32 tol ← (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref_total.abs()
+            assert (y1d[[r]] - ref_total).abs() ≼ tol
+            assert (y2[[r]] - ref_total).abs() ≼ tol
+            assert (y4[[r]] - ref_total).abs() ≼ tol
+            assert (p2[[r, 0]] - ref_p0).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref_p0.abs()
+            assert (p2[[r, 1]] - ref[r * 3 + 1]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref[r * 3 + 1].abs()
+            assert (p4[[r, 0]] - ref[r * 3]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref[r * 3].abs()
+            assert (p4[[r, 1]] - ref[r * 3 + 1]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref[r * 3 + 1].abs()
+            assert (p4[[r, 2]] - ref[r * 3 + 2]).abs() ≼ (1.0e-3 ∷ f32) + (1.0e-4 ∷ f32) * ref[r * 3 + 2].abs()
+            assert p4[[r, 3]] ≡ 0.0 ∷ f32
+        }
     }
     catch err {
         assert false
