@@ -13,13 +13,15 @@ locale = "en"
 # so indexing `k[[g, j, d]]` and `v[[g, j, d]]` is statically proven in range
 # with zero runtime `h / group` division or per-lane bounds checks.
 #
-# Uses split-K online softmax (`gqa_softmax_part` -> `gqa_softmax_max` +
-# `gqa_softmax_sum`, or single-tensor `gqa_softmax_lse`) and split-K
+# Uses shift-invariant split-K online softmax (`gqa_softmax_part` ->
+# `gqa_softmax_max` + `gqa_softmax_sum` -> `gqa_causal_probs`) and split-K
 # softmax-backward dot reduction (`gqa_dot_part` -> `gqa_causal_ds`) so long
 # sequence rows parallelize across `P` lanes per `(group, head, row)`.
+# Keeping `mx` and `sm` separate preserves shift invariance even for large
+# constant score offsets (e.g. +1e8 or -3.2e38).
 
 # Causal GQA attention scores:
-#   s[g, h, i, j] = (q[g, h, i, :] . k[g, j, :]) * scale  for j <= i, else -3.0e38.
+#   s[g, h, i, j] = (q[g, h, i, :] . k[g, j, :]) * scale  for j <= i, else -Inf.
 @ public
 kernel gqa_causal_scores<size G, size Q, size T, size D>(tensor<f32, [G, Q, T, D]> q, tensor<f32, [G, T, D]> k, mut tensor<f32, [G, Q, T, T]> s, f32 scale) → void {
     for from s at [g, h, i, j] thread lane {
@@ -33,20 +35,24 @@ kernel gqa_causal_scores<size G, size Q, size T, size D>(tensor<f32, [G, Q, T, D
             s[[g, h, i, j]] ← acc * scale
         }
         else {
-            s[[g, h, i, j]] ← -3.0e38 ∷ f32
+            s[[g, h, i, j]] ← -1.0 ∷ f32 / 0.0 ∷ f32
         }
     }
 }
 
 # Split-K causal online softmax phase 1: lane `[g, h, i, p]` reduces strided
-# active columns `c = p, p + P, ... <= i`. Empty partitions (`p > i`) write
-# `psm = 0.0` so phase 2 skips them cleanly.
+# active columns `c = p, p + P, ... <= i`. Empty partitions (`p > i`) and
+# all--Inf partitions write `pmx = -Inf, psm = 0.0`; any NaN propagates as
+# `pmx = NaN, psm = NaN` so phase 2 never treats a poisoned partition as empty.
 @ public
 kernel gqa_softmax_part<size G, size Q, size T, size P>(tensor<f32, [G, Q, T, P]> dom, tensor<f32, [G, Q, T, T]> s, mut tensor<f32, [G, Q, T, P]> pmx, mut tensor<f32, [G, Q, T, P]> psm) → void {
     let i32 p_step ← P ↦ i32 ⊥ 1
 
     for from dom at [g, h, i, p] thread lane {
-        mut f32 m ← 0.0 ∷ f32
+        let f32 ninf ← -1.0 ∷ f32 / 0.0 ∷ f32
+        mut bool has_val ← false
+        mut bool has_nan ← false
+        mut f32 m ← ninf
         mut f32 acc ← 0.0 ∷ f32
 
         if p_step ≻ 0 and i ≽ p {
@@ -58,69 +64,61 @@ kernel gqa_softmax_part<size G, size Q, size T, size P>(tensor<f32, [G, Q, T, P]
                 if c ≽ 0 and c ≺ T {
                     let f32 x ← s[[g, h, i, c]]
 
-                    if step_idx ≡ 0 {
-                        m ← x
-                        acc ← 1.0 ∷ f32
+                    if x ≢ x {
+                        has_nan ← true
                     }
-                    elif x ≻ m {
-                        acc ← acc * (m - x).exp() + 1.0 ∷ f32
-                        m ← x
-                    }
-                    else {
-                        acc ← acc + (x - m).exp()
+                    elif x ≢ ninf {
+                        if not has_val {
+                            m ← x
+                            acc ← 1.0 ∷ f32
+                            has_val ← true
+                        }
+                        elif x ≻ m {
+                            acc ← acc * (m - x).exp() + 1.0 ∷ f32
+                            m ← x
+                        }
+                        else {
+                            acc ← acc + (x - m).exp()
+                        }
                     }
                 }
             }
         }
 
-        pmx[[g, h, i, p]] ← m
-        psm[[g, h, i, p]] ← acc
-    }
-}
-
-# Split-K causal online softmax phase 2 (single-buffer LSE): merges `P` partial
-# `(max, sum_exp)` pairs into `lse[g, h, i] = m + ln(sum_exp)`.
-@ public
-kernel gqa_softmax_lse<size G, size Q, size T, size P>(tensor<f32, [G, Q, T]> dom, tensor<f32, [G, Q, T, P]> pmx, tensor<f32, [G, Q, T, P]> psm, mut tensor<f32, [G, Q, T]> lse) → void {
-    for from dom at [g, h, i] thread lane {
-        mut f32 m ← 0.0 ∷ f32
-        mut f32 total ← 0.0 ∷ f32
-
-        for exclusive P let p {
-            let f32 ps ← psm[[g, h, i, p]]
-            let f32 pm ← pmx[[g, h, i, p]]
-
-            if ps ≻ 0.0 ∷ f32 {
-                if total ≡ 0.0 ∷ f32 {
-                    m ← pm
-                    total ← ps
-                }
-                elif pm ≻ m {
-                    total ← total * (m - pm).exp() + ps
-                    m ← pm
-                }
-                else {
-                    total ← total + ps * (pm - m).exp()
-                }
-            }
+        if has_nan {
+            let f32 qnan ← 0.0 ∷ f32 / 0.0 ∷ f32
+            pmx[[g, h, i, p]] ← qnan
+            psm[[g, h, i, p]] ← qnan
         }
-
-        lse[[g, h, i]] ← m + total.ln()
+        elif has_val {
+            pmx[[g, h, i, p]] ← m
+            psm[[g, h, i, p]] ← acc
+        }
+        else {
+            pmx[[g, h, i, p]] ← ninf
+            psm[[g, h, i, p]] ← 0.0 ∷ f32
+        }
     }
 }
 
 # Shift-invariant split-K phase 2a: reduces `P` partial maxima into `mx[g, h, i]`.
+# Propagates any NaN partial; emits `-Inf` when every active score is `-Inf`.
 @ public
 kernel gqa_softmax_max<size G, size Q, size T, size P>(tensor<f32, [G, Q, T]> dom, tensor<f32, [G, Q, T, P]> pmx, tensor<f32, [G, Q, T, P]> psm, mut tensor<f32, [G, Q, T]> mx) → void {
     for from dom at [g, h, i] thread lane {
+        let f32 ninf ← -1.0 ∷ f32 / 0.0 ∷ f32
         mut bool has_any ← false
-        mut f32 m ← 0.0 ∷ f32
+        mut bool has_nan ← false
+        mut f32 m ← ninf
 
         for exclusive P let p {
             let f32 ps ← psm[[g, h, i, p]]
             let f32 pm ← pmx[[g, h, i, p]]
 
-            if ps ≻ 0.0 ∷ f32 {
+            if ps ≢ ps or pm ≢ pm {
+                has_nan ← true
+            }
+            elif ps ≻ 0.0 ∷ f32 {
                 if not has_any or pm ≻ m {
                     m ← pm
                     has_any ← true
@@ -128,48 +126,61 @@ kernel gqa_softmax_max<size G, size Q, size T, size P>(tensor<f32, [G, Q, T]> do
             }
         }
 
+        if has_nan {
+            m ← 0.0 ∷ f32 / 0.0 ∷ f32
+        }
+
         mx[[g, h, i]] ← m
     }
 }
 
 # Shift-invariant split-K phase 2b: combines `P` partial `sum_exp` terms into `sm[g, h, i]`.
+# Propagates NaN (and emits NaN when `mx` is `-Inf` / all active scores are `-Inf`).
 @ public
 kernel gqa_softmax_sum<size G, size Q, size T, size P>(tensor<f32, [G, Q, T]> mx, tensor<f32, [G, Q, T, P]> pmx, tensor<f32, [G, Q, T, P]> psm, mut tensor<f32, [G, Q, T]> sm) → void {
     for from mx at [g, h, i] thread lane let m {
+        let f32 ninf ← -1.0 ∷ f32 / 0.0 ∷ f32
+        mut bool has_nan ← m ≢ m or m ≡ ninf
+        mut bool has_any ← false
         mut f32 total ← 0.0 ∷ f32
 
         for exclusive P let p {
             let f32 ps ← psm[[g, h, i, p]]
             let f32 pm ← pmx[[g, h, i, p]]
 
-            if ps ≻ 0.0 ∷ f32 {
+            if ps ≢ ps or pm ≢ pm {
+                has_nan ← true
+            }
+            elif ps ≻ 0.0 ∷ f32 {
+                has_any ← true
                 total ← total + ps * (pm - m).exp()
             }
+        }
+
+        if has_nan or not has_any {
+            total ← 0.0 ∷ f32 / 0.0 ∷ f32
         }
 
         sm[[g, h, i]] ← total
     }
 }
 
-# Causal attention probabilities from `lse`: `p[g, h, i, j] = exp(s - lse)` for `j <= i`, else `0.0`.
-@ public
-kernel gqa_causal_probs_lse<size G, size Q, size T>(tensor<f32, [G, Q, T, T]> s, tensor<f32, [G, Q, T]> lse, mut tensor<f32, [G, Q, T, T]> p) → void {
-    for from s at [g, h, i, j] thread lane let x {
-        if j ≼ i {
-            p[[g, h, i, j]] ← (x - lse[[g, h, i]]).exp()
-        }
-        else {
-            p[[g, h, i, j]] ← 0.0 ∷ f32
-        }
-    }
-}
-
-# Shift-invariant causal attention probabilities: `p[g, h, i, j] = exp(s - mx) / sm` for `j <= i`, else `0.0`.
+# Shift-invariant causal attention probabilities:
+#   `p[g, h, i, j] = exp(s - mx) / sm` for `j <= i` (propagating NaN when `mx`/`sm`
+#   are NaN), and exact `0.0` for masked `j > i`.
 @ public
 kernel gqa_causal_probs<size G, size Q, size T>(tensor<f32, [G, Q, T, T]> s, tensor<f32, [G, Q, T]> mx, tensor<f32, [G, Q, T]> sm, mut tensor<f32, [G, Q, T, T]> p) → void {
     for from s at [g, h, i, j] thread lane let x {
-        if j ≼ i and sm[[g, h, i]] ≻ 0.0 ∷ f32 {
-            p[[g, h, i, j]] ← (x - mx[[g, h, i]]).exp() / sm[[g, h, i]]
+        if j ≼ i {
+            let f32 mv ← mx[[g, h, i]]
+            let f32 sv ← sm[[g, h, i]]
+
+            if sv ≻ 0.0 ∷ f32 and mv ≡ mv {
+                p[[g, h, i, j]] ← (x - mv).exp() / sv
+            }
+            else {
+                p[[g, h, i, j]] ← 0.0 ∷ f32 / 0.0 ∷ f32
+            }
         }
         else {
             p[[g, h, i, j]] ← 0.0 ∷ f32
@@ -191,33 +202,23 @@ kernel gqa_causal_context<size G, size Q, size T, size D>(tensor<f32, [G, Q, T, 
     }
 }
 
-# Backward pass: fuse causal probability recomputation (via `lse`) and `dP = dO @ V^T`.
-@ public
-kernel gqa_causal_probs_and_dp_lse<size G, size Q, size T, size D>(tensor<f32, [G, Q, T, T]> s, tensor<f32, [G, Q, T]> lse, tensor<f32, [G, Q, T, D]> gdo, tensor<f32, [G, T, D]> v, mut tensor<f32, [G, Q, T, T]> p, mut tensor<f32, [G, Q, T, T]> dp) → void {
-    for from s at [g, h, i, j] thread lane let sv {
-        if j ≼ i {
-            p[[g, h, i, j]] ← (sv - lse[[g, h, i]]).exp()
-            mut f32 acc ← 0.0 ∷ f32
-
-            for exclusive D let d {
-                acc ← acc + gdo[[g, h, i, d]] * v[[g, j, d]]
-            }
-
-            dp[[g, h, i, j]] ← acc
-        }
-        else {
-            p[[g, h, i, j]] ← 0.0 ∷ f32
-            dp[[g, h, i, j]] ← 0.0 ∷ f32
-        }
-    }
-}
-
 # Backward pass: shift-invariant fused causal probability recomputation and `dP = dO @ V^T`.
+# Propagates NaN into active `p[g, h, i, j]` when `mx`/`sm` are NaN while still computing
+# active `dp[g, h, i, j] = dO[g, h, i] . V[g, j]`; masked `j > i` emit exact `0.0`.
 @ public
 kernel gqa_causal_probs_and_dp<size G, size Q, size T, size D>(tensor<f32, [G, Q, T, T]> s, tensor<f32, [G, Q, T]> mx, tensor<f32, [G, Q, T]> sm, tensor<f32, [G, Q, T, D]> gdo, tensor<f32, [G, T, D]> v, mut tensor<f32, [G, Q, T, T]> p, mut tensor<f32, [G, Q, T, T]> dp) → void {
     for from s at [g, h, i, j] thread lane let sv {
-        if j ≼ i and sm[[g, h, i]] ≻ 0.0 ∷ f32 {
-            p[[g, h, i, j]] ← (sv - mx[[g, h, i]]).exp() / sm[[g, h, i]]
+        if j ≼ i {
+            let f32 mv ← mx[[g, h, i]]
+            let f32 smv ← sm[[g, h, i]]
+
+            if smv ≻ 0.0 ∷ f32 and mv ≡ mv {
+                p[[g, h, i, j]] ← (sv - mv).exp() / smv
+            }
+            else {
+                p[[g, h, i, j]] ← 0.0 ∷ f32 / 0.0 ∷ f32
+            }
+
             mut f32 acc ← 0.0 ∷ f32
 
             for exclusive D let d {
@@ -409,21 +410,17 @@ test "attention_gqa forward and backward match independent f64 oracle and finite
     mut tensor<f32, [2, 2, 5, 5]> s ← tf32[2, 2, 5, 5] {}
     mut tensor<f32, [2, 2, 5, 4]> pmx ← tf32[2, 2, 5, 4] {}
     mut tensor<f32, [2, 2, 5, 4]> psm ← tf32[2, 2, 5, 4] {}
-    mut tensor<f32, [2, 2, 5]> lse ← tf32[2, 2, 5] {}
     mut tensor<f32, [2, 2, 5]> mx ← tf32[2, 2, 5] {}
     mut tensor<f32, [2, 2, 5]> sm ← tf32[2, 2, 5] {}
     mut tensor<f32, [2, 2, 5, 5]> p ← tf32[2, 2, 5, 5] {}
-    mut tensor<f32, [2, 2, 5, 5]> p_lse ← tf32[2, 2, 5, 5] {}
     mut tensor<f32, [2, 2, 5, 4]> o ← tf32[2, 2, 5, 4] {}
 
     let f32 scale ← 0.5 ∷ f32
     gqa.gqa_causal_scores(q, k, mut s, scale)
     gqa.gqa_softmax_part(pdom, s, mut pmx, mut psm)
-    gqa.gqa_softmax_lse(rdom, pmx, psm, mut lse)
     gqa.gqa_softmax_max(rdom, pmx, psm, mut mx)
     gqa.gqa_softmax_sum(mx, pmx, psm, mut sm)
     gqa.gqa_causal_probs(s, mx, sm, mut p)
-    gqa.gqa_causal_probs_lse(s, lse, mut p_lse)
     gqa.gqa_causal_context(p, v, mut o)
 
     mut f64 got_loss ← 0.0
@@ -435,7 +432,6 @@ test "attention_gqa forward and backward match independent f64 oracle and finite
 
                 for exclusive 5 let j {
                     psum ← psum + (p[[g, h, i, j]] ↦ f64)
-                    assert close(p[[g, h, i, j]] ↦ f64, p_lse[[g, h, i, j]] ↦ f64, 1.0e-5)
 
                     if j ≻ i {
                         assert p[[g, h, i, j]] ≡ 0.0 ∷ f32
@@ -454,11 +450,9 @@ test "attention_gqa forward and backward match independent f64 oracle and finite
     let f64 ref_loss ← ref_forward_loss(q, k, v, gdo, 0.5)
     assert close(got_loss, ref_loss, 1.0e-4)
 
-    # Backward pass (exercise both lse and shift-invariant mx/sm forms) + central FD check
+    # Backward pass + central FD check on Q, K, V
     mut tensor<f32, [2, 2, 5, 5]> pb ← tf32[2, 2, 5, 5] {}
     mut tensor<f32, [2, 2, 5, 5]> dp ← tf32[2, 2, 5, 5] {}
-    mut tensor<f32, [2, 2, 5, 5]> pb_lse ← tf32[2, 2, 5, 5] {}
-    mut tensor<f32, [2, 2, 5, 5]> dp_lse ← tf32[2, 2, 5, 5] {}
     mut tensor<f32, [2, 2, 5, 4]> pdot ← tf32[2, 2, 5, 4] {}
     mut tensor<f32, [2, 2, 5, 5]> ds ← tf32[2, 2, 5, 5] {}
     mut tensor<f32, [2, 2, 5, 4]> dq ← tf32[2, 2, 5, 4] {}
@@ -466,9 +460,6 @@ test "attention_gqa forward and backward match independent f64 oracle and finite
     mut tensor<f32, [2, 5, 4]> dv ← tf32[2, 5, 4] {}
 
     gqa.gqa_causal_probs_and_dp(s, mx, sm, gdo, v, mut pb, mut dp)
-    gqa.gqa_causal_probs_and_dp_lse(s, lse, gdo, v, mut pb_lse, mut dp_lse)
-    assert close(pb[[1, 0, 4, 2]] ↦ f64, pb_lse[[1, 0, 4, 2]] ↦ f64, 1.0e-5)
-    assert close(dp[[1, 0, 4, 2]] ↦ f64, dp_lse[[1, 0, 4, 2]] ↦ f64, 1.0e-5)
     gqa.gqa_dot_part(pdom, pb, dp, mut pdot)
     gqa.gqa_causal_ds(pb, dp, pdot, mut ds)
     gqa.gqa_causal_dq(ds, k, mut dq, scale)
@@ -506,7 +497,9 @@ test "attention_gqa forward and backward match independent f64 oracle and finite
     assert close(dv[[1, 1, 3]] ↦ f64, (lp_v - lm_v) * inv2e, 5.0e-4)
 }
 
-test "attention_gqa split softmax handles extreme negative scores below -3e38" {
+test "attention_gqa split softmax handles extreme shifts (+1e8, -3.2e38), -Inf, and NaN with P=1 and P=4" {
+    let f32 ninf ← -1.0 ∷ f32 / 0.0 ∷ f32
+    let f32 nan_v ← 0.0 ∷ f32 / 0.0 ∷ f32
     mut tensor<f32, [1, 1, 3, 3]> s ← tf32[1, 1, 3, 3] {}
     let tensor<f32, [1, 1, 3, 4]> pdom ← tf32[1, 1, 3, 4] {}
     let tensor<f32, [1, 1, 3]> rdom ← tf32[1, 1, 3] {}
@@ -516,19 +509,65 @@ test "attention_gqa split softmax handles extreme negative scores below -3e38" {
     mut tensor<f32, [1, 1, 3]> sm ← tf32[1, 1, 3] {}
     mut tensor<f32, [1, 1, 3, 3]> p ← tf32[1, 1, 3, 3] {}
 
-    for exclusive 3 let i {
-        for exclusive 3 let j {
-            s[[0, 0, i, j]] ← -3.2e38 ∷ f32
-        }
-    }
+    # Row 0: [-3.2e38] -> [1.0]
+    # Row 1: [1e8, 1e8] -> [0.5, 0.5] (shift-invariant)
+    # Row 2: [-3.2e38, -3.2e38, -3.2e38] -> [1/3, 1/3, 1/3]
+    s[[0, 0, 0, 0]] ← -3.2e38 ∷ f32
+    s[[0, 0, 1, 0]] ← 1.0e8 ∷ f32
+    s[[0, 0, 1, 1]] ← 1.0e8 ∷ f32
+    s[[0, 0, 2, 0]] ← -3.2e38 ∷ f32
+    s[[0, 0, 2, 1]] ← -3.2e38 ∷ f32
+    s[[0, 0, 2, 2]] ← -3.2e38 ∷ f32
 
     gqa.gqa_softmax_part(pdom, s, mut pmx, mut psm)
     gqa.gqa_softmax_max(rdom, pmx, psm, mut mx)
     gqa.gqa_softmax_sum(mx, pmx, psm, mut sm)
     gqa.gqa_causal_probs(s, mx, sm, mut p)
 
-    # Row 2 attends equally to j = 0, 1, 2 -> 1/3 each.
+    assert close(p[[0, 0, 1, 0]] ↦ f64, 0.5, 1.0e-5)
+    assert close(p[[0, 0, 1, 1]] ↦ f64, 0.5, 1.0e-5)
+    assert p[[0, 0, 1, 2]] ≡ 0.0 ∷ f32
     assert close(p[[0, 0, 2, 0]] ↦ f64, 1.0 / 3.0, 1.0e-5)
     assert close(p[[0, 0, 2, 1]] ↦ f64, 1.0 / 3.0, 1.0e-5)
     assert close(p[[0, 0, 2, 2]] ↦ f64, 1.0 / 3.0, 1.0e-5)
+
+    # P=1 edge cases:
+    # Row 0: [0] -> [1.0]
+    # Row 1: [0, NaN] -> active probs MUST be NaN (never silently zeroed); masked j=2 stays 0.0; dp still computed
+    # Row 2: [-Inf, -Inf, 0] -> [0.0, 0.0, 1.0] (must not poison via -Inf - -Inf)
+    mut tensor<f32, [1, 1, 3, 3]> s2 ← tf32[1, 1, 3, 3] {}
+    s2[[0, 0, 0, 0]] ← 0.0 ∷ f32
+    s2[[0, 0, 1, 0]] ← 0.0 ∷ f32
+    s2[[0, 0, 1, 1]] ← nan_v
+    s2[[0, 0, 2, 0]] ← ninf
+    s2[[0, 0, 2, 1]] ← ninf
+    s2[[0, 0, 2, 2]] ← 0.0 ∷ f32
+
+    let tensor<f32, [1, 1, 3, 1]> pdom1 ← tf32[1, 1, 3, 1] {}
+    mut tensor<f32, [1, 1, 3, 1]> pmx1 ← tf32[1, 1, 3, 1] {}
+    mut tensor<f32, [1, 1, 3, 1]> psm1 ← tf32[1, 1, 3, 1] {}
+    mut tensor<f32, [1, 1, 3, 3]> p2 ← tf32[1, 1, 3, 3] {}
+    mut tensor<f32, [1, 1, 3, 3]> pb2 ← tf32[1, 1, 3, 3] {}
+    mut tensor<f32, [1, 1, 3, 3]> dp2 ← tf32[1, 1, 3, 3] {}
+    mut tensor<f32, [1, 1, 3, 2]> gdo2 ← tf32[1, 1, 3, 2] {}
+    mut tensor<f32, [1, 3, 2]> v2 ← tf32[1, 3, 2] {}
+    gdo2[[0, 0, 1, 0]] ← 2.0 ∷ f32
+    v2[[0, 0, 0]] ← 3.0 ∷ f32
+
+    gqa.gqa_softmax_part(pdom1, s2, mut pmx1, mut psm1)
+    gqa.gqa_softmax_max(rdom, pmx1, psm1, mut mx)
+    gqa.gqa_softmax_sum(mx, pmx1, psm1, mut sm)
+    gqa.gqa_causal_probs(s2, mx, sm, mut p2)
+    gqa.gqa_causal_probs_and_dp(s2, mx, sm, gdo2, v2, mut pb2, mut dp2)
+
+    assert p2[[0, 0, 1, 0]] ≢ p2[[0, 0, 1, 0]]
+    assert p2[[0, 0, 1, 1]] ≢ p2[[0, 0, 1, 1]]
+    assert p2[[0, 0, 1, 2]] ≡ 0.0 ∷ f32
+    assert pb2[[0, 0, 1, 0]] ≢ pb2[[0, 0, 1, 0]]
+    assert pb2[[0, 0, 1, 1]] ≢ pb2[[0, 0, 1, 1]]
+    assert pb2[[0, 0, 1, 2]] ≡ 0.0 ∷ f32
+    assert close(dp2[[0, 0, 1, 0]] ↦ f64, 6.0, 1.0e-5)
+    assert p2[[0, 0, 2, 0]] ≡ 0.0 ∷ f32
+    assert p2[[0, 0, 2, 1]] ≡ 0.0 ∷ f32
+    assert close(p2[[0, 0, 2, 2]] ↦ f64, 1.0, 1.0e-5)
 }
