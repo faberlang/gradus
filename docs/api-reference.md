@@ -934,22 +934,10 @@ SGD state, optimizer slots, updates, and optimizer serialization.
 
 ### Public types
 
-- `union OptimizeError` — EmptyName, InvalidVersion, InvalidGeneration, InvalidStep, InvalidRate, IdentityMismatch, StaleGradient, Frozen, ShapeMismatch, Mutation, DuplicateName, UnknownName, UnknownVersion, BadWire
-- `class SgdState`
-  - fields: string owner, string name, int version, int generation, int step, f32 rate
-  - methods:
-    - `fn owner() → string`
-    - `fn name() → string`
-    - `fn version() → int`
-    - `fn generation() → int`
-    - `fn step() → int`
-    - `fn rate() → f32`
-- `class Sgd`
-  - fields: list<SgdState> states
-  - methods:
-    - `fn count() → int`
-    - `fn contains(string owner, string name) → bool`
-    - `fn find(string owner, string name) → SgdState ⇥ OptimizeError`
+- `union OptimizeError` — EmptyName, InvalidVersion, InvalidGeneration, InvalidStep, InvalidRate, IdentityMismatch, StaleGradient, StaleState, Frozen, ShapeMismatch, Mutation, DuplicateName, UnknownName, UnknownVersion, BadWire
+- `type SgdState = record<owner: string, name: string, version: int, generation: int, step: int, rate: f32>`
+- `type Sgd = record<states: list<SgdState>, step: int>` — `step` counts successful whole-model updates, not individual slots.
+- `type SgdUpdate = record<model: parameter.Registry, state: Sgd>`
 - `class StepResult`
   - fields: parameter.Parameter fresh, SgdState state
   - methods:
@@ -959,19 +947,23 @@ SGD state, optimizer slots, updates, and optimizer serialization.
 ### Public functions
 
 - `fn message(OptimizeError e) → string`
-- `fn state_equal(SgdState a, SgdState b) → bool`
 - `fn default() → SgdState`
 - `fn construct(string name, string owner, int generation, f32 rate) → SgdState ⇥ OptimizeError`
 - `fn sgd_equal(Sgd a, Sgd b) → bool`
 - `fn empty_sgd() → Sgd`
 - `fn default_sgd() → Sgd`
+- `fn count(Sgd o) → int`
+- `fn contains(Sgd o, string owner, string name) → bool`
+- `fn find(Sgd o, string owner, string name) → SgdState ⇥ OptimizeError`
 - `fn add(Sgd o, SgdState s) → Sgd ⇥ OptimizeError`
 - `fn default_step() → StepResult`
 - `fn step(SgdState s, parameter.Parameter p, gradient.Gradient g) → StepResult ⇥ OptimizeError`
+- `fn sgd_step<Model>(Model model, Model gradients, f32 lr) → Model` — statically shaped tensor fields, matched by label; returns a fresh record.
+- `fn step_model(SgdUpdate input, gradient.Gradients gradients, f32 rate) → SgdUpdate ⇥ OptimizeError` — validates every canonical trainable slot before replacing model and state; frozen slots are carried through.
 - `fn serialize_state(SgdState s) → string`
 - `fn deserialize_state(string wire) → SgdState ⇥ OptimizeError`
 - `fn serialize(Sgd o) → string`
-- `fn deserialize(string wire) → Sgd ⇥ OptimizeError`
+- `fn deserialize(string wire) → Sgd ⇥ OptimizeError` — also reads 1.0.0 optimizer wires (which have no batch step counter).
 
 ## gradus:parameter
 

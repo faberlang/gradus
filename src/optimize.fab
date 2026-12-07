@@ -33,12 +33,13 @@ locale = "en"
 #               generation seam). A gradient computed at a parameter
 #               version ≠ the parameter's current version is STALE
 #               (gradient.obsolete) and is rejected before the step.
+#               The state generation must also match the parameter version.
 #   step    — applied step count for this parameter.
 #   rate    — the learning rate (per-parameter; round-trips exactly in
 #               the checkpoint).
 #
 # --- State mutation rules (explicit) ------------------------------------
-# A step (step) is the only mutation. Preconditions, fail closed with
+# Preconditions for a checked slot (used by step and step_model), fail closed with
 # the typed OptimizeError:
 #   * state identity ≡ parameter identity (IdentityMismatch);
 #   * gradient identity ≡ parameter identity (IdentityMismatch);
@@ -51,13 +52,14 @@ locale = "en"
 # via parameter.mutate (values-only, bumps the parameter version by 1). A
 # successful step produces the new parameter (version bumped) and the new
 # state slot: version +1, generation = the new parameter version, step +1.
-# State identity and rate are stable across steps.
+# State identity is stable. A whole-model update records its scheduled
+# rate and advances Sgd.step once after all trainable slots validate.
 #
 # --- Serialization (versioned wire, exact round-trip) -------------------
 #   slot wire:  "optimizer/sgd-state/1.0.0/<owner>/<name>/<version>/
 #               <generation>/<step>/<rate>"
-#   full wire:  "optimizer/sgd/1.0.0/<count>;<slot>;...;<slot>"  (';' = slot
-#               separator; empty optimizer has count 0 and no slots)
+#   full wire:  "optimizer/sgd/2.0.0/<count>/<step>;<slot>;...;<slot>"
+#               (1.0.0 omits the batch step, decoded as zero)
 # The wire reserves '/' (slot field separator) and ';' (slot separator) in
 # optimizer identity — an extension of the U5 wire-safety rule ("/"
 # reserved) for this module's multi-slot wire, documented and fail-closed.
@@ -66,7 +68,7 @@ locale = "en"
 # markers/schema versions, malformed fields, and out-of-range counters —
 # fail closed, no best-effort partial reads (capsule rule).
 # Checkpoint round-trip predicate: deserialize(serialize(x)) ≡ x by
-# state_equal / sgd_equal (field-wise, exact — including the lr).
+# structural equality / sgd_equal (field-wise, exact — including the lr).
 #
 # --- Shared with the GPU-training lane's accepted facts -----------------
 #   * update formula param' = param − lr⋅grad — the shared sgd_step math
@@ -94,10 +96,12 @@ import from "gradus:gradient"
 
 import from "gradus:parameter"
 
+import from "gradus:shape"
+
 import from "gradus:tensor"
 
 # -------------------------------------------------------------------------
-# sgd_step — one generic list-driven SGD update body
+# sgd_step — one generic record-driven SGD update body
 # (param' = param − lr⋅grad).
 # -------------------------------------------------------------------------
 
@@ -113,17 +117,13 @@ kernel axpy<size Figura>(tensor<f32, Figura> p, tensor<f32, Figura> g, f32 lr) �
     return p - g * lr
 }
 
+# Field labels, types and tensor shapes must match. A fresh tensor is
+# produced for each field; neither input record is modified.
 @ public
-fn sgd_step<size Figura>(list<tensor<f32, Figura>> params, list<tensor<f32, Figura>> grads, f32 lr) → list<tensor<f32, Figura>> {
-    assert params.length() ≡ grads.length() panic "sgd_step: params and grads lengths differ"
-
-    mut list<tensor<f32, Figura>> out ← empty
-
-    for exclusive params.length() let i {
-        out.append(axpy<size Figura>(params[i], grads[i], lr))
+fn sgd_step<Model>(Model model, Model gradients, f32 lr) → Model {
+    return map from model and gradients let p and g {
+        return p - g * lr
     }
-
-    return out
 }
 
 # -------------------------------------------------------------------------
@@ -132,6 +132,8 @@ fn sgd_step<size Figura>(list<tensor<f32, Figura>> params, list<tensor<f32, Figu
 # -------------------------------------------------------------------------
 
 const string schema_version = "1.0.0"
+
+const string sgd_schema_version = "2.0.0"
 
 # -------------------------------------------------------------------------
 # OptimizeError — typed error vocabulary of the optimizer-state contract.
@@ -152,6 +154,7 @@ union OptimizeError {
     InvalidMaxNorm,
     IdentityMismatch,
     StaleGradient,
+    StaleState,
     Frozen,
     ShapeMismatch,
     Mutation,
@@ -184,10 +187,10 @@ fn digit(string c) → bool {
     return "0123456789".contains(text)
 }
 
-fn numeric(string s) → bool {
+fn numeric(string s, int max_digits) → bool {
     if s.length() ≡ 0 then return false
 
-    if s.length() ≻ 18 then return false
+    if s.length() ≻ max_digits then return false
 
     # Stay-with-reason (list-predicate-twins LPT-6): string-char fold over
     # the indexed string (s.get(i)) — outside the LPT-1 all/any surface,
@@ -208,23 +211,14 @@ fn numeric(string s) → bool {
 # -------------------------------------------------------------------------
 
 @ public
-class SgdState {
-    # Owner path (identity, PML1-U5).
-    mut string owner
-    # Parameter name (identity).
-    mut string name
-    # State version (mutation counter; starts at 1, bumps per step).
-    mut int version
-    # Generation: the parameter version at the last applied step (U2 seam).
-    mut int generation
-    # Applied step count.
-    mut int step
-    # Learning rate (per-parameter; exact in the checkpoint).
-    mut f32 rate
-}
+type SgdState = record<owner: string, name: string, version: int, generation: int, step: int, rate: f32>
 
 fn state_key(string owner, string name) → string {
     return "§/§"(owner, name)
+}
+
+fn validate_sgd_rate(f32 rate) → void ⇥ OptimizeError {
+    require rate.finite() and rate ≽ 0.0 ∷ f32 throw variant InvalidRate { message = "invalid learning rate" }
 }
 
 # Shared construction with full validation (used by the public constructor
@@ -242,11 +236,9 @@ fn assemble(string name, string owner, int version, int generation, int step, f3
 
     require step ≽ 0 throw variant InvalidStep { message = "invalid step count" }
 
-    require dtype.finite(rate) throw variant InvalidRate { message = "invalid learning rate" }
+    validate_sgd_rate(rate)
 
-    require rate ≽ 0.0 throw variant InvalidRate { message = "invalid learning rate" }
-
-    return SgdState { owner = owner, name = name, version = version, generation = generation, step = step, rate = rate }
+    return { owner = owner, name = name, version = version, generation = generation, step = step, rate = rate }
 }
 
 # Placeholder Default for `var SgdState` bindings (varia on structs).
@@ -254,7 +246,7 @@ fn assemble(string name, string owner, int version, int generation, int step, f3
 # placeholder the caller overwrites, or returns from an unreachable cape arm.
 @ public
 fn default() → SgdState {
-    return SgdState { owner = "", name = "", version = 0, generation = 0, step = 0, rate = 0.0 }
+    return { owner = "", name = "", version = 0, generation = 0, step = 0, rate = 0.0 }
 }
 
 # Public constructor: a fresh state slot for a parameter at generation
@@ -271,31 +263,32 @@ fn construct(string name, string owner, int generation, f32 rate) → SgdState �
 # -------------------------------------------------------------------------
 
 @ public
-class Sgd {
-    mut list<SgdState> states
+type Sgd = record<states: list<SgdState>, step: int>
 
-    # Registered state-slot count (one per optimized parameter).
-    fn count() → int {
-        return self.states.length()
+# Registered state-slot count (one per registered parameter).
+@ public
+fn count(Sgd o) → int {
+    return o.states.length()
+}
+
+# Identity membership by (owner, name).
+@ public
+fn contains(Sgd o, string owner, string name) → bool {
+    for from o.states let s {
+        if s.owner ≡ owner and s.name ≡ name then return true
     }
 
-    # Identity membership by (owner, name).
-    fn contains(string owner, string name) → bool {
-        for from self.states let s {
-            if s.owner ≡ owner and s.name ≡ name then return true
-        }
+    return false
+}
 
-        return false
+# Identity resolution — fail closed on a miss.
+@ public
+fn find(Sgd o, string owner, string name) → SgdState ⇥ OptimizeError {
+    for from o.states let s {
+        if s.owner ≡ owner and s.name ≡ name then return s
     }
 
-    # Identity resolution — fail closed on a miss.
-    fn find(string owner, string name) → SgdState ⇥ OptimizeError {
-        for from self.states let s {
-            if s.owner ≡ owner and s.name ≡ name then return s
-        }
-
-        throw variant UnknownName { message = "no optimizer state for that parameter" }
-    }
+    throw variant UnknownName { message = "no optimizer state for that parameter" }
 }
 
 # Field-wise optimizer equality — the whole-checkpoint round-trip
@@ -306,7 +299,7 @@ class Sgd {
 # slot-index map instead of O(P^2) linear scans.
 @ public
 fn sgd_equal(Sgd a, Sgd b) → bool {
-    if a.count() ≢ b.count() then return false
+    if a.step ≢ b.step or count(a) ≢ count(b) then return false
 
     mut bool aligned ← true
     mut int i ← 0
@@ -347,7 +340,7 @@ fn sgd_equal(Sgd a, Sgd b) → bool {
 # Empty optimizer (no state slots).
 @ public
 fn empty_sgd() → Sgd {
-    return Sgd { states = empty }
+    return { states = empty, step = 0 }
 }
 
 # Placeholder Default for `var Sgd` bindings (varia on structs).
@@ -362,7 +355,7 @@ fn default_sgd() → Sgd {
 # longer copies the whole accumulated state list.
 @ public
 fn add(Sgd o, SgdState s) → Sgd ⇥ OptimizeError {
-    reject o.contains(s.owner, s.name) throw variant DuplicateName { message = "optimizer state already registered for that parameter" }
+    reject contains(o, s.owner, s.name) throw variant DuplicateName { message = "optimizer state already registered for that parameter" }
 
     mut list<SgdState> next ← empty
 
@@ -371,7 +364,7 @@ fn add(Sgd o, SgdState s) → Sgd ⇥ OptimizeError {
     }
 
     next.append(s)
-    return Sgd { states = next }
+    return { states = next, step = o.step }
 }
 
 # -------------------------------------------------------------------------
@@ -397,13 +390,27 @@ fn default_step() → StepResult {
 }
 
 # -------------------------------------------------------------------------
-# step — the ONE state mutation: apply a fresh per-parameter gradient to
+# step — apply a fresh per-parameter gradient to
 # the parameter (param' = param − rate⋅grad) and advance the state slot.
 # Preconditions are explicit and fail closed (see the header contract).
 # -------------------------------------------------------------------------
 
-@ public
-fn step(SgdState s, parameter.Parameter p, gradient.Gradient g) → StepResult ⇥ OptimizeError {
+fn validate_slot_payload(parameter.Parameter p, gradient.Gradient g) → void ⇥ OptimizeError {
+    require dtype.eq(p.identity.dtype, dtype.f32()) and dtype.eq(p.payload.dtype, dtype.f32()) and dtype.eq(g.payload.dtype, dtype.f32()) throw variant ShapeMismatch { message = "SGD requires f32 parameters and gradients" }
+
+    let int n ← shape.numel(p.shape()) ⊥ (-1)
+    require p.payload.shape ≡ p.shape() and p.payload.numel ≡ n and p.payload.valid() throw variant ShapeMismatch { message = "invalid parameter payload shape or storage" }
+
+    require g.payload.valid() and g.payload.shape ≡ p.shape() throw variant ShapeMismatch { message = "gradient shape does not match the parameter" }
+
+    require g.payload.data.length() ≡ n throw variant ShapeMismatch { message = "gradient storage does not match the parameter" }
+
+    for from g.payload.data let gv {
+        require gv.finite() throw variant Mutation { message = "gradient payload contains non-finite value" }
+    }
+}
+
+fn validate_slot(SgdState s, parameter.Parameter p, gradient.Gradient g) → void ⇥ OptimizeError {
     reject s.owner ≢ p.owner() or s.name ≢ p.name() throw variant IdentityMismatch { message = "state identity does not match the parameter" }
 
     reject g.owner ≢ p.owner() or g.name ≢ p.name() throw variant IdentityMismatch { message = "gradient identity does not match the parameter" }
@@ -412,28 +419,118 @@ fn step(SgdState s, parameter.Parameter p, gradient.Gradient g) → StepResult �
 
     reject parameter.is_frozen(p) throw variant Frozen { message = "frozen parameter cannot be optimized" }
 
-    require g.payload.valid() and g.payload.shape ≡ p.shape() throw variant ShapeMismatch { message = "gradient shape does not match the parameter" }
+    require s.generation ≡ p.version() throw variant StaleState { message = "stale optimizer state: state generation does not match parameter version" }
 
-    let list<f32> data_p ← p.payload.data
+    require s.version ≽ 1 and s.version ≺ MAX_COUNTER throw variant InvalidVersion { message = "invalid state version" }
+
+    require s.generation ≽ 1 and s.generation ≺ MAX_COUNTER throw variant InvalidGeneration { message = "invalid generation" }
+
+    require s.step ≽ 0 and s.step ≺ MAX_COUNTER throw variant InvalidStep { message = "invalid step count" }
+
+    validate_slot_payload(p, g)
+}
+
+# Only called after preflight. Allocate the successor payload once.
+fn apply_slot(SgdState s, parameter.Parameter p, gradient.Gradient g, f32 rate) → StepResult ⇥ OptimizeError {
     let list<f32> data_g ← g.payload.data
-
-    require data_g.length() ≡ data_p.length() throw variant ShapeMismatch { message = "gradient storage does not match the parameter" }
-
     mut list<f32> new_data ← empty
     mut int i ← 0
 
-    for from data_p let pv {
-        let f32 gv ← data_g[i]
-
-        require dtype.finite(gv) throw variant Mutation { message = "gradient payload contains non-finite value" }
-
-        new_data.append(pv - s.rate * gv)
+    for from p.payload.data let pv {
+        new_data.append(pv - rate * data_g[i])
         i ← i + 1
     }
 
-    mut parameter.Parameter p2 ← parameter.default()
-    p2 ← parameter.mutate(p, new_data, p.version())
-    return StepResult { fresh = p2, state = SgdState { owner = s.owner, name = s.name, version = s.version + 1, generation = p2.version(), step = s.step + 1, rate = s.rate } }
+    let parameter.Parameter fresh ← parameter.mutate(p, new_data, p.version())
+    return StepResult { fresh = fresh, state = {owner = s.owner, name = s.name, version = s.version + 1, generation = fresh.version(), step = s.step + 1, rate = rate} }
+}
+
+@ public
+fn step(SgdState s, parameter.Parameter p, gradient.Gradient g) → StepResult ⇥ OptimizeError {
+    validate_sgd_rate(s.rate)
+    validate_slot(s, p, g)
+    return apply_slot(s, p, g, s.rate)
+}
+
+# Checked companion to the statically shaped tensor update. The registry
+# owns parameter identities; each canonical trainable slot needs one state
+# and one gradient. Tied aliases are not separate updates, and frozen slots
+# (and their state, if registered) are carried through unchanged.
+@ public
+type SgdUpdate = record<model: parameter.Registry, state: Sgd>
+
+type SlotIndices = record<param: int, state: int, grad: int>
+
+fn index_sgd_states(Sgd o) → map<string, int> ⇥ OptimizeError {
+    mut map<string, int> slots ← empty
+    for exclusive o.states.length() let i {
+        let SgdState s ← o.states[i]
+        let string key ← state_key(s.owner, s.name)
+        reject key ∈ slots throw variant DuplicateName { message = "optimizer state already registered for that parameter" }
+        slots.put(key, i)
+    }
+    return slots
+}
+
+fn index_sgd_gradients(gradient.Gradients gradients) → map<string, int> ⇥ OptimizeError {
+    mut map<string, int> grads ← empty
+    for exclusive gradients.gradients.length() let i {
+        let gradient.Gradient g ← gradients.gradients[i]
+        let string key ← state_key(g.owner, g.name)
+        reject key ∈ grads throw variant DuplicateName { message = "duplicate gradient for that parameter" }
+        grads.put(key, i)
+    }
+    return grads
+}
+
+fn plan_sgd_update(Sgd o, parameter.Registry model, gradient.Gradients gradients) → list<SlotIndices> ⇥ OptimizeError {
+    let map<string, int> slots ← index_sgd_states(o)
+    let map<string, int> grads ← index_sgd_gradients(gradients)
+
+    # Validate every slot before constructing a single successor. Store only
+    # indices here, not copies of the input payloads.
+    mut list<SlotIndices> plan ← empty
+    mut set<int> seen ← empty
+    for exclusive model.parameters.length() let i {
+        let parameter.Parameter p ← model.parameters[i]
+        if parameter.is_frozen(p) then continue
+
+        let string key ← state_key(p.owner(), p.name())
+        let int si ← slots.get(key) coalesce (-1)
+        let int gi ← grads.get(key) coalesce (-1)
+        require si ≽ 0 throw variant UnknownName { message = "no optimizer state for that parameter" }
+        require gi ≽ 0 throw variant UnknownName { message = "no gradient for that parameter identity" }
+        reject si ∈ seen throw variant DuplicateName { message = "duplicate trainable parameter identity" }
+        validate_slot(o.states[si], p, gradients.gradients[gi])
+        seen.add(si)
+        plan.append({param = i, state = si, grad = gi})
+    }
+    require plan.length() ≡ gradients.gradients.length() throw variant UnknownName { message = "gradient does not address a canonical trainable parameter" }
+    return plan
+}
+
+@ public
+fn step_model(SgdUpdate input, gradient.Gradients gradients, f32 rate) → SgdUpdate ⇥ OptimizeError {
+    let Sgd o ← input.state
+    let parameter.Registry model ← input.model
+    validate_sgd_rate(rate)
+    require o.step ≽ 0 and o.step ≺ MAX_COUNTER throw variant InvalidStep { message = "invalid optimizer step count" }
+
+    let list<SlotIndices> plan ← plan_sgd_update(o, model, gradients)
+    mut list<parameter.Parameter> updated ← empty
+    mut map<int, SgdState> advanced ← empty
+    for from plan let slot {
+        let StepResult r ← apply_slot(o.states[slot.state], model.parameters[slot.param], gradients.gradients[slot.grad], rate)
+        updated.append(r.fresh)
+        advanced.put(slot.state, r.state)
+    }
+
+    mut list<SgdState> states ← empty
+    for exclusive o.states.length() let i {
+        states.append(advanced.get(i) coalesce o.states[i])
+    }
+    let parameter.Registry fresh ← model.replace_all(updated)
+    return { model = fresh, state = {states = states, step = o.step + 1} }
 }
 
 # -------------------------------------------------------------------------
@@ -468,7 +565,7 @@ fn deserialize_state(string wire) → SgdState ⇥ OptimizeError {
     mut int step ← 0
     mut f32 rate ← 0.0 ∷ f32
 
-    require numeric(version_text) throw variant BadWire { message = "malformed state version in optimizer wire" }
+    require numeric(version_text, 19) throw variant BadWire { message = "malformed state version in optimizer wire" }
 
     do {
         version ↤ version_text
@@ -477,7 +574,7 @@ fn deserialize_state(string wire) → SgdState ⇥ OptimizeError {
         throw variant BadWire { message = "malformed state version in optimizer wire" }
     }
 
-    require numeric(generation_text) throw variant BadWire { message = "malformed generation in optimizer wire" }
+    require numeric(generation_text, 19) throw variant BadWire { message = "malformed generation in optimizer wire" }
 
     do {
         generation ↤ generation_text
@@ -486,7 +583,7 @@ fn deserialize_state(string wire) → SgdState ⇥ OptimizeError {
         throw variant BadWire { message = "malformed generation in optimizer wire" }
     }
 
-    require numeric(step_text) throw variant BadWire { message = "malformed step count in optimizer wire" }
+    require numeric(step_text, 19) throw variant BadWire { message = "malformed step count in optimizer wire" }
 
     do {
         step ↤ step_text
@@ -506,12 +603,12 @@ fn deserialize_state(string wire) → SgdState ⇥ OptimizeError {
 }
 
 # The whole-optimizer (checkpoint) wire: count-prefixed, ';'-separated
-# slots. The empty optimizer is "optimizer/sgd/1.0.0/0" (no slots).
+# slots. The header also carries the whole-update step counter.
 # Pairwise tree merge (issue #80) joins slot strings in O(P log P)
 # instead of O(P^2) linear accumulator copies.
 @ public
 fn serialize(Sgd o) → string {
-    mut list<string> parts ← ["optimizer/sgd/§/§"(schema_version, o.count() ↦ string)]
+    mut list<string> parts ← ["optimizer/sgd/§/§/§"(sgd_schema_version, count(o) ↦ string, o.step ↦ string)]
 
     for from o.states let s {
         parts.append(serialize_state(s))
@@ -544,17 +641,33 @@ fn deserialize(string wire) → Sgd ⇥ OptimizeError {
 
     let list<string> header ← (parts.get(0) coalesce "").split("/")
 
-    require header.length() ≡ 4 throw variant BadWire { message = "malformed optimizer wire header" }
+    require header.length() ≡ 4 or header.length() ≡ 5 throw variant BadWire { message = "malformed optimizer wire header" }
 
     require header.get(0) coalesce "" ≡ "optimizer" throw variant BadWire { message = "unknown optimizer marker" }
 
     require header.get(1) coalesce "" ≡ "sgd" throw variant BadWire { message = "unknown optimizer marker" }
 
-    require header.get(2) coalesce "" ≡ schema_version throw variant UnknownVersion { message = "unknown optimizer schema version" }
+    let string version ← header.get(2) coalesce ""
+    require version ≡ schema_version or version ≡ sgd_schema_version throw variant UnknownVersion { message = "unknown optimizer schema version" }
+    mut int batch_step ← 0
+    if version ≡ sgd_schema_version {
+        require header.length() ≡ 5 throw variant BadWire { message = "malformed optimizer wire header" }
+        let string step_text ← header.get(4) coalesce ""
+        require numeric(step_text, 19) throw variant BadWire { message = "malformed optimizer step count in wire" }
+        do {
+            batch_step ↤ step_text
+        }
+        catch err {
+            throw variant BadWire { message = "malformed optimizer step count in wire" }
+        }
+    }
+    else {
+        require header.length() ≡ 4 throw variant BadWire { message = "malformed optimizer wire header" }
+    }
 
     let string count_text ← header.get(3) coalesce ""
 
-    require numeric(count_text) throw variant BadWire { message = "malformed slot count in optimizer wire" }
+    require numeric(count_text, 19) throw variant BadWire { message = "malformed slot count in optimizer wire" }
 
     mut int count ← 0
 
@@ -585,7 +698,7 @@ fn deserialize(string wire) → Sgd ⇥ OptimizeError {
         states.append(s)
     }
 
-    return Sgd { states = states }
+    return { states = states, step = batch_step }
 }
 
 # -------------------------------------------------------------------------
@@ -1018,7 +1131,7 @@ fn parse_f32_csv(string text, int expected_len) → list<f32> ⇥ OptimizeError 
 }
 
 fn parse_wire_int(string text, string err_msg) → int ⇥ OptimizeError {
-    require numeric(text) throw variant BadWire { message = err_msg }
+    require numeric(text, 18) throw variant BadWire { message = err_msg }
 
     mut int val ← 0
 
@@ -1228,8 +1341,7 @@ fn clip_grad_norm(list<gradient.Gradient> grads, f64 max_norm) → ClipResult �
 # executes this suite on the FMIR stepper (library-to-library calls
 # resolve). Oracle pins remain the f64 evaluations of the documented
 # SGD formula; asserts compare the executed f32 surface against them
-# (sgd_step list form and optimize.step; sgd_step_2x2/_4x4 retired
-# GCB-W1-U3).
+# (sgd_step over typed records and optimize.step over versioned slots).
 #
 # assert assertions run under `faber test` (MIR runner); `faber check`
 # proves the suite type-checks.
@@ -1478,7 +1590,7 @@ test "construct rejects a non-finite learning rate" {
 
 test "empty_sgd is empty" {
     let optimize.Sgd o ← optimize.empty_sgd()
-    assert o.count() ≡ 0
+    assert optimize.count(o) ≡ 0
 
 }
 
@@ -1487,9 +1599,9 @@ test "add registers a slot; find resolves by (owner, name)" {
         let optimize.Sgd o ← optimize.empty_sgd()
         let optimize.SgdState s ← optimize.construct("w1", "model.mlp", 1, 0.01 ∷ f32)
         let optimize.Sgd o2 ← optimize.add(o, s)
-        assert o2.count() ≡ 1
-        assert o2.contains("model.mlp", "w1")
-        let optimize.SgdState t ← o2.find("model.mlp", "w1")
+        assert optimize.count(o2) ≡ 1
+        assert optimize.contains(o2, "model.mlp", "w1")
+        let optimize.SgdState t ← optimize.find(o2, "model.mlp", "w1")
         assert s ≡ t
     }
     match trap_result_11 {
@@ -1521,7 +1633,7 @@ test "find fails closed on an unknown identity" {
         let optimize.SgdState s ← optimize.construct("w1", "model.mlp", 1, 0.01 ∷ f32)
         let optimize.Sgd o2 ← optimize.add(o, s)
         do {
-            o2.find("model.mlp", "nope")
+            optimize.find(o2, "model.mlp", "nope")
             assert false
         }
         catch err {
@@ -1760,27 +1872,25 @@ test "whole-wire deserialization rejects a duplicate (owner, name) slot" {
     assert deserialize_detail("optimizer/sgd/1.0.0/2;optimizer/sgd-state/1.0.0/model/w1/1/1/0/0.01;optimizer/sgd-state/1.0.0/model/w1/2/2/1/0.02") ≡ "optimizer state already registered for that parameter"
 }
 
-# ---- sgd_step single-element-list pins (GCB-W1-U3; the fixed-shape
-# sgd_step_* wrappers retired onto this generic list form).
-# Retired-ledger shapes: param' = param − lr⋅grad.
+# ---- sgd_step record pins
 # Oracle pins reuse the f64 SGD_ORACLE_* evaluations above (lr = 0.01).
 
-test "sgd_step applies param − lr⋅grad over a 2×2 tensor (single-element list)" {
+test "sgd_step applies param − lr⋅grad over a 2×2 tensor (single-field record)" {
     let _ param ← [[1.0, 2.0], [3.0, 4.0]] ↦ tf32[2, 2]
     let _ grad ← [[0.25, 0.5], [0.75, 1.0]] ↦ tf32[2, 2]
-    let _ out ← optimize.sgd_step([param], [grad], 0.01 ∷ f32)
-    let list<f32> flat ↤ out[0]
+    let _ out ← optimize.sgd_step({weight = param}, {weight = grad}, 0.01 ∷ f32)
+    let list<f32> flat ↤ out.weight
     assert flat[0].approx(SGD_ORACLE_0, SGD_TOLERANCE)
     assert flat[1].approx(SGD_ORACLE_1, SGD_TOLERANCE)
     assert flat[2].approx(SGD_ORACLE_2, SGD_TOLERANCE)
     assert flat[3].approx(SGD_ORACLE_3, SGD_TOLERANCE)
 }
 
-test "sgd_step applies param − lr⋅grad over a 4×4 tensor (single-element list)" {
+test "sgd_step applies param − lr⋅grad over a 4×4 tensor (single-field record)" {
     let _ param ← [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]] ↦ tf32[4, 4]
     let _ grad ← [[0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0]] ↦ tf32[4, 4]
-    let _ out ← optimize.sgd_step([param], [grad], 0.01 ∷ f32)
-    let list<f32> flat ↤ out[0]
+    let _ out ← optimize.sgd_step({weight = param}, {weight = grad}, 0.01 ∷ f32)
+    let list<f32> flat ↤ out.weight
     assert flat[0].approx(SGD_ORACLE_0, SGD_TOLERANCE)
     assert flat[1].approx(SGD_ORACLE_1, SGD_TOLERANCE)
     assert flat[2].approx(SGD_ORACLE_2, SGD_TOLERANCE)
@@ -1789,14 +1899,14 @@ test "sgd_step applies param − lr⋅grad over a 4×4 tensor (single-element li
 }
 
 
-test "generic sgd_step updates a same-shape parameter list" {
+test "generic sgd_step updates a same-shape parameter record" {
     let _ w ← [[1.0, 2.0], [3.0, 4.0]] ↦ tf32[2, 2]
     let _ b ← [[1.0, 2.0], [3.0, 4.0]] ↦ tf32[2, 2]
     let _ gw ← [[0.25, 0.5], [0.75, 1.0]] ↦ tf32[2, 2]
     let _ gb ← [[0.25, 0.5], [0.75, 1.0]] ↦ tf32[2, 2]
-    let _ out ← optimize.sgd_step([w, b], [gw, gb], 0.01 ∷ f32)
-    let list<f32> flat_w ↤ out[0]
-    let list<f32> flat_b ↤ out[1]
+    let _ out ← optimize.sgd_step({weight = w, bias = b}, {weight = gw, bias = gb}, 0.01 ∷ f32)
+    let list<f32> flat_w ↤ out.weight
+    let list<f32> flat_b ↤ out.bias
     assert flat_w[0].approx(SGD_ORACLE_0, SGD_TOLERANCE)
     assert flat_w[1].approx(SGD_ORACLE_1, SGD_TOLERANCE)
     assert flat_w[2].approx(SGD_ORACLE_2, SGD_TOLERANCE)
@@ -1805,45 +1915,236 @@ test "generic sgd_step updates a same-shape parameter list" {
 }
 
 
-test "generic sgd_step updates a larger same-shape parameter list" {
+test "generic sgd_step updates a larger same-shape parameter record" {
     let _ w1 ← [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]] ↦ tf32[4, 4]
     let _ b1 ← [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]] ↦ tf32[4, 4]
     let _ w2 ← [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]] ↦ tf32[4, 4]
     let _ b2 ← [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]] ↦ tf32[4, 4]
     let _ g ← [[0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0]] ↦ tf32[4, 4]
-    let _ out ← optimize.sgd_step([w1, b1, w2, b2], [g, g, g, g], 0.01 ∷ f32)
-    let list<f32> flat ↤ out[0]
+    let _ out ← optimize.sgd_step({w1 = w1, b1 = b1, w2 = w2, b2 = b2}, {w1 = g, b1 = g, w2 = g, b2 = g}, 0.01 ∷ f32)
+    let list<f32> flat ↤ out.w1
     assert flat[0].approx(SGD_ORACLE_0, SGD_TOLERANCE)
     assert flat[1].approx(SGD_ORACLE_1, SGD_TOLERANCE)
     assert flat[2].approx(SGD_ORACLE_2, SGD_TOLERANCE)
     assert flat[3].approx(SGD_ORACLE_3, SGD_TOLERANCE)
     assert flat[15].approx(15.99 ∷ f32, SGD_TOLERANCE)
-    let list<f32> flat_b2 ↤ out[3]
+    let list<f32> flat_b2 ↤ out.b2
     assert flat_b2[0].approx(SGD_ORACLE_0, SGD_TOLERANCE)
 }
 
 
-test "generic sgd_step updates a repeated projection-weight list" {
+test "generic sgd_step updates a repeated projection-weight record" {
     mut tf32[8, 8] w ← tf32[8, 8] {}
     w ← w.fill(1.0 ∷ f32)
     mut tf32[8, 8] gw ← tf32[8, 8] {}
     gw ← gw.fill(0.25 ∷ f32)
-    let _ out ← optimize.sgd_step([w, w, w, w, w, w], [gw, gw, gw, gw, gw, gw], 0.01 ∷ f32)
-    let list<f32> flat_w ↤ out[0]
+    let _ out ← optimize.sgd_step({a = w, b = w, c = w, d = w, e = w, f = w}, {a = gw, b = gw, c = gw, d = gw, e = gw, f = gw}, 0.01 ∷ f32)
+    let list<f32> flat_w ↤ out.a
     assert flat_w[0].approx(SGD_ORACLE_0, SGD_TOLERANCE)
 }
 
 
-test "generic sgd_step updates a repeated norm-parameter list" {
+test "generic sgd_step updates a repeated norm-parameter record" {
     mut tf32[8] p ← tf32[8] {}
     p ← p.fill(1.0 ∷ f32)
     mut tf32[8] g ← tf32[8] {}
     g ← g.fill(0.25 ∷ f32)
-    let _ out ← optimize.sgd_step([p, p, p, p, p, p], [g, g, g, g, g, g], 0.01 ∷ f32)
-    let list<f32> flat ↤ out[0]
-    let list<f32> flat6 ↤ out[5]
+    let _ out ← optimize.sgd_step({a = p, b = p, c = p, d = p, e = p, f = p}, {a = g, b = g, c = g, d = g, e = g, f = g}, 0.01 ∷ f32)
+    let list<f32> flat ↤ out.a
+    let list<f32> flat6 ↤ out.f
     assert flat[0].approx(SGD_ORACLE_0, SGD_TOLERANCE)
     assert flat6[7].approx(SGD_ORACLE_0, SGD_TOLERANCE)
+}
+
+# The record update uses reference tensor arithmetic. Keep the fused leaf
+# pinned independently for the device benchmark that still calls it.
+test "SGD axpy kernel preserves the 2×2, 4×4, 8×8 and rank-one update pins" {
+    let _ p ← [[1.0, 2.0], [3.0, 4.0]] ↦ tf32[2, 2]
+    let _ g ← [[0.25, 0.5], [0.75, 1.0]] ↦ tf32[2, 2]
+    let _ small ← optimize.axpy(p, g, 0.01 ∷ f32)
+    assert small[[0, 0]].approx(SGD_ORACLE_0, SGD_TOLERANCE)
+    assert small[[0, 1]].approx(SGD_ORACLE_1, SGD_TOLERANCE)
+    assert small[[1, 0]].approx(SGD_ORACLE_2, SGD_TOLERANCE)
+    assert small[[1, 1]].approx(SGD_ORACLE_3, SGD_TOLERANCE)
+
+    let _ matrix ← [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]] ↦ tf32[4, 4]
+    let _ grad4 ← [[0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0], [0.25, 0.5, 0.75, 1.0]] ↦ tf32[4, 4]
+    let _ medium ← optimize.axpy(matrix, grad4, 0.01 ∷ f32)
+    assert medium[[0, 0]].approx(SGD_ORACLE_0, SGD_TOLERANCE)
+    assert medium[[0, 1]].approx(SGD_ORACLE_1, SGD_TOLERANCE)
+    assert medium[[0, 2]].approx(SGD_ORACLE_2, SGD_TOLERANCE)
+    assert medium[[0, 3]].approx(SGD_ORACLE_3, SGD_TOLERANCE)
+    assert medium[[3, 3]].approx(15.99 ∷ f32, SGD_TOLERANCE)
+
+    let tf32[8, 8] large_w_zero ← tf32[8, 8] {}
+    let _ large_w ← large_w_zero.fill(1.0 ∷ f32)
+    let tf32[8, 8] large_g_zero ← tf32[8, 8] {}
+    let _ large_g ← large_g_zero.fill(0.25 ∷ f32)
+    let _ large ← optimize.axpy(large_w, large_g, 0.01 ∷ f32)
+    assert large[[0, 0]].approx(SGD_ORACLE_0, SGD_TOLERANCE)
+
+    let tf32[8] vector_w_zero ← tf32[8] {}
+    let _ vector_w ← vector_w_zero.fill(1.0 ∷ f32)
+    let tf32[8] vector_g_zero ← tf32[8] {}
+    let _ vector_g ← vector_g_zero.fill(0.25 ∷ f32)
+    let _ vector_result ← optimize.axpy(vector_w, vector_g, 0.01 ∷ f32)
+    assert vector_result[[0]].approx(SGD_ORACLE_0, SGD_TOLERANCE)
+    assert vector_result[[7]].approx(SGD_ORACLE_0, SGD_TOLERANCE)
+}
+
+# Independent scalar recurrence, evaluated at f64 from the original
+# literals. Varying rates ensure the fold uses every carried update.
+fn scalar_sgd(f64 value, f64 gradient_value) → f32 {
+    mut f64 reference ← value
+    for range 1 … 10 let step {
+        reference ← reference - (step ↦ f64) / 128.0 * gradient_value
+    }
+    return reference ↦ f32
+}
+
+type VectorModel = record<w: tf32[2], b: tf32[1]>
+
+type MatrixModel = record<w: tf32[2, 3], b: tf32[3]>
+
+test "record SGD ten-step scalar oracle: vector model" {
+    let VectorModel initial ← {w = [2.0, -3.0] ↦ tf32[2], b = [4.0] ↦ tf32[1]}
+    let VectorModel grads ← {b = [-0.5] ↦ tf32[1], w = [0.25, -1.0] ↦ tf32[2]}
+    let VectorModel result ← reduce range 1 … 10 carry initial as model let step {
+        return optimize.sgd_step(model, grads, (step ↦ f32) / (128.0 ∷ f32))
+    }
+    assert result.w[[0]].approx(scalar_sgd(2.0, 0.25), SGD_TOLERANCE)
+    assert result.w[[1]].approx(scalar_sgd(-3.0, -1.0), SGD_TOLERANCE)
+    assert result.b[[0]].approx(scalar_sgd(4.0, -0.5), SGD_TOLERANCE)
+    assert initial.w[[0]] ≡ 2.0 ∷ f32
+    assert initial.w[[1]] ≡ -3.0 ∷ f32
+    assert initial.b[[0]] ≡ 4.0 ∷ f32
+}
+
+test "record SGD ten-step scalar oracle: matrix and bias model" {
+    let MatrixModel initial ← {w = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]] ↦ tf32[2, 3], b = [7.0, 8.0, 9.0] ↦ tf32[3]}
+    let MatrixModel grads ← {w = [[-1.0, 0.125, 0.0], [0.5, -0.25, 2.0]] ↦ tf32[2, 3], b = [0.125, -2.0, 4.0] ↦ tf32[3]}
+    let MatrixModel result ← reduce range 1 … 10 carry initial as model let step {
+        return optimize.sgd_step(model, grads, (step ↦ f32) / (128.0 ∷ f32))
+    }
+    assert result.w[[0, 0]].approx(scalar_sgd(1.0, -1.0), SGD_TOLERANCE)
+    assert result.w[[0, 1]].approx(scalar_sgd(2.0, 0.125), SGD_TOLERANCE)
+    assert result.w[[0, 2]].approx(scalar_sgd(3.0, 0.0), SGD_TOLERANCE)
+    assert result.w[[1, 0]].approx(scalar_sgd(4.0, 0.5), SGD_TOLERANCE)
+    assert result.w[[1, 1]].approx(scalar_sgd(5.0, -0.25), SGD_TOLERANCE)
+    assert result.w[[1, 2]].approx(scalar_sgd(6.0, 2.0), SGD_TOLERANCE)
+    assert result.b[[0]].approx(scalar_sgd(7.0, 0.125), SGD_TOLERANCE)
+    assert result.b[[1]].approx(scalar_sgd(8.0, -2.0), SGD_TOLERANCE)
+    assert result.b[[2]].approx(scalar_sgd(9.0, 4.0), SGD_TOLERANCE)
+}
+
+fn batch_model() → parameter.Registry {
+    return parameter.from_parameters([
+        para("w", "model", [2.0, -3.0], [2]),
+        para("b", "model", [4.0], [1]),
+        para_frozen("fixed", "model", [9.0], [1])
+    ]) ⊥ parameter.empty_registry()
+}
+
+fn batch_state() → optimize.Sgd {
+    return {states = [state("w", "model", 1, 0.1 ∷ f32), state("b", "model", 1, 0.1 ∷ f32), state("fixed", "model", 1, 0.1 ∷ f32)], step = 0}
+}
+
+fn batch_grads(int generation, tensor.NumericBlock bias) → gradient.Gradients {
+    return gradient.construct_gradients([
+        grad("w", "model", generation, tene([0.25, -1.0], [2])),
+        grad("b", "model", generation, bias)
+    ])
+}
+
+fn batch_detail(optimize.Sgd state_before, parameter.Registry model_before, gradient.Gradients gs) → string {
+    do {
+        optimize.step_model({model = model_before, state = state_before}, gs, 0.125 ∷ f32)
+        return "ok"
+    }
+    catch err {
+        return err.message
+    }
+}
+
+fn assert_batch_input_unchanged(parameter.Registry model_before, optimize.Sgd state_before, string wire_before, int bias_generation) {
+    let list<f32> expected_w ← [2.0, -3.0]
+    let list<f32> expected_b ← [4.0]
+    let list<f32> expected_fixed ← [9.0]
+    assert model_before.parameters[0].payload.data ≡ expected_w
+    assert model_before.parameters[1].payload.data ≡ expected_b
+    assert model_before.parameters[2].payload.data ≡ expected_fixed
+    assert model_before.parameters[0].version() ≡ 1
+    assert model_before.parameters[1].version() ≡ bias_generation
+    assert model_before.parameters[2].version() ≡ 1
+    assert parameter.is_frozen(model_before.parameters[2])
+    assert optimize.serialize(state_before) ≡ wire_before
+}
+
+test "SGD batch validates a bad second slot before changing model or state" {
+    let parameter.Registry model ← batch_model()
+    let optimize.Sgd before ← batch_state()
+    let string wire ← optimize.serialize(before)
+    let gradient.Gradients invalid ← batch_grads(1, tene([0.5, 0.75], [2]))
+    assert batch_detail(before, model, invalid) ≡ "gradient shape does not match the parameter"
+    assert_batch_input_unchanged(model, before, wire, 1)
+}
+
+test "SGD batch rejects a stale second slot after checkpoint round-trip, with no changes" {
+    let parameter.Registry initial ← batch_model()
+    let parameter.Parameter bias ← mutate_p(initial.parameters[1], [4.0])
+    let parameter.Registry model ← initial.replace_all([bias]) ⊥ parameter.empty_registry()
+    let optimize.Sgd stale ← batch_state()
+    let string wire ← optimize.serialize(stale)
+    let optimize.Sgd restored ← optimize.deserialize(wire) ⊥ optimize.empty_sgd()
+    assert optimize.sgd_equal(restored, stale)
+    assert restored.states[1].generation ≡ 1
+    assert model.parameters[1].version() ≡ 2
+    let gradient.Gradients gs ← gradient.construct_gradients([
+        grad("w", "model", 1, tene([0.25, -1.0], [2])),
+        grad("b", "model", 2, tene([-0.5], [1]))
+    ])
+    assert batch_detail(restored, model, gs) ≡ "stale optimizer state: state generation does not match parameter version"
+    assert_batch_input_unchanged(model, restored, wire, 2)
+}
+
+test "SGD batch ten updates increment once per update, preserve frozen fields and round-trip" {
+    let parameter.Registry model ← batch_model()
+    let optimize.Sgd initial ← batch_state()
+    let string original_wire ← optimize.serialize(initial)
+    mut optimize.SgdUpdate next ← {model = model, state = initial}
+    let tensor.NumericBlock bias ← tene([-0.5], [1])
+    do {
+        for range 1 … 10 let n {
+            next ← optimize.step_model(next, batch_grads(n, bias), (n ↦ f32) / (128.0 ∷ f32))
+            assert next.state.step ≡ n
+            assert next.state.states[0].step ≡ n
+            assert next.state.states[1].step ≡ n
+            assert next.state.states[0].generation ≡ n + 1
+            assert next.state.states[1].generation ≡ n + 1
+            assert next.state.states[2] ≡ initial.states[2]
+            assert next.model.parameters[2] ≡ model.parameters[2]
+        }
+        assert e1(next.model.parameters[0].payload, 0).approx(scalar_sgd(2.0, 0.25), SGD_TOLERANCE)
+        assert e1(next.model.parameters[0].payload, 1).approx(scalar_sgd(-3.0, -1.0), SGD_TOLERANCE)
+        assert e1(next.model.parameters[1].payload, 0).approx(scalar_sgd(4.0, -0.5), SGD_TOLERANCE)
+        let optimize.Sgd restored ← optimize.deserialize(optimize.serialize(next.state))
+        assert optimize.sgd_equal(next.state, restored)
+        assert restored.step ≡ 10
+        assert restored.states[0].generation ≡ 11
+        assert restored.states[1].generation ≡ 11
+        assert_batch_input_unchanged(model, initial, original_wire, 1)
+    }
+    catch err {
+        assert false panic err.message
+    }
+}
+
+test "SGD batch counter wire reads legacy checkpoints and rejects malformed counters" {
+    let optimize.Sgd legacy ← optimize.deserialize("optimizer/sgd/1.0.0/0") ⊥ batch_state()
+    assert optimize.sgd_equal(legacy, optimize.empty_sgd())
+    assert deserialize_detail("optimizer/sgd/2.0.0/0/-1") ≡ "malformed optimizer step count in wire"
+    assert deserialize_detail("optimizer/sgd/2.0.0/0/9223372036854775808") ≡ "malformed optimizer step count in wire"
+    assert deserialize_detail("optimizer/sgd/2.0.0/0") ≡ "malformed optimizer wire header"
 }
 
 test "optimize.step rejects truncated or non-finite gradient payloads" {

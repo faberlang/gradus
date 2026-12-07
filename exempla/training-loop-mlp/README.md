@@ -17,17 +17,17 @@ CPU/FMIR oracle).
 | 75 | 0.003946774009502 |
 | 99 | 0.000734957421819 |
 
-These live pins are distinct from the historical PML4-U6 `src/mlp.proba` trajectory documented below. The 100-step loop runs through the generic list-driven optimizer step (`optimize.sgd_step`) over the 4×4 fixture.
+These live pins are distinct from the historical PML4-U6 `src/mlp.proba` trajectory documented below. The 100-step loop runs through the generic record-in/record-out optimizer step (`optimize.sgd_step`) over the 4×4 fixture.
 
 ## What the loop composes (the U6 residual from PML4-U5)
 
 | Step | Surface |
 | --- | --- |
-| Schedule → optimizer-state binding | `schedule.scheduled_rate` feeds `optimize.construct`'s `rate` each step — the accepted constant lr 0.1 is the schedule `Schedule(0.1, 0, 1, 0.1)` (vertex == end) |
+| Schedule → optimizer-state binding | `schedule.scheduled_rate` feeds `optimize.sgd_step` and `optimize.step_model` each step — the accepted constant lr 0.1 is the schedule `Schedule(0.1, 0, 1, 0.1)` (vertex == end) |
 | Shared-layer training path | `mlp.forward_mlp_loss` (loss) + the compiler-generated companion `forward_mlp_loss_backward` (gradients) |
 | One forward for both paths | the typed shared `mlp.forward_mlp` IS the forward: `forward_mlp_loss` composes it for training, and every per-step agreement check recomputes the loss from that same typed forward over the same inputs — one definition, and it prints `agree` = true after the loop |
 | Per-parameter gradients | `gradient.construct` records (U2): identity + generation = the parameter version at the backward |
-| Optimizer steps | Tensor SGD: `optimize.sgd_step` generic list form over the 4×4 fixture. Parameter/checkpoint: `optimize.step` (U3) fresh-gradient rules, fail-closed; `parameter.mutate` bumps version |
+| Optimizer steps | Tensor SGD: `optimize.sgd_step` replaces the carried model record. Parameter/checkpoint: `optimize.step_model` validates every slot, then advances the model and optimizer together |
 | Per-step metric log | `metrics.metric` (U5): `loss` = the loss (the accepted trajectory); `accuracy` = the documented regression-match rate (`|pred − target| ≤ 0.1` over the 16 output elements), read from the typed shared forward `mlp.forward_mlp` over the current tensor values — the same definition `forward_mlp_loss` composes |
 | Checkpoint in/out | `checkpoint.construct_checkpoint` (U5): whole-optimizer state wire (U3 `serialize`) + RNG state + epoch/step; `serialize_checkpoint` → `deserialize_checkpoint` is the resume round-trip (`checkpoint_equal`) |
 
@@ -52,7 +52,7 @@ Convergence ratio `final/initial = 0.01137 < 0.1` (the accepted gate).
 
 The library-backed composition **executes** on the FMIR stepper.
 Library-to-library calls resolve (radix `43c0102ba`). The tensor SGD
-update is `optimize.sgd_step` in generic list form over the 4×4 fixture. The executable checks the six live pins above; the historical PML4-U6 trajectory remains a separate proba target.
+update is `optimize.sgd_step` over the 4×4 tensor record. The executable checks the six live pins above; the historical PML4-U6 trajectory remains a separate proba target.
 
 Run: `faber run src/main.fab` from this package (or
 `faber run gradus/exempla/training-loop-mlp/src/main.fab` from the

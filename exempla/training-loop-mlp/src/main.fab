@@ -31,6 +31,8 @@ fn fail(string reason) {
     process.exit_process(1)
 }
 
+type Model = record<w1: tf32[4, 4], b1: tf32[4, 4], w2: tf32[4, 4], b2: tf32[4, 4]>
+
 fn relative_error(f64 observed, f64 expected) → f64 {
     mut f64 difference ← observed - expected
     if difference ≺ 0.0 {
@@ -110,13 +112,23 @@ fn build_gradient(string name, int version, tensor.NumericBlock value) → gradi
     }
 }
 
-fn optimizer_step(optimize.SgdState s, parameter.Parameter p, gradient.Gradient g) → optimize.StepResult {
+fn build_registry(list<parameter.Parameter> parameters) → parameter.Registry {
     do {
-        return optimize.step(s, p, g)
+        return parameter.from_parameters(parameters)
     }
     catch err {
-        fail("optimizer_step " + s.name + ": " + err.message)
-        return optimize.default_step()
+        fail("build_registry: " + err.message)
+        return parameter.empty_registry()
+    }
+}
+
+fn optimizer_step(optimize.SgdUpdate state, gradient.Gradients grads, f32 rate) → optimize.SgdUpdate {
+    do {
+        return optimize.step_model(state, grads, rate)
+    }
+    catch err {
+        fail("optimizer_step: " + err.message)
+        return state
     }
 }
 
@@ -198,7 +210,7 @@ fn restore_sgd(string wire) → optimize.Sgd {
 # slot fails the run instead of passing a slot-count-only check.
 fn find_slot(optimize.Sgd restored, optimize.SgdState saved) → optimize.SgdState {
     do {
-        return restored.find(saved.owner, saved.name)
+        return optimize.find(restored, saved.owner, saved.name)
     }
     catch err {
         fail("checkpoint slot §: §"(saved.name, err.message))
@@ -275,22 +287,15 @@ main {
     let list<f32> data_bias1 ← initial.tensors[1].data
     let list<f32> data_weight2 ← initial.tensors[2].data
     let list<f32> data_bias2 ← initial.tensors[3].data
-    mut tensor<f32, [4, 4]> w1 ← data_weight1 ↦ tensor<f32, [4, 4]>
-    mut tensor<f32, [4, 4]> b1 ← data_bias1 ↦ tensor<f32, [4, 4]>
-    mut tensor<f32, [4, 4]> w2 ← data_weight2 ↦ tensor<f32, [4, 4]>
-    mut tensor<f32, [4, 4]> b2 ← data_bias2 ↦ tensor<f32, [4, 4]>
+    mut Model weights ← {
+        w1 = data_weight1 ↦ tf32[4, 4], b1 = data_bias1 ↦ tf32[4, 4],
+        w2 = data_weight2 ↦ tf32[4, 4], b2 = data_bias2 ↦ tf32[4, 4]
+    }
     let list<f32> target_data ← [(1.0 ↦ f32), (1.0 ↦ f32), (1.0 ↦ f32), (1.0 ↦ f32),
                                 (1.0 ↦ f32), (1.0 ↦ f32), (1.0 ↦ f32), (1.0 ↦ f32),
                                 (1.0 ↦ f32), (1.0 ↦ f32), (1.0 ↦ f32), (1.0 ↦ f32),
                                 (1.0 ↦ f32), (1.0 ↦ f32), (1.0 ↦ f32), (1.0 ↦ f32)]
     let tensor<f32, [4, 4]> target ← target_data ↦ tensor<f32, [4, 4]>
-
-    # Parameter versions advance with optimizer.step while tensor values move
-    # through optimize.sgd_step, so both paths remain observable.
-    mut parameter.Parameter p_w1 ← build_parameter("w1", data_weight1)
-    mut parameter.Parameter p_b1 ← build_parameter("b1", data_bias1)
-    mut parameter.Parameter p_w2 ← build_parameter("w2", data_weight2)
-    mut parameter.Parameter p_b2 ← build_parameter("b2", data_bias2)
 
     let schedule.Schedule lr_schedule ← build_schedule()
     let f32 upstream ← 1.0
@@ -298,64 +303,57 @@ main {
     mut list<f32> loss_trace ← empty
     mut bool agree ← true
 
-    mut optimize.StepResult r_w1 ← optimize.default_step()
-    mut optimize.StepResult r_b1 ← optimize.default_step()
-    mut optimize.StepResult r_w2 ← optimize.default_step()
-    mut optimize.StepResult r_b2 ← optimize.default_step()
-
-    mut optimize.SgdState s_w1 ← build_state("w1", p_w1.version(), scheduled_rate(lr_schedule, 0))
-    mut optimize.SgdState s_b1 ← build_state("b1", p_b1.version(), scheduled_rate(lr_schedule, 0))
-    mut optimize.SgdState s_w2 ← build_state("w2", p_w2.version(), scheduled_rate(lr_schedule, 0))
-    mut optimize.SgdState s_b2 ← build_state("b2", p_b2.version(), scheduled_rate(lr_schedule, 0))
+    # The typed path carries weights directly; the versioned path exercises
+    # the checked collection update and its checkpoint wire.
+    let parameter.Registry registry ← build_registry([
+        build_parameter("w1", data_weight1), build_parameter("b1", data_bias1),
+        build_parameter("w2", data_weight2), build_parameter("b2", data_bias2)
+    ])
+    let f32 initial_rate ← scheduled_rate(lr_schedule, 0)
+    mut optimize.SgdUpdate checked ← {model = registry, state = build_sgd(
+        build_state("w1", registry.parameters[0].version(), initial_rate),
+        build_state("b1", registry.parameters[1].version(), initial_rate),
+        build_state("w2", registry.parameters[2].version(), initial_rate),
+        build_state("b2", registry.parameters[3].version(), initial_rate)
+    )}
 
     # --- training steps --------------
 
     for exclusive steps let step {
-        let f32 loss ← mlp.forward_mlp_loss(input, w1, b1, w2, b2, target)
+        let f32 loss ← mlp.forward_mlp_loss(input, weights.w1, weights.b1, weights.w2, weights.b2, target)
         loss_trace.append(loss)
 
         # Agreement proof: recompute the loss from the shared typed forward over
         # the same inputs. Same op tree, same stepper → bit-equal.
-        let tensor<f32, [4, 4]> out ← mlp.forward_mlp(input, w1, b1, w2, b2)
+        let tensor<f32, [4, 4]> out ← mlp.forward_mlp(input, weights.w1, weights.b1, weights.w2, weights.b2)
         let f32 check ← ((out - target) ⊙ (out - target)).mean()
         if check ≢ loss {
             agree ← false
         }
 
         let f32 lr_k ← scheduled_rate(lr_schedule, step)
-        s_w1.rate ← lr_k
-        s_b1.rate ← lr_k
-        s_w2.rate ← lr_k
-        s_b2.rate ← lr_k
-
-        let _ grads ← mlp.forward_mlp_loss_backward(input, w1, b1, w2, b2,
-                                                         target, mlp.nil(), upstream)
+        let _ grads ← mlp.forward_mlp_loss_backward(input, weights.w1, weights.b1, weights.w2, weights.b2,
+                                                     target, mlp.nil(), upstream)
         let [?, gw1, gb1, gw2, gb2, ?] ← grads
 
-        let list<tensor<f32, [4, 4]>> updated ← optimize.sgd_step(
-            [w1, b1, w2, b2], [gw1, gb1, gw2, gb2], lr_k)
-        w1 ← updated[0]
-        b1 ← updated[1]
-        w2 ← updated[2]
-        b2 ← updated[3]
+        let gradient.Gradients grad_bundle ← gradient.construct_gradients([
+            build_gradient("w1", checked.model.parameters[0].version(), stage_tensor(gw1 ↦ list<f32>, [4, 4])),
+            build_gradient("b1", checked.model.parameters[1].version(), stage_tensor(gb1 ↦ list<f32>, [4, 4])),
+            build_gradient("w2", checked.model.parameters[2].version(), stage_tensor(gw2 ↦ list<f32>, [4, 4])),
+            build_gradient("b2", checked.model.parameters[3].version(), stage_tensor(gb2 ↦ list<f32>, [4, 4]))
+        ])
+        checked ← optimizer_step(checked, grad_bundle, lr_k)
 
-        let gradient.Gradient g_w1 ← build_gradient("w1", p_w1.version(), stage_tensor(gw1 ↦ list<f32>, [4, 4]))
-        let gradient.Gradient g_b1 ← build_gradient("b1", p_b1.version(), stage_tensor(gb1 ↦ list<f32>, [4, 4]))
-        let gradient.Gradient g_w2 ← build_gradient("w2", p_w2.version(), stage_tensor(gw2 ↦ list<f32>, [4, 4]))
-        let gradient.Gradient g_b2 ← build_gradient("b2", p_b2.version(), stage_tensor(gb2 ↦ list<f32>, [4, 4]))
-
-        r_w1 ← optimizer_step(s_w1, p_w1, g_w1)
-        r_b1 ← optimizer_step(s_b1, p_b1, g_b1)
-        r_w2 ← optimizer_step(s_w2, p_w2, g_w2)
-        r_b2 ← optimizer_step(s_b2, p_b2, g_b2)
-        p_w1 ← r_w1.fresh
-        p_b1 ← r_b1.fresh
-        p_w2 ← r_w2.fresh
-        p_b2 ← r_b2.fresh
-        s_w1 ← r_w1.state
-        s_b1 ← r_b1.state
-        s_w2 ← r_w2.state
-        s_b2 ← r_b2.state
+        # Compare one field with the fused kernel used by the Metal benchmark.
+        let tf32[4, 4] kernel_w1 ← optimize.axpy(weights.w1, gw1, lr_k)
+        weights ← optimize.sgd_step(weights, {w1 = gw1, b1 = gb1, w2 = gw2, b2 = gb2}, lr_k)
+        for exclusive 4 let row {
+            for exclusive 4 let col {
+                if not weights.w1[[row, col]].approx(kernel_w1[[row, col]], 0.000001 ∷ f32) {
+                    fail("record SGD diverged from the fused optimizer kernel")
+                }
+            }
+        }
 
         let metrics.Metric metric ← build_metric(loss, match_rate(out, target))
         print metric.loss
@@ -369,20 +367,20 @@ main {
 
     # --- checkpoint round-trip --------
 
-    let optimize.Sgd sgd ← build_sgd(s_w1, s_b1, s_w2, s_b2)
+    let optimize.Sgd sgd ← checked.state
     let checkpoint.Checkpoint saved_checkpoint ← build_checkpoint(0, steps, initial.seed, optimize.serialize(sgd))
     let string wire ← checkpoint.serialize_checkpoint(saved_checkpoint)
     let checkpoint.Checkpoint restored ← restore_checkpoint(wire)
     let optimize.Sgd restored_sgd ← restore_sgd(restored.state_wire)
-    if restored_sgd.count() ≢ 4 {
+    if optimize.count(restored_sgd) ≢ 4 {
         fail("checkpoint optimizer state lost slots")
     }
     # The saved slots advanced with the training loop; their decoded copies
     # must match field-wise (identity, version, generation, step, rate).
-    if s_w1.step ≢ steps {
+    if sgd.step ≢ steps or restored_sgd.step ≢ steps or sgd.states[0].step ≢ steps {
         fail("checkpoint optimizer state lost steps")
     }
-    check_decoded_slots(restored_sgd, s_w1, s_b1, s_w2, s_b2)
+    check_decoded_slots(restored_sgd, sgd.states[0], sgd.states[1], sgd.states[2], sgd.states[3])
     if saved_checkpoint ≢ restored {
         fail("checkpoint round-trip mismatch")
     }
