@@ -1,0 +1,281 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic RMSNorm forward/backward device kernels (split-K and direct),
+# admitted on Cranelift CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:rmsnorm_bwd" let rn
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# Forward:
+#   rinv[t] = 1 / sqrt(mean_j(x[t, j]^2) + eps)
+#   y[t, j] = x[t, j] * rinv[t] * g[j]
+#
+# Backward given upstream `dy[t, j]`:
+#   coef[t] = rinv[t]^3 * mean_j(dy[t, j] * g[j] * x[t, j])
+#   dx[t, j] = dy[t, j] * g[j] * rinv[t] - x[t, j] * coef[t]
+#   dg[j]    = sum_t (dy[t, j] * x[t, j] * rinv[t])
+
+# Single-pass forward reciprocal RMS per row for small/medium feature widths `D`.
+@ public
+kernel rmsnorm_fwd_rinv<size T, size D>(tensor<f32, [T, D]> x, mut tensor<f32, [T]> rinv, f32 eps) → void {
+    let f32 dim_f ← D ↦ f32
+
+    for from rinv at [t] thread lane {
+        mut f32 ss ← 0.0 ∷ f32
+
+        for exclusive D let j {
+            let f32 xv ← x[[t, j]]
+            ss ← ss + xv * xv
+        }
+
+        rinv[[t]] ← 1.0 ∷ f32 / (ss / dim_f + eps).sqrt()
+    }
+}
+
+# Applies precomputed `rinv[t]` and weight `g[j]` to `x[t, j]`.
+@ public
+kernel rmsnorm_apply<size T, size D>(tensor<f32, [T, D]> x, tensor<f32, [D]> g, tensor<f32, [T]> rinv, mut tensor<f32, [T, D]> y) → void {
+    for from y at [t, j] thread lane {
+        y[[t, j]] ← x[[t, j]] * rinv[[t]] * g[[j]]
+    }
+}
+
+# Split-K backward phase 1 over features `D`: lane `[t, p]` accumulates strided
+# `sum(x^2)` into `pss[t, p]` and `sum(dy * g * x)` into `pdt[t, p]`.
+@ public
+kernel rmsnorm_bwd_row_part<size T, size D, size P>(tensor<f32, [T, P]> dom, tensor<f32, [T, D]> x, tensor<f32, [T, D]> dy, tensor<f32, [D]> g, mut tensor<f32, [T, P]> pss, mut tensor<f32, [T, P]> pdt) → void {
+    let i32 d_i ← D ↦ i32 ⊥ 0
+    let i32 p_i ← P ↦ i32 ⊥ 1
+
+    for from dom at [t, p] thread lane {
+        mut f32 ss ← 0.0 ∷ f32
+        mut f32 dt ← 0.0 ∷ f32
+
+        if p_i ≻ 0 and d_i ≻ 0 {
+            let i32 steps ← (d_i + p_i - 1) / p_i
+
+            for exclusive steps let step_idx {
+                let i32 j ← p + step_idx * p_i
+
+                if j ≽ 0 and j ≺ D {
+                    let f32 xv ← x[[t, j]]
+                    ss ← ss + xv * xv
+                    dt ← dt + dy[[t, j]] * g[[j]] * xv
+                }
+            }
+        }
+
+        pss[[t, p]] ← ss
+        pdt[[t, p]] ← dt
+    }
+}
+
+# Split-K backward phase 2: combines `P` partial sums into `rinv[t]` and
+# `coef[t] = r^3 * dt / dim_f`.
+@ public
+kernel rmsnorm_bwd_row_fin<size T, size P>(tensor<f32, [T]> dom, tensor<f32, [T, P]> pss, tensor<f32, [T, P]> pdt, mut tensor<f32, [T]> rinv, mut tensor<f32, [T]> coef, f32 dim_f, f32 eps) → void {
+    for from dom at [t] thread lane {
+        mut f32 ss ← 0.0 ∷ f32
+        mut f32 dt ← 0.0 ∷ f32
+
+        for exclusive P let p {
+            ss ← ss + pss[[t, p]]
+            dt ← dt + pdt[[t, p]]
+        }
+
+        let f32 r ← 1.0 ∷ f32 / (ss / dim_f + eps).sqrt()
+        rinv[[t]] ← r
+        coef[[t]] ← r * r * r * dt / dim_f
+    }
+}
+
+# Single-pass backward `coef[t]` given precomputed `rinv[t]` for small/medium `D`.
+@ public
+kernel rmsnorm_bwd_coef<size T, size D>(tensor<f32, [T, D]> x, tensor<f32, [T, D]> dy, tensor<f32, [D]> g, tensor<f32, [T]> rinv, mut tensor<f32, [T]> coef) → void {
+    let f32 dim_f ← D ↦ f32
+
+    for from coef at [t] thread lane {
+        mut f32 dot ← 0.0 ∷ f32
+
+        for exclusive D let j {
+            dot ← dot + dy[[t, j]] * g[[j]] * x[[t, j]]
+        }
+
+        let f32 r ← rinv[[t]]
+        coef[[t]] ← r * r * r * dot / dim_f
+    }
+}
+
+# Elementwise input gradient `dx[t, j] = dy[t, j] * g[j] * rinv[t] - x[t, j] * coef[t]`.
+@ public
+kernel rmsnorm_bwd_dx<size T, size D>(tensor<f32, [T, D]> x, tensor<f32, [T, D]> dy, tensor<f32, [D]> g, tensor<f32, [T]> rinv, tensor<f32, [T]> coef, mut tensor<f32, [T, D]> dx) → void {
+    for from x at [t, j] thread lane let xv {
+        dx[[t, j]] ← dy[[t, j]] * g[[j]] * rinv[[t]] - xv * coef[[t]]
+    }
+}
+
+# Split-T weight-gradient phase 1: lane `[q, j]` reduces a contiguous slice of
+# rows `t in [q * chunk, (q + 1) * chunk)` into `part[q, j]`.
+@ public
+kernel rmsnorm_bwd_dg_part<size T, size D, size Q>(tensor<f32, [Q, D]> dom, tensor<f32, [T, D]> x, tensor<f32, [T, D]> dy, tensor<f32, [T]> rinv, mut tensor<f32, [Q, D]> part) → void {
+    let i32 t_i ← T ↦ i32 ⊥ 0
+    let i32 q_i ← Q ↦ i32 ⊥ 1
+
+    for from dom at [q, j] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        if q_i ≻ 0 and t_i ≻ 0 {
+            let i32 chunk ← (t_i + q_i - 1) / q_i
+            let i32 base ← q * chunk
+
+            for exclusive chunk let k {
+                let i32 t ← base + k
+
+                if t ≽ 0 and t ≺ T {
+                    acc ← acc + dy[[t, j]] * x[[t, j]] * rinv[[t]]
+                }
+            }
+        }
+
+        part[[q, j]] ← acc
+    }
+}
+
+# Split-T weight-gradient phase 2: reduces `Q` partials into `dg[j]`.
+@ public
+kernel rmsnorm_bwd_dg_fin<size D, size Q>(tensor<f32, [D]> dom, tensor<f32, [Q, D]> part, mut tensor<f32, [D]> dg) → void {
+    for from dom at [j] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive Q let q {
+            acc ← acc + part[[q, j]]
+        }
+
+        dg[[j]] ← acc
+    }
+}
+
+# Single-pass weight gradient `dg[j] = sum_t dy[t, j] * x[t, j] * rinv[t]` for small `T`.
+@ public
+kernel rmsnorm_bwd_dg<size T, size D>(tensor<f32, [T, D]> x, tensor<f32, [T, D]> dy, tensor<f32, [T]> rinv, mut tensor<f32, [D]> dg) → void {
+    for from dg at [j] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        for exclusive T let t {
+            acc ← acc + dy[[t, j]] * x[[t, j]] * rinv[[t]]
+        }
+
+        dg[[j]] ← acc
+    }
+}
+
++++ faber test
+import from "gradus:rmsnorm_bwd" let rn
+
+fn close(f64 a, f64 b, f64 tol) → bool {
+    return (a - b).abs() ≼ tol
+}
+
+fn ref_loss(tensor<f32, [7, 11]> x, tensor<f32, [11]> g, tensor<f32, [7, 11]> dy, f64 eps) → f64 {
+    mut f64 total ← 0.0
+
+    for exclusive 7 let t {
+        mut f64 ss ← 0.0
+
+        for exclusive 11 let j {
+            let f64 xv ← x[[t, j]] ↦ f64
+            ss ← ss + xv * xv
+        }
+
+        let f64 r ← 1.0 / (ss / 11.0 + eps).sqrt()
+
+        for exclusive 11 let j {
+            total ← total + (x[[t, j]] ↦ f64) * r * (g[[j]] ↦ f64) * (dy[[t, j]] ↦ f64)
+        }
+    }
+
+    return total
+}
+
+test "rmsnorm_bwd split-K and direct paths match f64 oracle and finite differences on non-divisible shapes" {
+    # T = 7 (not divisible by Q = 3), D = 11 (not divisible by P = 4).
+    mut tensor<f32, [7, 11]> x ← tf32[7, 11] {}
+    mut tensor<f32, [11]> g ← tf32[11] {}
+    mut tensor<f32, [7, 11]> dy ← tf32[7, 11] {}
+
+    for exclusive 11 let j {
+        g[[j]] ← 1.0 ∷ f32 + (((j * 5 + 2) % 7 - 3) ↦ f32) * 0.0625 ∷ f32
+    }
+
+    for exclusive 7 let t {
+        for exclusive 11 let j {
+            x[[t, j]] ← (((t * 7 + j * 3 + 1) % 13 - 6) ↦ f32) * 0.25 ∷ f32
+            dy[[t, j]] ← (((t * 5 + j * 11 + 3) % 9 - 4) ↦ f32) * 0.125 ∷ f32
+        }
+    }
+
+    let f32 eps ← 1.0e-5 ∷ f32
+    let tensor<f32, [7, 4]> pdom ← tf32[7, 4] {}
+    let tensor<f32, [7]> rdom ← tf32[7] {}
+    let tensor<f32, [3, 11]> qdom ← tf32[3, 11] {}
+    let tensor<f32, [11]> ddom ← tf32[11] {}
+    mut tensor<f32, [7, 4]> pss ← tf32[7, 4] {}
+    mut tensor<f32, [7, 4]> pdt ← tf32[7, 4] {}
+    mut tensor<f32, [7]> rinv ← tf32[7] {}
+    mut tensor<f32, [7]> coef ← tf32[7] {}
+    mut tensor<f32, [7, 11]> dx ← tf32[7, 11] {}
+    mut tensor<f32, [3, 11]> part ← tf32[3, 11] {}
+    mut tensor<f32, [11]> dg ← tf32[11] {}
+
+    rn.rmsnorm_bwd_row_part(pdom, x, dy, g, mut pss, mut pdt)
+    rn.rmsnorm_bwd_row_fin(rdom, pss, pdt, mut rinv, mut coef, 11.0 ∷ f32, eps)
+    rn.rmsnorm_bwd_dx(x, dy, g, rinv, coef, mut dx)
+    rn.rmsnorm_bwd_dg_part(qdom, x, dy, rinv, mut part)
+    rn.rmsnorm_bwd_dg_fin(ddom, part, mut dg)
+
+    # Compare against direct single-pass forward + backward kernels.
+    mut tensor<f32, [7]> rinv_dir ← tf32[7] {}
+    mut tensor<f32, [7, 11]> y_dir ← tf32[7, 11] {}
+    mut tensor<f32, [7]> coef_dir ← tf32[7] {}
+    mut tensor<f32, [7, 11]> dx_dir ← tf32[7, 11] {}
+    mut tensor<f32, [11]> dg_dir ← tf32[11] {}
+
+    rn.rmsnorm_fwd_rinv(x, mut rinv_dir, eps)
+    rn.rmsnorm_apply(x, g, rinv_dir, mut y_dir)
+    rn.rmsnorm_bwd_coef(x, dy, g, rinv_dir, mut coef_dir)
+    rn.rmsnorm_bwd_dx(x, dy, g, rinv_dir, coef_dir, mut dx_dir)
+    rn.rmsnorm_bwd_dg(x, dy, rinv_dir, mut dg_dir)
+
+    for exclusive 7 let t {
+        assert close(rinv[[t]] ↦ f64, rinv_dir[[t]] ↦ f64, 1.0e-5)
+
+        for exclusive 11 let j {
+            assert close(dx[[t, j]] ↦ f64, dx_dir[[t, j]] ↦ f64, 1.0e-5)
+        }
+    }
+
+    for exclusive 11 let j {
+        assert close(dg[[j]] ↦ f64, dg_dir[[j]] ↦ f64, 1.0e-5)
+    }
+
+    # Finite-difference check on dx[3, 5] and dg[5].
+    let f32 h ← 1.0e-3 ∷ f32
+    let f64 inv2h ← 1.0 / (2.0 * (h ↦ f64))
+    let f32 orig_x ← x[[3, 5]]
+    x[[3, 5]] ← orig_x + h
+    let f64 lp_x ← ref_loss(x, g, dy, 1.0e-5)
+    x[[3, 5]] ← orig_x - h
+    let f64 lm_x ← ref_loss(x, g, dy, 1.0e-5)
+    x[[3, 5]] ← orig_x
+    assert close(dx[[3, 5]] ↦ f64, (lp_x - lm_x) * inv2h, 5.0e-4)
+
+    let f32 orig_g ← g[[5]]
+    g[[5]] ← orig_g + h
+    let f64 lp_g ← ref_loss(x, g, dy, 1.0e-5)
+    g[[5]] ← orig_g - h
+    let f64 lm_g ← ref_loss(x, g, dy, 1.0e-5)
+    g[[5]] ← orig_g
+    assert close(dg[[5]] ↦ f64, (lp_g - lm_g) * inv2h, 5.0e-4)
+}

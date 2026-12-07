@@ -1,0 +1,153 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic 2D row-softmax forward and split-K backward kernels,
+# admitted on Cranelift CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:softmax_bwd" let sm
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# Given `y = softmax(x)` along the last axis and upstream gradient `dy`:
+#   dot[r]    = sum_c dy[r, c] * y[r, c]
+#   dx[r, c]  = y[r, c] * (dy[r, c] - dot[r])
+
+# Row-wise softmax along axis 1.
+@ public
+kernel softmax_forward_2d<size R, size C>(tensor<f32, [R, C]> x, mut tensor<f32, [R, C]> y) → void {
+    y ⇇ x.softmax()
+}
+
+# Split-K dot-product phase 1: lane `[r, p]` reduces strided columns
+# `c = p, p + P, ... < C` of `dy[r, c] * y[r, c]`.
+@ public
+kernel softmax_dot_part<size R, size C, size P>(tensor<f32, [R, P]> dom, tensor<f32, [R, C]> y, tensor<f32, [R, C]> dy, mut tensor<f32, [R, P]> part) → void {
+    let i32 c_i ← C ↦ i32 ⊥ 0
+    let i32 p_i ← P ↦ i32 ⊥ 1
+
+    for from dom at [r, p] thread lane {
+        mut f32 acc ← 0.0 ∷ f32
+
+        if p_i ≻ 0 and c_i ≻ 0 {
+            let i32 steps ← (c_i + p_i - 1) / p_i
+
+            for exclusive steps let step_idx {
+                let i32 c ← p + step_idx * p_i
+
+                if c ≽ 0 and c ≺ C {
+                    acc ← acc + dy[[r, c]] * y[[r, c]]
+                }
+            }
+        }
+
+        part[[r, p]] ← acc
+    }
+}
+
+# Split-K dot-product phase 2: sums `P` partials per row into `dots[r]`.
+@ public
+kernel softmax_dot_fin<size R, size P>(tensor<f32, [R, P]> part, mut tensor<f32, [R]> dots) → void {
+    for from dots at [r] thread lane {
+        mut f32 dot ← 0.0 ∷ f32
+
+        for exclusive P let p {
+            dot ← dot + part[[r, p]]
+        }
+
+        dots[[r]] ← dot
+    }
+}
+
+# Elementwise softmax Jacobian-vector product `dx[r, c] = y[r, c] * (dy[r, c] - dots[r])`.
+@ public
+kernel softmax_bwd_dx<size R, size C>(tensor<f32, [R, C]> y, tensor<f32, [R, C]> dy, tensor<f32, [R]> dots, mut tensor<f32, [R, C]> dx) → void {
+    for from y at [r, c] thread lane let yv {
+        dx[[r, c]] ← yv * (dy[[r, c]] - dots[[r]])
+    }
+}
+
++++ faber test
+import from "gradus:softmax_bwd" let sm
+
+fn close(f64 a, f64 b, f64 tol) → bool {
+    return (a - b).abs() ≼ tol
+}
+
+fn ref_loss(tensor<f32, [3, 11]> x, tensor<f32, [3, 11]> dy) → f64 {
+    mut f64 total ← 0.0
+
+    for exclusive 3 let r {
+        mut f64 m ← x[[r, 0]] ↦ f64
+
+        for exclusive 11 let c {
+            let f64 v ← x[[r, c]] ↦ f64
+
+            if v ≻ m {
+                m ← v
+            }
+        }
+
+        mut f64 s ← 0.0
+
+        for exclusive 11 let c {
+            s ← s + ((x[[r, c]] ↦ f64) - m).exp()
+        }
+
+        for exclusive 11 let c {
+            let f64 y ← ((x[[r, c]] ↦ f64) - m).exp() / s
+            total ← total + y * (dy[[r, c]] ↦ f64)
+        }
+    }
+
+    return total
+}
+
+test "softmax_bwd matches f64 oracle and central finite differences with non-divisible P" {
+    # C = 11, P = 4 (non-divisible) and P = 16 (P > C).
+    mut tensor<f32, [3, 11]> x ← tf32[3, 11] {}
+    mut tensor<f32, [3, 11]> dy ← tf32[3, 11] {}
+
+    for exclusive 3 let r {
+        for exclusive 11 let c {
+            x[[r, c]] ← (((r * 7 + c * 5 + 1) % 13 - 6) ↦ f32) * 0.25 ∷ f32
+            dy[[r, c]] ← (((r * 5 + c * 3 + 2) % 9 - 4) ↦ f32) * 0.125 ∷ f32
+        }
+    }
+
+    mut tensor<f32, [3, 11]> y ← tf32[3, 11] {}
+    let tensor<f32, [3, 4]> pdom4 ← tf32[3, 4] {}
+    mut tensor<f32, [3, 4]> part4 ← tf32[3, 4] {}
+    mut tensor<f32, [3]> dots4 ← tf32[3] {}
+    mut tensor<f32, [3, 11]> dx4 ← tf32[3, 11] {}
+
+    sm.softmax_forward_2d(x, mut y)
+    sm.softmax_dot_part(pdom4, y, dy, mut part4)
+    sm.softmax_dot_fin(part4, mut dots4)
+    sm.softmax_bwd_dx(y, dy, dots4, mut dx4)
+
+    # Also check P > C (P = 16).
+    let tensor<f32, [3, 16]> pdom16 ← tf32[3, 16] {}
+    mut tensor<f32, [3, 16]> part16 ← tf32[3, 16] {}
+    mut tensor<f32, [3]> dots16 ← tf32[3] {}
+    mut tensor<f32, [3, 11]> dx16 ← tf32[3, 11] {}
+    sm.softmax_dot_part(pdom16, y, dy, mut part16)
+    sm.softmax_dot_fin(part16, mut dots16)
+    sm.softmax_bwd_dx(y, dy, dots16, mut dx16)
+
+    for exclusive 3 let r {
+        for exclusive 11 let c {
+            assert close(dx4[[r, c]] ↦ f64, dx16[[r, c]] ↦ f64, 1.0e-6)
+        }
+    }
+
+    # Central finite difference on x[1, 4].
+    let f32 h ← 1.0e-3 ∷ f32
+    let f64 inv2h ← 1.0 / (2.0 * (h ↦ f64))
+    let f32 orig ← x[[1, 4]]
+    x[[1, 4]] ← orig + h
+    let f64 lp ← ref_loss(x, dy)
+    x[[1, 4]] ← orig - h
+    let f64 lm ← ref_loss(x, dy)
+    x[[1, 4]] ← orig
+    assert close(dx4[[1, 4]] ↦ f64, (lp - lm) * inv2h, 5.0e-4)
+}

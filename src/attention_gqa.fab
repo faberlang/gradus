@@ -345,6 +345,200 @@ kernel gqa_causal_dk_dv<size G, size Q, size T, size D>(tensor<f32, [G, Q, T, T]
     }
 }
 
+# -------------------------------------------------------------------------
+# Packed-2D causal GQA forward and backward kernels:
+#   qr, dout, dqr : [T, QW]  where QW  = G * Q * hd
+#   kr, v, dkr, dv: [T, KVW] where KVW = G * hd
+#   probs, ds     : [G, Q, T, T]
+# Keeps Q/K/V/O in 2D `[T, C]` matmul layout with zero reshape/transpose passes.
+# -------------------------------------------------------------------------
+
+@ public
+kernel gqa_packed_causal_probs<size G, size Q, size T, size QW, size KVW>(tensor<f32, [T, QW]> qr, tensor<f32, [T, KVW]> kr, i32 hd, f32 scale, mut tensor<f32, [G, Q, T, T]> probs) → void {
+    assert hd ∈ 1 … 512 panic "gqa_packed_causal_probs: invalid head_dim"
+    let i32 q_len ← Q ↦ i32 ⊥ 1
+
+    for from probs at [g, h, i, j] thread lane {
+        if j ≼ i {
+            let i32 qbase ← (g * q_len + h) * hd
+            let i32 kbase ← g * hd
+            mut bool has_val ← false
+            mut f32 m ← 0.0 ∷ f32
+            mut f32 s_ij ← 0.0 ∷ f32
+
+            for inclusive i let c {
+                mut f32 acc ← 0.0 ∷ f32
+
+                for exclusive hd let d {
+                    let i32 qc ← qbase + d
+                    let i32 kc ← kbase + d
+
+                    if qc ≽ 0 and qc ≺ QW and kc ≽ 0 and kc ≺ KVW {
+                        acc ← acc + qr[[i, qc]] * kr[[c, kc]]
+                    }
+                }
+
+                let f32 sc ← acc * scale
+
+                if not has_val or sc ≻ m {
+                    m ← sc
+                    has_val ← true
+                }
+
+                if c ≡ j {
+                    s_ij ← sc
+                }
+            }
+
+            mut f32 total ← 0.0 ∷ f32
+
+            for inclusive i let c {
+                mut f32 acc ← 0.0 ∷ f32
+
+                for exclusive hd let d {
+                    let i32 qc ← qbase + d
+                    let i32 kc ← kbase + d
+
+                    if qc ≽ 0 and qc ≺ QW and kc ≽ 0 and kc ≺ KVW {
+                        acc ← acc + qr[[i, qc]] * kr[[c, kc]]
+                    }
+                }
+
+                total ← total + (acc * scale - m).exp()
+            }
+
+            probs[[g, h, i, j]] ← (s_ij - m).exp() / total
+        }
+        else {
+            probs[[g, h, i, j]] ← 0.0 ∷ f32
+        }
+    }
+}
+
+@ public
+kernel gqa_packed_causal_context<size G, size Q, size T, size QW, size KVW>(tensor<f32, [G, Q, T, T]> probs, tensor<f32, [T, KVW]> v, i32 hd, mut tensor<f32, [T, QW]> out) → void {
+    assert G ∈ 1 … 256 panic "gqa_packed_causal_context: invalid G"
+    assert Q ∈ 1 … 256 panic "gqa_packed_causal_context: invalid Q"
+    assert hd ∈ 1 … 512 panic "gqa_packed_causal_context: invalid head_dim"
+    let i32 q_len ← Q ↦ i32 ⊥ 1
+
+    for from out at [i, c] thread lane {
+        let i32 head ← c / hd
+        let i32 d ← c % hd
+        mut f32 acc ← 0.0 ∷ f32
+
+        if q_len ≻ 0 {
+            let i32 g ← head / q_len
+            let i32 h ← head - g * q_len
+            let i32 vc ← g * hd + d
+
+            if g ≽ 0 and g ≺ G and h ≽ 0 and h ≺ Q and vc ≽ 0 and vc ≺ KVW {
+                for inclusive i let j {
+                    acc ← acc + probs[[g, h, i, j]] * v[[j, vc]]
+                }
+            }
+        }
+
+        out[[i, c]] ← acc
+    }
+}
+
+@ public
+kernel gqa_packed_causal_bwd_ds<size G, size Q, size T, size QW, size KVW>(tensor<f32, [G, Q, T, T]> probs, tensor<f32, [T, QW]> dout, tensor<f32, [T, KVW]> v, i32 hd, mut tensor<f32, [G, Q, T, T]> ds) → void {
+    assert hd ∈ 1 … 512 panic "gqa_packed_causal_bwd_ds: invalid head_dim"
+    let i32 q_len ← Q ↦ i32 ⊥ 1
+
+    for from ds at [g, h, i, j] thread lane {
+        if j ≼ i {
+            let i32 qbase ← (g * q_len + h) * hd
+            let i32 vbase ← g * hd
+            mut f32 dp_ij ← 0.0 ∷ f32
+            mut f32 row_dot ← 0.0 ∷ f32
+
+            for inclusive i let c {
+                mut f32 dp_ic ← 0.0 ∷ f32
+
+                for exclusive hd let d {
+                    let i32 qc ← qbase + d
+                    let i32 vc ← vbase + d
+
+                    if qc ≽ 0 and qc ≺ QW and vc ≽ 0 and vc ≺ KVW {
+                        dp_ic ← dp_ic + dout[[i, qc]] * v[[c, vc]]
+                    }
+                }
+
+                row_dot ← row_dot + dp_ic * probs[[g, h, i, c]]
+
+                if c ≡ j {
+                    dp_ij ← dp_ic
+                }
+            }
+
+            ds[[g, h, i, j]] ← probs[[g, h, i, j]] * (dp_ij - row_dot)
+        }
+        else {
+            ds[[g, h, i, j]] ← 0.0 ∷ f32
+        }
+    }
+}
+
+@ public
+kernel gqa_packed_causal_bwd_dq<size G, size Q, size T, size QW, size KVW>(tensor<f32, [G, Q, T, T]> ds, tensor<f32, [T, KVW]> kr, i32 hd, f32 scale, mut tensor<f32, [T, QW]> dqr) → void {
+    assert G ∈ 1 … 256 panic "gqa_packed_causal_bwd_dq: invalid G"
+    assert Q ∈ 1 … 256 panic "gqa_packed_causal_bwd_dq: invalid Q"
+    assert hd ∈ 1 … 512 panic "gqa_packed_causal_bwd_dq: invalid head_dim"
+    let i32 q_len ← Q ↦ i32 ⊥ 1
+
+    for from dqr at [i, c] thread lane {
+        let i32 head ← c / hd
+        let i32 d ← c % hd
+        mut f32 acc ← 0.0 ∷ f32
+
+        if q_len ≻ 0 {
+            let i32 g ← head / q_len
+            let i32 h ← head - g * q_len
+            let i32 kc ← g * hd + d
+
+            if g ≽ 0 and g ≺ G and h ≽ 0 and h ≺ Q and kc ≽ 0 and kc ≺ KVW {
+                for inclusive i let j {
+                    acc ← acc + ds[[g, h, i, j]] * kr[[j, kc]]
+                }
+            }
+        }
+
+        dqr[[i, c]] ← acc * scale
+    }
+}
+
+@ public
+kernel gqa_packed_causal_bwd_dkv<size G, size Q, size T, size QW, size KVW>(tensor<f32, [G, Q, T, T]> probs, tensor<f32, [G, Q, T, T]> ds, tensor<f32, [T, QW]> qr, tensor<f32, [T, QW]> dout, i32 hd, f32 scale, mut tensor<f32, [T, KVW]> dkr, mut tensor<f32, [T, KVW]> dv) → void {
+    assert hd ∈ 1 … 512 panic "gqa_packed_causal_bwd_dkv: invalid head_dim"
+    let i32 q_len ← Q ↦ i32 ⊥ 1
+
+    for from dkr at [j, c] thread lane {
+        let i32 g ← c / hd
+        let i32 d ← c % hd
+        mut f32 ak ← 0.0 ∷ f32
+        mut f32 av ← 0.0 ∷ f32
+
+        if g ≽ 0 and g ≺ G {
+            for exclusive Q let h {
+                let i32 qc ← (g * q_len + h) * hd + d
+
+                if qc ≽ 0 and qc ≺ QW {
+                    for range j ‥ T let i {
+                        ak ← ak + ds[[g, h, i, j]] * qr[[i, qc]]
+                        av ← av + probs[[g, h, i, j]] * dout[[i, qc]]
+                    }
+                }
+            }
+        }
+
+        dkr[[j, c]] ← ak * scale
+        dv[[j, c]] ← av
+    }
+}
+
 +++ faber test
 # Co-located package tests for attention_gqa.fab. Runs through KIR on CPU and Metal.
 
@@ -606,4 +800,106 @@ test "attention_gqa split softmax handles extreme shifts (+1e8, -3.2e38), -Inf, 
     assert p2[[0, 0, 2, 0]] ≡ 0.0 ∷ f32
     assert p2[[0, 0, 2, 1]] ≡ 0.0 ∷ f32
     assert close(p2[[0, 0, 2, 2]] ↦ f64, 1.0, 1.0e-5)
+}
+
+test "gqa_packed_causal forward and backward match 4D GQA kernels bit-for-bit within f32 tolerance" {
+    # G=2, Q=2, T=5, hd=4 -> QW = 16, KVW = 8
+    mut tensor<f32, [2, 2, 5, 4]> q4 ← tf32[2, 2, 5, 4] {}
+    mut tensor<f32, [2, 5, 4]> k3 ← tf32[2, 5, 4] {}
+    mut tensor<f32, [2, 5, 4]> v3 ← tf32[2, 5, 4] {}
+    mut tensor<f32, [2, 2, 5, 4]> gdo4 ← tf32[2, 2, 5, 4] {}
+    mut tensor<f32, [5, 16]> q2 ← tf32[5, 16] {}
+    mut tensor<f32, [5, 8]> k2 ← tf32[5, 8] {}
+    mut tensor<f32, [5, 8]> v2 ← tf32[5, 8] {}
+    mut tensor<f32, [5, 16]> gdo2 ← tf32[5, 16] {}
+
+    for exclusive 2 let g {
+        for exclusive 2 let h {
+            let int hh ← g * 2 + h
+
+            for exclusive 5 let i {
+                for exclusive 4 let d {
+                    let f32 qv ← (((hh * 7 + i * 5 + d * 3) % 13 ↦ f32) - 6.0 ∷ f32) * 0.25 ∷ f32
+                    let f32 dv ← (((hh * 11 + i * 3 + d * 7) % 11 ↦ f32) - 5.0 ∷ f32) * 0.25 ∷ f32
+                    q4[[g, h, i, d]] ← qv
+                    gdo4[[g, h, i, d]] ← dv
+                    q2[[i, hh * 4 + d]] ← qv
+                    gdo2[[i, hh * 4 + d]] ← dv
+                }
+            }
+        }
+
+        for exclusive 5 let i {
+            for exclusive 4 let d {
+                let f32 kv ← (((g * 7 + i * 3 + d * 5) % 9 ↦ f32) - 4.0 ∷ f32) * 0.25 ∷ f32
+                let f32 vv ← (((g * 3 + i * 9 + d * 11) % 13 ↦ f32) - 6.0 ∷ f32) * 0.25 ∷ f32
+                k3[[g, i, d]] ← kv
+                v3[[g, i, d]] ← vv
+                k2[[i, g * 4 + d]] ← kv
+                v2[[i, g * 4 + d]] ← vv
+            }
+        }
+    }
+
+    let tensor<f32, [2, 2, 5, 4]> pdom ← tf32[2, 2, 5, 4] {}
+    let tensor<f32, [2, 2, 5]> rdom ← tf32[2, 2, 5] {}
+    mut tensor<f32, [2, 2, 5, 5]> s4 ← tf32[2, 2, 5, 5] {}
+    mut tensor<f32, [2, 2, 5, 4]> pmx ← tf32[2, 2, 5, 4] {}
+    mut tensor<f32, [2, 2, 5, 4]> psm ← tf32[2, 2, 5, 4] {}
+    mut tensor<f32, [2, 2, 5]> mx ← tf32[2, 2, 5] {}
+    mut tensor<f32, [2, 2, 5]> sm ← tf32[2, 2, 5] {}
+    mut tensor<f32, [2, 2, 5, 5]> p4 ← tf32[2, 2, 5, 5] {}
+    mut tensor<f32, [2, 2, 5, 4]> o4 ← tf32[2, 2, 5, 4] {}
+    mut tensor<f32, [2, 2, 5, 5]> pb4 ← tf32[2, 2, 5, 5] {}
+    mut tensor<f32, [2, 2, 5, 5]> dp4 ← tf32[2, 2, 5, 5] {}
+    mut tensor<f32, [2, 2, 5, 4]> pdot4 ← tf32[2, 2, 5, 4] {}
+    mut tensor<f32, [2, 2, 5, 5]> ds4 ← tf32[2, 2, 5, 5] {}
+    mut tensor<f32, [2, 2, 5, 4]> dq4 ← tf32[2, 2, 5, 4] {}
+    mut tensor<f32, [2, 5, 4]> dk4 ← tf32[2, 5, 4] {}
+    mut tensor<f32, [2, 5, 4]> dv4 ← tf32[2, 5, 4] {}
+
+    gqa.gqa_causal_scores(q4, k3, mut s4, 0.5 ∷ f32)
+    gqa.gqa_softmax_part(pdom, s4, mut pmx, mut psm)
+    gqa.gqa_softmax_max(rdom, pmx, psm, mut mx)
+    gqa.gqa_softmax_sum(mx, pmx, psm, mut sm)
+    gqa.gqa_causal_probs(s4, mx, sm, mut p4)
+    gqa.gqa_causal_context(p4, v3, mut o4)
+    gqa.gqa_causal_probs_and_dp(s4, mx, sm, gdo4, v3, mut pb4, mut dp4)
+    gqa.gqa_dot_part(pdom, pb4, dp4, mut pdot4)
+    gqa.gqa_causal_ds(pb4, dp4, pdot4, mut ds4)
+    gqa.gqa_causal_dq(ds4, k3, mut dq4, 0.5 ∷ f32)
+    gqa.gqa_causal_dk_dv(pb4, ds4, q4, gdo4, mut dk4, mut dv4, 0.5 ∷ f32)
+
+    mut tensor<f32, [2, 2, 5, 5]> p2 ← tf32[2, 2, 5, 5] {}
+    mut tensor<f32, [5, 16]> o2 ← tf32[5, 16] {}
+    mut tensor<f32, [2, 2, 5, 5]> ds2 ← tf32[2, 2, 5, 5] {}
+    mut tensor<f32, [5, 16]> dq2 ← tf32[5, 16] {}
+    mut tensor<f32, [5, 8]> dk2 ← tf32[5, 8] {}
+    mut tensor<f32, [5, 8]> dv2 ← tf32[5, 8] {}
+
+    gqa.gqa_packed_causal_probs(q2, k2, 4, 0.5 ∷ f32, mut p2)
+    gqa.gqa_packed_causal_context(p2, v2, 4, mut o2)
+    gqa.gqa_packed_causal_bwd_ds(p2, gdo2, v2, 4, mut ds2)
+    gqa.gqa_packed_causal_bwd_dq(ds2, k2, 4, 0.5 ∷ f32, mut dq2)
+    gqa.gqa_packed_causal_bwd_dkv(p2, ds2, q2, gdo2, 4, 0.5 ∷ f32, mut dk2, mut dv2)
+
+    for exclusive 2 let g {
+        for exclusive 2 let h {
+            let int hh ← g * 2 + h
+
+            for exclusive 5 let i {
+                for exclusive 4 let d {
+                    assert close(o2[[i, hh * 4 + d]] ↦ f64, o4[[g, h, i, d]] ↦ f64, 1.0e-5)
+                    assert close(dq2[[i, hh * 4 + d]] ↦ f64, dq4[[g, h, i, d]] ↦ f64, 1.0e-5)
+                }
+            }
+        }
+
+        for exclusive 5 let j {
+            for exclusive 4 let d {
+                assert close(dk2[[j, g * 4 + d]] ↦ f64, dk4[[g, j, d]] ↦ f64, 1.0e-5)
+                assert close(dv2[[j, g * 4 + d]] ↦ f64, dv4[[g, j, d]] ↦ f64, 1.0e-5)
+            }
+        }
+    }
 }
