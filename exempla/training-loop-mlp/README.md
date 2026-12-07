@@ -61,5 +61,4 @@ container), with `FABER_LIBRARY_HOME` pointing at `faberlang/`.
 ## Related
 
 - Seam consumers: `exempla/gradient-seam/`, `exempla/gradient-seam-nolib/`
-- Token generation: `exempla/token-generation/`
 - Diagnostics: `docs/diagnostics.md`

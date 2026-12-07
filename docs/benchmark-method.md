@@ -1,6 +1,6 @@
 # Gradus Benchmark Method
 
-**Version**: `gradus-benchmark-method v1.1.0` (2026-08-27, bench-harness GB-U6)
+**Version**: `gradus-benchmark-method v1.2.0` (2026-12-07)
 **Repo**: gradus. **Tier**: structural only.
 **Delivery**: `docs/factory/production-ml-library/pml6-delivery.md` §PML6-U4;
 v1.1.0: `docs/factory/bench-harness/delivery.md` §GB-U6.
@@ -20,6 +20,14 @@ under `bench/baselines/` (operator order 2026-08-27,
 that order. Operative bench law: [`AGENTS.md`](../AGENTS.md) §Benchmarks.
 The §1 claim-tier law and §5 hardware-discipline are unchanged and carry
 into the harness unchanged.
+
+**v1.2.0 delta (2026-12-07)**: the `exempla/token-generation` row is
+withdrawn from §2 — that consumer is gone from the tree, so its isolated
+check in §4.2, the timed example in §4.3, and the pinned generation seed
+in §4.3's parameter table go with it. The surviving checked compile
+workload for the MLP loop is `exempla/training-loop-mlp`
+(`./scripta/check-compile`). Warmups, sample counts, and claim rules are
+unchanged.
 
 Benchmarks follow the same law as unit tests: they time the **current
 tree**. `./scripta/bench run` uses live HEAD. A leftover isolated snapshot
@@ -60,7 +68,6 @@ later admitted. Each is already a structural consumer of the public
 | Gradient seam (library) | `exempla/gradient-seam` | compile of the library-import FD seam | `./scripta/check-compile` |
 | Gradient seam (nolib) | `exempla/gradient-seam-nolib` | compile of the self-contained FD seam | structural consumer (README) |
 | Training loop MLP | `exempla/training-loop-mlp` | compile of the accepted MLP 4×4 loop | `./scripta/check-compile` |
-| Token generation | `exempla/token-generation` | compile of the bounded generation aggregate | `./scripta/check-compile` |
 | Admission conformance | `tests/admission_conformance.fab` | compile of the capsule admission conformance | package consumer |
 
 **Out of scope for Gradus speed claims**: GPU kernel launch, device
@@ -117,11 +124,16 @@ Optional symbol inventory (zombie-doc / coverage, not a timing workload):
 
 ```bash
 export FABER_BIN="${FABER_BIN:-../radix/target/debug/faber}"
-"$FABER_BIN" check .
-"$FABER_BIN" check exempla/gradient-seam
-"$FABER_BIN" check exempla/training-loop-mlp
-"$FABER_BIN" check exempla/token-generation
+export LIBRARY_HOME="${LIBRARY_HOME:-$(cd .. && pwd)}"
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" .
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/gradient-seam
+"$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/training-loop-mlp
 ```
+
+The `--library-home` argument is the one `./scripta/check-compile` (§4.1)
+passes. Without it a consumer check resolves its own default `gradus` /
+`norma` pair, which in a lane with sibling checkouts can be a different
+snapshot — the check then fails on drift outside the change under test.
 
 `exempla/gradient-seam-nolib` is a structural consumer documented in its
 README; include it in any full-consumer pass that claims "all exempla".
@@ -135,9 +147,11 @@ When an auditor later records a CPU-reference wall time for one of the
 # Example shape — substitute WORKLOAD and the exact command under test.
 # Warmups discarded; N measured samples retained.
 export FABER_BIN="${FABER_BIN:-../radix/target/debug/faber}"
+export LIBRARY_HOME="${LIBRARY_HOME:-$(cd .. && pwd)}"
 WARMUPS=3
 SAMPLES=10
-CMD=("$FABER_BIN" check exempla/token-generation)   # example only
+# Example only: the MLP training-loop compile row from §2.
+CMD=("$FABER_BIN" check --library-home "$LIBRARY_HOME" exempla/training-loop-mlp)
 
 for i in $(seq 1 "$WARMUPS"); do
   "${CMD[@]}" >/dev/null
@@ -154,7 +168,7 @@ done
 | **Measured samples** | **10** | Report min / median / max of wall time (`real` from `time -p`). |
 | **Timer** | `/usr/bin/time -p` (or equivalent portable wall clock) | Wall time only; no GPU clocks. |
 | **Stdout** | discarded during sampling | Avoid I/O-dominated false floors. |
-| **Seed / input** | fixed per workload | Token-generation seed `8742514861359412281` and greedy path stay pinned (regression-corpus); do not retune for a better time. |
+| **Seed / input** | fixed per workload | Every §2 row is a compile check of a fixed source path — no sampled run draws a token stream — so the input is the committed source itself; do not retarget the path or swap the consumer for a better time. |
 
 **No sample from this protocol is published in this unit.** The numbers
 above pin the method only.
@@ -211,13 +225,22 @@ Missing any required field voids the claim.
 
 ## 7. Versioning
 
-`gradus-benchmark-method v1.1.0`. Pre-1.0 clean-break posture
+`gradus-benchmark-method v1.2.0`. Pre-1.0 clean-break posture
 (`docs/compatibility-policy.md`). A method change that alters warmups,
 sample counts, claim rules, or workload membership bumps this version
 and records the delta in the commit message.
 
 Version history:
 
+- **v1.2.0** (2026-12-07) — workload membership: the
+  `exempla/token-generation` row is withdrawn (the consumer no longer
+  exists and `./scripta/check-compile` no longer checks it), and §4.2 /
+  §4.3 name `exempla/training-loop-mlp` with the gate's `--library-home`
+  argument. The withdrawn row's bounded-generation token expectations
+  survive only as the structural `src/decode.fab` suite pins
+  (`docs/regression-corpus.md` §4.1/§4.2), which this method does not time
+  and does not claim executed. Warmups, sample counts, and claim rules are
+  unchanged.
 - **v1.1.0** (2026-08-27, bench-harness GB-U6) — harness delta: committed
   `scripta/bench` driver (materialize/build/run/capture/gate/clean), the
   `bench/` 7-label case package, the stage ladder (smoke/dev/rough/full;

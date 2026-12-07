@@ -186,7 +186,7 @@ uses the live sibling checkouts (HEAD of radix, gradus). A leftover
 isolated snapshot is never auto-selected. Artifacts record the HEADs that
 ran; they do not become the next run's input. If you want last week's
 number, check out last week's repos. Operative method:
-[`docs/benchmark-method.md`](docs/benchmark-method.md) (v1.1.0).
+[`docs/benchmark-method.md`](docs/benchmark-method.md) (v1.2.0).
 
 ### Commands
 
@@ -267,7 +267,7 @@ mode, never a full sweep.
   an observation to force green (L21); a same-machine regression is
   recorded and investigated (L17), not suppressed.
 
-Citations: `docs/benchmark-method.md` v1.1.0 · gpu-lessons
+Citations: `docs/benchmark-method.md` v1.2.0 · gpu-lessons
 L1/L2/L4/L12/L13/L17/L21
 (`~/work/ianzepp/skills/gpu-lessons/references/laws.md`) · perf-parity U7
 soak receipt
