@@ -311,8 +311,6 @@ Generation configuration, sampling projection, serialized config, cursor limits,
   - methods:
     - `fn session() → decode.Session`
     - `fn emitted() → int`
-- `class DenseEngine`
-  - fields: dense.DenseConfig architecture, f32 epsilon, f32 scale, int rope_dim, attention.RopeConfig rope
 
 ### Public functions
 
@@ -345,10 +343,6 @@ Generation configuration, sampling projection, serialized config, cursor limits,
 - `fn stops_on_eog(StopPolicy p) → bool`
 - `fn is_eog(GenerationConfig g, int id) → bool`
 - `fn cursor_after_prompt(GenerationConfig g, int prompt_len) → GenerationCursor ⇥ GenerationError`
-- `fn construct_dense_engine(dense.DenseConfig architecture, f32 epsilon, f32 scale, int rope_dim, attention.RopeConfig rope) → DenseEngine`
-- `fn default_dense_engine() → DenseEngine`
-- `fn generate_dense(GenerationConfig g, list<int> prompt_ids, DenseEngine engine, (string, int) → tensor.NumericBlock ⇥ dense.DenseError source, list<kv.KVCache> layers, decode.Cancellation cancel) → list<int> ⇥ GenerationError {` — EOG-stop default
-- `fn generate_dense_with_stop(GenerationConfig g, list<int> prompt_ids, DenseEngine engine, (string, int) → tensor.NumericBlock ⇥ dense.DenseError source, list<kv.KVCache> layers, decode.Cancellation cancel, StopPolicy stop) → list<int> ⇥ GenerationError`
 
 ## gradus:gradient
 
@@ -614,31 +608,6 @@ Schema-versioned admitted-model capsules and per-format manifest identity handof
 - `fn verify_against(Capsule c, string expected) → bool ⇥ AdmissionError`
 - `fn serialize_identity(Capsule c) → string ⇥ AdmissionError`
 - `fn deserialize_identity(string wire) → Identity ⇥ AdmissionError`
-
-## gradus:model/dense
-
-Ordered dense-model forward assembly over canonical architecture descriptors and stored-weight views, including cached decode steps.
-
-**Source**: `src/model/dense.fab`
-
-### Public types
-
-- `union DenseError` — MissingTensor, BadConfig, BadShape, TerminusExcedit
-- `class DenseConfig`
-  - fields: int layers, int heads, int kv_heads, int head_dim, int hidden_dim, int vocab, bool tied
-- `class DenseStep`
-  - fields: tensor.NumericBlock logits, list<kv.KVCache> layers
-  - methods:
-    - `fn logits() → tensor.NumericBlock`
-    - `fn layers() → list<kv.KVCache>`
-
-### Public functions
-
-- `fn message(DenseError e) → string`
-- `fn forward(DenseConfig cfg, (string, int) → tensor.NumericBlock ⇥ DenseError source, list<int> tokens, f32 epsilon, f32 scale, list<int> positions, int rope_dim, attention.RopeConfig rope_cfg) → tensor.NumericBlock ⇥ DenseError`
-- `fn default_step() → DenseStep`
-- `fn empty_caches(kv.KVStructure structure, string model, string model_version, string config, string tokenizer) → list<kv.KVCache> ⇥ DenseError`
-- `fn decode_step(DenseConfig cfg, (string, int) → tensor.NumericBlock ⇥ DenseError source, int token_id, int position, f32 epsilon, f32 scale, int rope_dim, attention.RopeConfig rope_cfg, list<kv.KVCache> layers) → DenseStep ⇥ DenseError`
 
 ## gradus:model/dense_llama
 
