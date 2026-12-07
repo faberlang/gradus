@@ -688,6 +688,56 @@ kernel transpose_3d_sq<size H, size T>(tensor<f32, [H, T, T]> src, mut tensor<f3
     }
 }
 
+# Zero a 1-element f32 device accumulator.
+@ public
+kernel zero_scalar_1d(mut tensor<f32, [1]> acc) → void {
+    for from acc at [i] thread lane {
+        acc[[i]] ← 0.0 ∷ f32
+    }
+}
+
+# Accumulate count of non-finite elements in a 3D f32 tensor into bad_count[0].
+@ public
+kernel nonfinite_count_3d_accum<size A, size B, size C>(tensor<f32, [A, B, C]> x, mut tensor<f32, [1]> bad_count) → void {
+    let f32 n ← ∑ from x at [a, b, c] thread lane let v ∴ (not v.finite()) ✓ 1.0 ∷ f32 ✗ 0.0 ∷ f32
+    bad_count[0] ← bad_count[0] + n
+}
+
+# Compute exact causal row_max[H, T] and shifted row_logsum[H, T] from scaled causal scores[H, T, T].
+@ public
+kernel gqa_causal_row_stats_3d<size H, size T>(tensor<f32, [H, T, T]> scores, mut tensor<f32, [H, T]> row_max, mut tensor<f32, [H, T]> row_logsum) → void {
+    for from row_max at [h, i] thread lane {
+        mut f32 mx ← scores[[h, i, 0]]
+
+        for inclusive i let j {
+            let f32 v ← scores[[h, i, j]]
+
+            if v ≻ mx {
+                mx ← v
+            }
+        }
+
+        mut f32 se ← 0.0 ∷ f32
+
+        for inclusive i let j {
+            se ← se + (scores[[h, i, j]] - mx).exp()
+        }
+
+        row_max[[h, i]] ← mx
+        row_logsum[[h, i]] ← se.ln()
+    }
+}
+
+# Zero upper-triangular (j > i) entries in-place so masked positions never hold NaN from overflowing rows.
+@ public
+kernel zero_upper_triangle_3d<size H, size T>(mut tensor<f32, [H, T, T]> mat) → void {
+    for from mat at [h, i, j] thread lane {
+        if j ≻ i {
+            mat[[h, i, j]] ← 0.0 ∷ f32
+        }
+    }
+}
+
 # Convert dP[H, T, T] in-place into dscores[H, T, T] = probs * (dP - delta) * scale (0 for j > i).
 @ public
 kernel gqa_dscores_elem_inplace<size H, size T>(tensor<f32, [H, T, T]> probs, tensor<f32, [H, T]> delta, f32 scale, mut tensor<f32, [H, T, T]> dscores) → void {
@@ -724,18 +774,146 @@ kernel gqa_reduce_heads<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH
     }
 }
 
+# Device-conditional causal context: when nf_flag[0] != 0, overwrites `out` via the causal
+# lower-triangular loop using the same tiled `probs` so masked future non-finite V values
+# never contaminate valid prefixes, with zero host barrier on the finite fast path.
+@ public
+kernel gqa_causal_context_if_nonfinite<size H, size HKV, size T, size DH>(tensor<f32, [1]> nf_flag, tensor<f32, [H, T, T]> probs, tensor<f32, [HKV, T, DH]> v, i32 group, mut tensor<f32, [H, T, DH]> out) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_context_if_nonfinite: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_context_if_nonfinite: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_context_if_nonfinite: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_context_if_nonfinite: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_context_if_nonfinite: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_context_if_nonfinite: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_context_if_nonfinite: group must equal H / HKV"
+
+    for from out at [h, i, d] thread lane {
+        if nf_flag[[0]] ≢ 0.0 ∷ f32 {
+            let i32 kv_h ← h / group
+
+            if kv_h ≽ 0 and kv_h ≺ HKV {
+                mut f32 acc ← 0.0 ∷ f32
+
+                for inclusive i let j {
+                    acc ← acc + probs[[h, i, j]] * v[[kv_h, j, d]]
+                }
+
+                out[[h, i, d]] ← acc
+            }
+        }
+    }
+}
+
+# Device-conditional causal dQ: when nf_flag[0] != 0, overwrites `dq` via the causal j <= i loop
+# using the same tiled `dscores`, skipping masked future K positions with zero host barrier.
+@ public
+kernel gqa_causal_backward_dq_if_nonfinite<size H, size HKV, size T, size DH>(tensor<f32, [1]> nf_flag, tensor<f32, [H, T, T]> dscores, tensor<f32, [HKV, T, DH]> k, i32 group, mut tensor<f32, [H, T, DH]> dq) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_backward_dq_if_nonfinite: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_backward_dq_if_nonfinite: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_backward_dq_if_nonfinite: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_backward_dq_if_nonfinite: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_backward_dq_if_nonfinite: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_backward_dq_if_nonfinite: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_backward_dq_if_nonfinite: group must equal H / HKV"
+
+    for from dq at [h, i, d] thread lane {
+        if nf_flag[[0]] ≢ 0.0 ∷ f32 {
+            let i32 kv_h ← h / group
+
+            if kv_h ≽ 0 and kv_h ≺ HKV {
+                mut f32 acc ← 0.0 ∷ f32
+
+                for inclusive i let j {
+                    acc ← acc + dscores[[h, i, j]] * k[[kv_h, j, d]]
+                }
+
+                dq[[h, i, d]] ← acc
+            }
+        }
+    }
+}
+
+# Device-conditional causal dK/dV: when nf_flag[0] != 0, overwrites `dk` and `dv` via the causal
+# i >= j loop using the same tiled `probs` and `dscores`, skipping masked past positions with zero host barrier.
+@ public
+kernel gqa_causal_backward_dkv_if_nonfinite<size H, size HKV, size T, size DH>(tensor<f32, [1]> nf_flag, tensor<f32, [H, T, T]> probs, tensor<f32, [H, T, T]> dscores, tensor<f32, [H, T, DH]> q, tensor<f32, [H, T, DH]> dout, i32 group, mut tensor<f32, [HKV, T, DH]> dk, mut tensor<f32, [HKV, T, DH]> dv) → void {
+    assert T ∈ 1 … 16384 panic "gqa_causal_backward_dkv_if_nonfinite: invalid T"
+    assert H ∈ 1 … 256 panic "gqa_causal_backward_dkv_if_nonfinite: invalid H"
+    assert HKV ∈ 1 … 256 panic "gqa_causal_backward_dkv_if_nonfinite: invalid HKV"
+    assert DH ∈ 1 … 512 panic "gqa_causal_backward_dkv_if_nonfinite: invalid DH"
+    assert H % HKV ≡ 0 panic "gqa_causal_backward_dkv_if_nonfinite: H must be divisible by HKV"
+    assert group ∈ 1 … 256 panic "gqa_causal_backward_dkv_if_nonfinite: invalid group"
+    assert H ≡ HKV * group panic "gqa_causal_backward_dkv_if_nonfinite: group must equal H / HKV"
+
+    let i32 seq_t ← T ↦ i32 ⊥ 1
+
+    for from dk at [kv_h, j, d] thread lane {
+        if nf_flag[[0]] ≢ 0.0 ∷ f32 {
+            mut f32 acc_k ← 0.0 ∷ f32
+            mut f32 acc_v ← 0.0 ∷ f32
+
+            for exclusive group let g {
+                let i32 h ← kv_h * group + g
+
+                if h ≽ 0 and h ≺ H {
+                    for range j ‥ seq_t let i {
+                        if i ≽ 0 and i ≺ T {
+                            acc_k ← acc_k + dscores[[h, i, j]] * q[[h, i, d]]
+                            acc_v ← acc_v + probs[[h, i, j]] * dout[[h, i, d]]
+                        }
+                    }
+                }
+            }
+
+            dk[[kv_h, j, d]] ← acc_k
+            dv[[kv_h, j, d]] ← acc_v
+        }
+    }
+}
+
 # Tiled batched causal GQA forward using hardware 3D matmul and parallel softmax.
+# Keeps non-finite causal fallback entirely on device (zero host barrier).
 @ public
 fn gqa_causal_forward_tiled<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH]> q, tensor<f32, [HKV, T, DH]> k, tensor<f32, [HKV, T, DH]> v, f32 scale, mut tensor<f32, [H, DH, T]> kt_exp, mut tensor<f32, [H, T, DH]> v_exp, mut tensor<f32, [H, T, T]> scores_scratch, mut tensor<f32, [H, T, T]> probs_scratch, mut tensor<f32, [H, T, DH]> out) → void {
     let i32 group ← H / HKV ↦ i32 ⊥ 1
+    mut tensor<f32, [1]> nf_acc ← tf32[1] {}
 
     do device {
+        zero_scalar_1d(mut nf_acc)
+        nonfinite_count_3d_accum(q, mut nf_acc)
+        nonfinite_count_3d_accum(k, mut nf_acc)
+        nonfinite_count_3d_accum(v, mut nf_acc)
         gqa_expand_kt(k, group, mut kt_exp)
         gqa_expand_v(v, group, mut v_exp)
         bmm_3d(q, kt_exp, mut scores_scratch)
         scale_mask_causal_3d(mut scores_scratch, scale)
         softmax_3d(scores_scratch, mut probs_scratch)
+        zero_upper_triangle_3d(mut probs_scratch)
         bmm_3d(probs_scratch, v_exp, mut out)
+        gqa_causal_context_if_nonfinite(nf_acc, probs_scratch, v, group, mut out)
+    }
+}
+
+# Tiled batched causal GQA forward that also populates exact causal `row_max` and `row_logsum`.
+@ public
+fn gqa_causal_forward_tiled_with_stats<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH]> q, tensor<f32, [HKV, T, DH]> k, tensor<f32, [HKV, T, DH]> v, f32 scale, mut tensor<f32, [H, T]> row_max, mut tensor<f32, [H, T]> row_logsum, mut tensor<f32, [H, DH, T]> kt_exp, mut tensor<f32, [H, T, DH]> v_exp, mut tensor<f32, [H, T, T]> scores_scratch, mut tensor<f32, [H, T, T]> probs_scratch, mut tensor<f32, [H, T, DH]> out) → void {
+    let i32 group ← H / HKV ↦ i32 ⊥ 1
+    mut tensor<f32, [1]> nf_acc ← tf32[1] {}
+
+    do device {
+        zero_scalar_1d(mut nf_acc)
+        nonfinite_count_3d_accum(q, mut nf_acc)
+        nonfinite_count_3d_accum(k, mut nf_acc)
+        nonfinite_count_3d_accum(v, mut nf_acc)
+        gqa_expand_kt(k, group, mut kt_exp)
+        gqa_expand_v(v, group, mut v_exp)
+        bmm_3d(q, kt_exp, mut scores_scratch)
+        scale_mask_causal_3d(mut scores_scratch, scale)
+        gqa_causal_row_stats_3d(scores_scratch, mut row_max, mut row_logsum)
+        softmax_3d(scores_scratch, mut probs_scratch)
+        zero_upper_triangle_3d(mut probs_scratch)
+        bmm_3d(probs_scratch, v_exp, mut out)
+        gqa_causal_context_if_nonfinite(nf_acc, probs_scratch, v, group, mut out)
     }
 }
 
@@ -743,16 +921,27 @@ fn gqa_causal_forward_tiled<size H, size HKV, size T, size DH>(tensor<f32, [H, T
 # and computes (dq, dk, dv) via batched 3D matmuls without transposing [H, T, T]:
 #   dK_h^T [H, DH, T] = Q^T [H, DH, T] @ dscores [H, T, T]
 #   dV_h^T [H, DH, T] = dOut^T [H, DH, T] @ probs [H, T, T]
+# Keeps non-finite causal fallback entirely on device using the same tiled probs/dscores
+# (zero host barrier and zero scalar-vs-tiled probability drift).
 @ public
 fn gqa_causal_backward_tiled<size H, size HKV, size T, size DH>(tensor<f32, [H, T, DH]> q, tensor<f32, [HKV, T, DH]> k, tensor<f32, [HKV, T, DH]> v, tensor<f32, [H, T, DH]> out, tensor<f32, [H, T, DH]> dout, f32 scale, mut tensor<f32, [H, T]> delta_scratch, mut tensor<f32, [H, DH, T]> kt_exp, mut tensor<f32, [H, T, DH]> v_exp, mut tensor<f32, [H, T, T]> scores_scratch, mut tensor<f32, [H, T, T]> probs_scratch, mut tensor<f32, [H, T, T]> dscores_scratch, mut tensor<f32, [H, DH, T]> dk_ht, mut tensor<f32, [H, DH, T]> dv_ht, mut tensor<f32, [H, T, DH]> dq, mut tensor<f32, [HKV, T, DH]> dk, mut tensor<f32, [HKV, T, DH]> dv) → void {
     let i32 group ← H / HKV ↦ i32 ⊥ 1
+    mut tensor<f32, [1]> nf_acc ← tf32[1] {}
 
     do device {
+        zero_scalar_1d(mut nf_acc)
+        nonfinite_count_3d_accum(q, mut nf_acc)
+        nonfinite_count_3d_accum(k, mut nf_acc)
+        nonfinite_count_3d_accum(v, mut nf_acc)
+        nonfinite_count_3d_accum(out, mut nf_acc)
+        nonfinite_count_3d_accum(dout, mut nf_acc)
+
         # Recompute causal attention probabilities probs[H, T, T]
         gqa_expand_kt(k, group, mut kt_exp)
         bmm_3d(q, kt_exp, mut scores_scratch)
         scale_mask_causal_3d(mut scores_scratch, scale)
         softmax_3d(scores_scratch, mut probs_scratch)
+        zero_upper_triangle_3d(mut probs_scratch)
 
         # delta[H, T] and dscores[H, T, T] = probs * (dout @ V^T - delta) * scale
         gqa_causal_backward_delta(out, dout, mut delta_scratch)
@@ -760,19 +949,21 @@ fn gqa_causal_backward_tiled<size H, size HKV, size T, size DH>(tensor<f32, [H, 
         bmm_3d(dout, kt_exp, mut dscores_scratch)
         gqa_dscores_elem_inplace(probs_scratch, delta_scratch, scale, mut dscores_scratch)
 
-        # dQ = dscores @ K
+        # dQ = dscores @ K (with device-conditional causal fallback when any input is non-finite)
         gqa_expand_v(k, group, mut v_exp)
         bmm_3d(dscores_scratch, v_exp, mut dq)
+        gqa_causal_backward_dq_if_nonfinite(nf_acc, dscores_scratch, k, group, mut dq)
 
-        # dK^T = Q^T @ dscores (avoids [H, T, T] transpose), then fused transpose-reduce into dK
+        # dK^T = Q^T @ dscores, dV^T = dOut^T @ probs (with device-conditional causal fallback)
         transpose_3d_tdh(q, mut kt_exp)
         bmm_3d(kt_exp, dscores_scratch, mut dk_ht)
         gqa_reduce_heads_t(dk_ht, group, mut dk)
 
-        # dV^T = dOut^T @ probs (avoids [H, T, T] transpose), then fused transpose-reduce into dV
         transpose_3d_tdh(dout, mut kt_exp)
         bmm_3d(kt_exp, probs_scratch, mut dv_ht)
         gqa_reduce_heads_t(dv_ht, group, mut dv)
+
+        gqa_causal_backward_dkv_if_nonfinite(nf_acc, probs_scratch, dscores_scratch, q, dout, group, mut dk, mut dv)
     }
 }
 
@@ -925,6 +1116,7 @@ class LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size H
     mut tensor<f32, [R, D]> db_d
     mut tensor<f32, [R, F]> db_f
     mut tensor<f32, [F, R]> da_f
+    mut tensor<f32, [1]> nf_acc
 }
 
 @ public
@@ -1016,7 +1208,8 @@ fn alloc_block_scratch<size T, size D, size QD, size KVD, size F, size H, size H
     let tensor<f32, [R, D]> db_d ← tf32[R, D] {}
     let tensor<f32, [R, F]> db_f ← tf32[R, F] {}
     let tensor<f32, [F, R]> da_f ← tf32[F, R] {}
-    return LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> { scores = scores, probs = probs, dscores = dscores, kt_exp = kt_exp, v_exp = v_exp, dk_ht = dk_ht, dv_ht = dv_ht, tmp_q1 = tmp_q1, tmp_q2 = tmp_q2, tmp_q3 = tmp_q3, tmp_k1 = tmp_k1, tmp_k2 = tmp_k2, tmp_k3 = tmp_k3, q3_a = q3_a, q3_b = q3_b, k3_a = k3_a, k3_b = k3_b, v3_a = v3_a, tmp_d1 = tmp_d1, tmp_d2 = tmp_d2, tmp_d3 = tmp_d3, tmp_d4 = tmp_d4, tmp_f1 = tmp_f1, tmp_f2 = tmp_f2, tmp_f3 = tmp_f3, hs_buf = hs_buf, dh_raw = dh_raw, dh_buf = dh_buf, delta_attn = delta_attn, d_attn = d_attn, d_xmid = d_xmid, d_xn = d_xn, d_res = d_res, da_d = da_d, db_q = db_q, db_k = db_k, da_o = da_o, db_d = db_d, db_f = db_f, da_f = da_f }
+    let tensor<f32, [1]> nf_acc ← tf32[1] {}
+    return LoraBlockScratch<size T, size D, size QD, size KVD, size F, size H, size HKV, size DH, size R> { scores = scores, probs = probs, dscores = dscores, kt_exp = kt_exp, v_exp = v_exp, dk_ht = dk_ht, dv_ht = dv_ht, tmp_q1 = tmp_q1, tmp_q2 = tmp_q2, tmp_q3 = tmp_q3, tmp_k1 = tmp_k1, tmp_k2 = tmp_k2, tmp_k3 = tmp_k3, q3_a = q3_a, q3_b = q3_b, k3_a = k3_a, k3_b = k3_b, v3_a = v3_a, tmp_d1 = tmp_d1, tmp_d2 = tmp_d2, tmp_d3 = tmp_d3, tmp_d4 = tmp_d4, tmp_f1 = tmp_f1, tmp_f2 = tmp_f2, tmp_f3 = tmp_f3, hs_buf = hs_buf, dh_raw = dh_raw, dh_buf = dh_buf, delta_attn = delta_attn, d_attn = d_attn, d_xmid = d_xmid, d_xn = d_xn, d_res = d_res, da_d = da_d, db_q = db_q, db_k = db_k, da_o = da_o, db_d = db_d, db_f = db_f, da_f = da_f, nf_acc = nf_acc }
 }
 
 @ public
@@ -1081,13 +1274,20 @@ fn lora_block_forward<size T, size D, size QD, size KVD, size F, size H, size HK
         lora.add_scaled_2d(sc.tmp_k1, sc.tmp_k2, scale, mut sc.tmp_k3)
         split_heads(sc.tmp_k3, mut saved.v3)
 
-        # Tiled Causal GQA
+        # Tiled Causal GQA + exact saved attention stats + device-conditional non-finite guard
+        zero_scalar_1d(mut sc.nf_acc)
+        nonfinite_count_3d_accum(saved.qr, mut sc.nf_acc)
+        nonfinite_count_3d_accum(saved.kr, mut sc.nf_acc)
+        nonfinite_count_3d_accum(saved.v3, mut sc.nf_acc)
         gqa_expand_kt(saved.kr, group, mut sc.kt_exp)
         gqa_expand_v(saved.v3, group, mut sc.v_exp)
         bmm_3d(saved.qr, sc.kt_exp, mut sc.scores)
         scale_mask_causal_3d(mut sc.scores, attn_scale)
+        gqa_causal_row_stats_3d(sc.scores, mut saved.row_max, mut saved.row_logsum)
         softmax_3d(sc.scores, mut sc.probs)
+        zero_upper_triangle_3d(mut sc.probs)
         bmm_3d(sc.probs, sc.v_exp, mut saved.attn_3d)
+        gqa_causal_context_if_nonfinite(sc.nf_acc, sc.probs, saved.v3, group, mut saved.attn_3d)
         merge_heads_kernel(saved.attn_3d, dh, mut saved.attn_out)
 
         # O projection + residual skip
@@ -1192,11 +1392,19 @@ fn lora_block_backward_accum<size T, size D, size QD, size KVD, size F, size H, 
         lora.add_2d(sc.tmp_q1, sc.tmp_q2, mut sc.d_attn)
         split_heads(sc.d_attn, mut sc.q3_a)
 
-        # Tiled Causal GQA backward -> dq in q3_b, dk in k3_a, dv in v3_a
+        # Tiled Causal GQA backward with device-conditional non-finite fallback (zero host barrier)
+        zero_scalar_1d(mut sc.nf_acc)
+        nonfinite_count_3d_accum(saved.qr, mut sc.nf_acc)
+        nonfinite_count_3d_accum(saved.kr, mut sc.nf_acc)
+        nonfinite_count_3d_accum(saved.v3, mut sc.nf_acc)
+        nonfinite_count_3d_accum(saved.attn_3d, mut sc.nf_acc)
+        nonfinite_count_3d_accum(sc.q3_a, mut sc.nf_acc)
+
         gqa_expand_kt(saved.kr, group, mut sc.kt_exp)
         bmm_3d(saved.qr, sc.kt_exp, mut sc.scores)
         scale_mask_causal_3d(mut sc.scores, attn_scale)
         softmax_3d(sc.scores, mut sc.probs)
+        zero_upper_triangle_3d(mut sc.probs)
 
         gqa_causal_backward_delta(saved.attn_3d, sc.q3_a, mut sc.delta_attn)
         gqa_expand_kt(saved.v3, group, mut sc.kt_exp)
@@ -1205,6 +1413,7 @@ fn lora_block_backward_accum<size T, size D, size QD, size KVD, size F, size H, 
 
         gqa_expand_v(saved.kr, group, mut sc.v_exp)
         bmm_3d(sc.dscores, sc.v_exp, mut sc.q3_b)
+        gqa_causal_backward_dq_if_nonfinite(sc.nf_acc, sc.dscores, saved.kr, group, mut sc.q3_b)
 
         transpose_3d_tdh(saved.qr, mut sc.kt_exp)
         bmm_3d(sc.kt_exp, sc.dscores, mut sc.dk_ht)
@@ -1213,6 +1422,8 @@ fn lora_block_backward_accum<size T, size D, size QD, size KVD, size F, size H, 
         transpose_3d_tdh(sc.q3_a, mut sc.kt_exp)
         bmm_3d(sc.kt_exp, sc.probs, mut sc.dv_ht)
         gqa_reduce_heads_t(sc.dv_ht, group, mut sc.v3_a)
+
+        gqa_causal_backward_dkv_if_nonfinite(sc.nf_acc, sc.probs, sc.dscores, saved.qr, sc.q3_a, group, mut sc.k3_a, mut sc.v3_a)
 
         # RoPE backward on dq and dk
         match rope_layout {
@@ -1881,11 +2092,26 @@ test "gqa_causal_forward_tiled and gqa_causal_backward_tiled match scalar refere
     mut tf32[2, 3, 2] dk_t ← tf32[2, 3, 2] {}
     mut tf32[2, 3, 2] dv_t ← tf32[2, 3, 2] {}
 
+    mut tf32[4, 3] rmax_t ← tf32[4, 3] {}
+    mut tf32[4, 3] rlse_t ← tf32[4, 3] {}
+    mut tf32[4, 3, 2] out_ts ← tf32[4, 3, 2] {}
     lora_block.gqa_causal_forward_tiled(q, k, v, scale, mut kt_exp, mut v_exp, mut sc_buf, mut pr_buf, mut out_t)
+    lora_block.gqa_causal_forward_tiled_with_stats(q, k, v, scale, mut rmax_t, mut rlse_t, mut kt_exp, mut v_exp, mut sc_buf, mut pr_buf, mut out_ts)
     lora_block.gqa_causal_backward_tiled(q, k, v, out_t, dout, scale, mut delta, mut kt_exp, mut v_exp, mut sc_buf, mut pr_buf, mut ds_buf, mut dk_ht, mut dv_ht, mut dq_t, mut dk_t, mut dv_t)
+
+    let list<f32> rmax_ref_f ↤ rmax
+    let list<f32> rmax_t_f ↤ rmax_t
+    let list<f32> rlse_ref_f ↤ rlse
+    let list<f32> rlse_t_f ↤ rlse_t
+
+    for exclusive 12 let i {
+        assert rmax_t_f[i].approx(rmax_ref_f[i], 0.00001 ∷ f32)
+        assert rlse_t_f[i].approx(rlse_ref_f[i], 0.00001 ∷ f32)
+    }
 
     let list<f32> or_f ↤ out_ref
     let list<f32> ot_f ↤ out_t
+    let list<f32> ots_f ↤ out_ts
     let list<f32> dqr_f ↤ dq_ref
     let list<f32> dqt_f ↤ dq_t
     let list<f32> dkr_f ↤ dk_ref
@@ -1895,11 +2121,120 @@ test "gqa_causal_forward_tiled and gqa_causal_backward_tiled match scalar refere
 
     for exclusive 24 let i {
         assert ot_f[i].approx(or_f[i], 0.00001 ∷ f32)
+        assert ots_f[i].approx(or_f[i], 0.00001 ∷ f32)
         assert dqt_f[i].approx(dqr_f[i], 0.00001 ∷ f32)
     }
 
     for exclusive 12 let i {
         assert dkt_f[i].approx(dkr_f[i], 0.00001 ∷ f32)
         assert dvt_f[i].approx(dvr_f[i], 0.00001 ∷ f32)
+    }
+
+    # Verify non-finite masked positions do not contaminate unaffected causal prefixes/suffixes
+    let f32 nan_v ← 0.0 ∷ f32 / 0.0 ∷ f32
+    mut tf32[2, 3, 2] v_nan ← copy v
+    v_nan[[0, 2, 0]] ← nan_v
+    v_nan[[1, 2, 1]] ← nan_v
+    mut tf32[4, 3, 2] out_nan_t ← tf32[4, 3, 2] {}
+    mut tf32[4, 3, 2] out_nan_r ← tf32[4, 3, 2] {}
+    lora_block.gqa_causal_forward(q, k, v_nan, scale, mut rmax, mut rlse, mut pr_buf, mut out_nan_r)
+    lora_block.gqa_causal_forward_tiled_with_stats(q, k, v_nan, scale, mut rmax_t, mut rlse_t, mut kt_exp, mut v_exp, mut sc_buf, mut pr_buf, mut out_nan_t)
+
+    # Prefix positions t=0 and t=1 must remain finite and match scalar reference despite NaN at t=2
+    for exclusive 4 let h {
+        for exclusive 2 let t {
+            for exclusive 2 let d {
+                let f32 got ← out_nan_t[[h, t, d]]
+                let f32 exp ← out_nan_r[[h, t, d]]
+                assert got.finite()
+                assert got.approx(exp, 0.00001 ∷ f32)
+            }
+        }
+    }
+
+    # Backward with NaN at future K[2] must not contaminate earlier dQ[0..1]
+    mut tf32[2, 3, 2] k_nan ← copy k
+    k_nan[[0, 2, 0]] ← nan_v
+    mut tf32[4, 3] rmax_kn ← tf32[4, 3] {}
+    mut tf32[4, 3] rlse_kn ← tf32[4, 3] {}
+    mut tf32[4, 3, 2] out_kn ← tf32[4, 3, 2] {}
+    lora_block.gqa_causal_forward(q, k_nan, v, scale, mut rmax_kn, mut rlse_kn, mut pr_buf, mut out_kn)
+    lora_block.gqa_causal_backward(q, k_nan, v, out_kn, dout, rmax_kn, rlse_kn, scale, mut delta, mut pr_buf, mut ds_buf, mut dq_ref, mut dk_ref, mut dv_ref)
+    lora_block.gqa_causal_backward_tiled(q, k_nan, v, out_kn, dout, scale, mut delta, mut kt_exp, mut v_exp, mut sc_buf, mut pr_buf, mut ds_buf, mut dk_ht, mut dv_ht, mut dq_t, mut dk_t, mut dv_t)
+
+    for exclusive 2 let t {
+        for exclusive 2 let d {
+            assert dq_t[[0, t, d]].finite()
+            assert dq_t[[0, t, d]].approx(dq_ref[[0, t, d]], 0.00001 ∷ f32)
+        }
+    }
+
+    # Backward with NaN at past dOut[0] must not contaminate future dK[1..2] or dV[1..2]
+    mut tf32[4, 3, 2] dout_nan ← copy dout
+    dout_nan[[0, 0, 0]] ← nan_v
+    lora_block.gqa_causal_forward(q, k, v, scale, mut rmax, mut rlse, mut pr_buf, mut out_ref)
+    lora_block.gqa_causal_backward(q, k, v, out_ref, dout_nan, rmax, rlse, scale, mut delta, mut pr_buf, mut ds_buf, mut dq_ref, mut dk_ref, mut dv_ref)
+    lora_block.gqa_causal_backward_tiled(q, k, v, out_ref, dout_nan, scale, mut delta, mut kt_exp, mut v_exp, mut sc_buf, mut pr_buf, mut ds_buf, mut dk_ht, mut dv_ht, mut dq_t, mut dk_t, mut dv_t)
+
+    for range 1 ‥ 3 let t {
+        for exclusive 2 let d {
+            assert dk_t[[0, t, d]].finite()
+            assert dk_t[[0, t, d]].approx(dk_ref[[0, t, d]], 0.00001 ∷ f32)
+            assert dv_t[[0, t, d]].finite()
+            assert dv_t[[0, t, d]].approx(dv_ref[[0, t, d]], 0.00001 ∷ f32)
+        }
+    }
+
+    # Verify lora_block_forward populates saved.row_max and saved.row_logsum matching scalar gqa_causal_forward
+    let tf32[3, 4] bx ← [[0.5, -0.3, 0.2, 0.4], [-0.2, 0.6, -0.4, 0.3], [0.1, -0.5, 0.7, -0.2]] ↦ tf32[3, 4]
+    let _ bbase ← make_test_base()
+    let _ badp ← make_test_adapters()
+    mut tf32[3, 1] bcos ← tf32[3, 1] {}
+    mut tf32[3, 1] bsin ← tf32[3, 1] {}
+    lora_block.rope_tables_2d(mut bcos, mut bsin, 9.2103404 ∷ f32, 1.0 ∷ f32)
+    mut _ bsaved ← lora_block.alloc_block_saved<size 3, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
+    mut _ bsc ← lora_block.alloc_block_scratch<size 3, size 4, size 4, size 2, size 6, size 2, size 1, size 2, size 2>()
+    mut tf32[3, 4] bx_out ← tf32[3, 4] {}
+    # Poison saved.row_max / saved.row_logsum first to prove forward overwrites them
+    bsaved.row_max[[0, 0]] ← -999.0 ∷ f32
+    bsaved.row_logsum[[0, 0]] ← -999.0 ∷ f32
+    lora_block.lora_block_forward(bx, bbase, badp, bcos, bsin, lora_block.rope_half_layout(), 0.00001 ∷ f32, scale, mut bsaved, mut bsc, mut bx_out)
+
+    mut tf32[2, 3] ref_bmax ← tf32[2, 3] {}
+    mut tf32[2, 3] ref_blse ← tf32[2, 3] {}
+    mut tf32[2, 3, 3] ref_bpr ← tf32[2, 3, 3] {}
+    mut tf32[2, 3, 2] ref_bout ← tf32[2, 3, 2] {}
+    lora_block.gqa_causal_forward(bsaved.qr, bsaved.kr, bsaved.v3, scale, mut ref_bmax, mut ref_blse, mut ref_bpr, mut ref_bout)
+
+    let list<f32> s_bmax ↤ bsaved.row_max
+    let list<f32> s_blse ↤ bsaved.row_logsum
+    let list<f32> r_bmax ↤ ref_bmax
+    let list<f32> r_blse ↤ ref_blse
+
+    for exclusive 6 let i {
+        assert s_bmax[i].approx(r_bmax[i], 0.00001 ∷ f32)
+        assert s_blse[i].approx(r_blse[i], 0.00001 ∷ f32)
+    }
+
+    # Exercise lora_block_backward_accum when d_xout alone triggers the non-finite causal fallback:
+    # row t=0 gets NaN d_xout while rows t=1..2 remain finite and must match a clean finite backward on t=1..2.
+    let tf32[3, 4] bdy_clean ← [[0.0, 0.0, 0.0, 0.0], [0.3, -0.4, 0.2, 0.5], [-0.2, 0.6, -0.3, 0.1]] ↦ tf32[3, 4]
+    mut tf32[3, 4] bdy_nan ← copy bdy_clean
+    bdy_nan[[0, 0]] ← nan_v
+    mut _ bg_clean ← lora_block.alloc_block_grads<size 4, size 4, size 2, size 6, size 2>()
+    mut _ bg_nan ← lora_block.alloc_block_grads<size 4, size 4, size 2, size 6, size 2>()
+    lora_block.zero_block_grads(mut bg_clean)
+    lora_block.zero_block_grads(mut bg_nan)
+    mut tf32[3, 4] dx_clean ← tf32[3, 4] {}
+    mut tf32[3, 4] dx_nan ← tf32[3, 4] {}
+    lora_block.lora_block_backward_accum(bdy_clean, bbase, badp, bcos, bsin, lora_block.rope_half_layout(), scale, bsaved, mut bsc, mut bg_clean, mut dx_clean)
+    lora_block.lora_block_backward_accum(bdy_nan, bbase, badp, bcos, bsin, lora_block.rope_half_layout(), scale, bsaved, mut bsc, mut bg_nan, mut dx_nan)
+
+    # Future tokens t=1 and t=2 cannot attend to or receive gradient from past d_xout[0]
+    for range 1 ‥ 3 let t {
+        for exclusive 4 let d {
+            assert dx_nan[[t, d]].finite()
+            assert dx_nan[[t, d]].approx(dx_clean[[t, d]], 0.00001 ∷ f32)
+        }
     }
 }

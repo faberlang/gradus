@@ -669,6 +669,65 @@ kernel grad_sq_sum_accum<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, 
     acc[0] ← acc[0] + s
 }
 
+# Device-side parallel max(|v|) accumulated into max_acc[0] with zero host readback.
+# Any non-finite element (NaN or +/-Inf) maps to +Inf so it deterministically dominates all finite values.
+@ public
+kernel grad_abs_max_accum<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [1]> max_acc) → void {
+    let f32 m ← (reduce via max from g at [r, c] thread lane let v {
+        mut f32 av ← v
+
+        if av ≺ 0.0 ∷ f32 {
+            av ← -av
+        }
+
+        if not v.finite() {
+            av ← 1.0 ∷ f32 / 0.0 ∷ f32
+        }
+
+        return av
+    }) coalesce 0.0 ∷ f32
+    max_acc[0] ← max_acc[0] ⊔ m
+}
+
+# Device-side parallel scaled sum of squares reading scale from a host scalar.
+# Keeps every term in [0, 1] when scale = max_abs > 0, preventing f32 overflow on large finite gradients.
+@ public
+kernel grad_scaled_sq_sum_accum<size R, size C>(tensor<f32, [R, C]> g, f32 scale, mut tensor<f32, [1]> acc) → void {
+    let f32 s ← ∑ from g at [r, c] thread lane let v ∴ (v / scale) * (v / scale)
+    acc[0] ← acc[0] + s
+}
+
+# Device-side parallel scaled sum of squares reading scale from a device scalar buffer
+# (`scale_buf[0]`, produced by `grad_abs_max_accum`) with zero intermediate host readback.
+@ public
+kernel grad_scaled_sq_sum_accum_dev<size R, size C>(tensor<f32, [R, C]> g, tensor<f32, [1]> scale_buf, mut tensor<f32, [1]> acc) → void {
+    let f32 s ← ∑ from g at [r, c] thread lane let v {
+        let f32 sc ← scale_buf[[0]]
+        mut f32 term ← 0.0 ∷ f32
+
+        if sc ≻ 0.0 ∷ f32 and sc.finite() {
+            let f32 q ← v / sc
+            term ← q * q
+        }
+
+        return term
+    }
+    acc[0] ← acc[0] + s
+}
+
+# Pack two device scalars (max_abs, scaled_sq_sum) into one 2-element tensor for a single host readback.
+@ public
+kernel pack_norm_pair(tensor<f32, [1]> max_acc, tensor<f32, [1]> sq_acc, mut tensor<f32, [2]> pair) → void {
+    for from pair at [i] thread lane {
+        if i ≡ 0 {
+            pair[[i]] ← max_acc[[0]]
+        }
+        else {
+            pair[[i]] ← sq_acc[[0]]
+        }
+    }
+}
+
 # Device-side parallel non-finite element count accumulated into bad_count[0] (f32) with zero host readback.
 @ public
 kernel grad_nonfinite_count_accum<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [1]> bad_count) → void {
@@ -1917,6 +1976,23 @@ test "adamw_update and adamw_update_clipped kernels match f64 oracle" {
     let list<f32> cnt_bad ↤ bad_acc
     assert not sq_bad[0].finite()
     assert cnt_bad[0] ≡ 2.0 ∷ f32
+
+    # Scaled squared-norm reduction handles finite gradients whose raw square sum overflows f32
+    let tf32[2, 1] gm_huge ← [[14000000000000000000.0], [14000000000000000000.0]] ↦ tf32[2, 1]
+    mut tf32[1] max_acc ← tf32[1] {}
+    optimize.zero_scalar_f32(mut max_acc)
+    optimize.grad_abs_max_accum(gm_huge, mut max_acc)
+    let list<f32> max_out ↤ max_acc
+    assert max_out[0] ≡ 14000000000000000000.0 ∷ f32
+    optimize.zero_scalar_f32(mut sq_acc)
+    optimize.grad_scaled_sq_sum_accum(gm_huge, max_out[0], mut sq_acc)
+    let list<f32> scaled_out ↤ sq_acc
+    assert scaled_out[0].approx(2.0 ∷ f32, 0.0001 ∷ f32)
+
+    optimize.zero_scalar_f32(mut max_acc)
+    optimize.grad_abs_max_accum(gm_bad, mut max_acc)
+    let list<f32> max_bad ↤ max_acc
+    assert not max_bad[0].finite()
 }
 
 test "clip_grad_norm scales active gradients and preserves inactive gradients" {
