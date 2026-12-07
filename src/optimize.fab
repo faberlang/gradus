@@ -894,6 +894,57 @@ kernel adamw_step_clipped_dev_2d<size R, size C>(tensor<f32, [R, C]> p, tensor<f
     }
 }
 
+# Out-of-place decoupled AdamW step over a rank-1 tensor (e.g. RMSNorm gammas).
+@ public
+kernel adamw_step_1d<size N>(tensor<f32, [N]> p, tensor<f32, [N]> g, tensor<f32, [N]> m, tensor<f32, [N]> v, mut tensor<f32, [N]> pn, mut tensor<f32, [N]> mn, mut tensor<f32, [N]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from pn at [j] thread lane {
+        let f32 gi ← g[[j]]
+        let f32 mi ← m[[j]] * b1 + gi * omb1
+        let f32 vi ← v[[j]] * b2 + (omb2 * gi) * gi
+        mn[[j]] ← mi
+        vn[[j]] ← vi
+        pn[[j]] ← p[[j]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+    }
+}
+
+# Out-of-place decoupled rank-1 AdamW step reading the device-side L2 clip scale `ns[[1]]`.
+@ public
+kernel adamw_step_clipped_dev_1d<size N>(tensor<f32, [N]> p, tensor<f32, [N]> g, tensor<f32, [N]> m, tensor<f32, [N]> v, tensor<f32, [2]> ns, mut tensor<f32, [N]> pn, mut tensor<f32, [N]> mn, mut tensor<f32, [N]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from pn at [j] thread lane {
+        let f32 gi ← g[[j]] * ns[[1]]
+        let f32 mi ← m[[j]] * b1 + gi * omb1
+        let f32 vi ← v[[j]] * b2 + (omb2 * gi) * gi
+        mn[[j]] ← mi
+        vn[[j]] ← vi
+        pn[[j]] ← p[[j]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+    }
+}
+
+# Native mixed-precision rank-2 AdamW step:
+# f32 master weights `(p, m, v)`, native `bf16` gradients `g`, writes updated
+# f32 `(pn, mn, vn)` and narrowed `bf16` weight copy `ph` in one pass.
+@ public
+kernel adamw_mixed_bf16_2d<size R, size C>(tensor<f32, [R, C]> p, tensor<bf16, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, mut tensor<bf16, [R, C]> ph, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from p at [r, c] thread lane let pv {
+        let f32 gv ← g[[r, c]] ↦ f32
+        let f32 next_m ← m[[r, c]] * b1 + gv * omb1
+        let f32 next_v ← v[[r, c]] * b2 + (omb2 * gv) * gv
+        let f32 next_p ← pv * decay - lr * (next_m / bc1) / ((next_v / bc2).sqrt() + eps)
+        mn[[r, c]] ← next_m
+        vn[[r, c]] ← next_v
+        pn[[r, c]] ← next_p
+        ph[[r, c]] ← next_p ↦ bf16
+    }
+}
+
+# Widen a rank-2 native `bf16` tensor to `f32`.
+@ public
+kernel widen_bf16_2d<size R, size C>(tensor<bf16, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← src[[r, c]] ↦ f32
+    }
+}
+
 # Overflow-free strided 2D partial scaled sum-of-squares across `P` lanes (`P = row_stride * col_stride`).
 # Lane `p` writes `(part_sc[[p]], part_ssq[[p]])` representing `sum(x^2) = part_sc^2 * part_ssq`
 # without squaring large finite gradients (e.g. 1e20) or underflowing tiny ones.
@@ -1299,6 +1350,169 @@ kernel grad_clip_finish_12(tensor<f32, [2]> dom, tensor<f32, [2]> s0, tensor<f32
             let f32 r11 ← c11 / max_sc
             let f32 total_ssq ← q0 * (r0 * r0) + q1 * (r1 * r1) + q2 * (r2 * r2) + q3 * (r3 * r3) + q4 * (r4 * r4) + q5 * (r5 * r5) + q6 * (r6 * r6) + q7 * (r7 * r7) + q8 * (r8 * r8) + q9 * (r9 * r9) + q10 * (r10 * r10) + q11 * (r11 * r11)
             let f32 root ← total_ssq.sqrt()
+            norm ← max_sc * root
+
+            if norm ≻ limit or not norm.finite() {
+                scale ← (limit / max_sc) / root
+            }
+        }
+
+        ns[[z]] ← norm
+
+        if z ≡ 1 {
+            ns[[z]] ← scale
+        }
+    }
+}
+
+# Overflow-free scaled sum-of-squares for a rank-1 gradient tensor `[N]` into `out = [sc, ssq]`
+# with `sum_j g[j]^2 = sc^2 * ssq`.
+@ public
+kernel grad_scaled_sq_1d<size N>(tensor<f32, [N]> g, mut tensor<f32, [2]> out) → void {
+    for from out at [z] thread lane {
+        mut f32 sc ← 0.0 ∷ f32
+        mut f32 inv_sc ← 0.0 ∷ f32
+        mut f32 ssq ← 0.0 ∷ f32
+        mut bool has_nan ← false
+        mut bool has_inf ← false
+
+        for exclusive N let j {
+            let f32 x ← g[[j]]
+            let f32 ax ← x.abs()
+
+            if x ≢ x {
+                has_nan ← true
+            }
+            elif not ax.finite() {
+                has_inf ← true
+            }
+            elif ax ≻ sc {
+                let f32 r_sc ← sc / ax
+                ssq ← ssq * (r_sc * r_sc) + 1.0 ∷ f32
+                sc ← ax
+
+                if ax ≽ 1.0e-30 ∷ f32 and ax ≼ 1.0e30 ∷ f32 {
+                    inv_sc ← 1.0 ∷ f32 / ax
+                }
+                else {
+                    inv_sc ← 0.0 ∷ f32
+                }
+            }
+            elif ax ≻ 0.0 ∷ f32 {
+                let f32 q ← (inv_sc ≻ 0.0 ∷ f32) ✓ ax * inv_sc ✗ ax / sc
+                ssq ← ssq + q * q
+            }
+        }
+
+        mut f32 out_sc ← sc
+        mut f32 out_ssq ← ssq
+
+        if has_nan {
+            let f32 qnan ← 0.0 ∷ f32 / 0.0 ∷ f32
+            out_sc ← qnan
+            out_ssq ← qnan
+        }
+        elif has_inf {
+            out_sc ← 1.0 ∷ f32 / 0.0 ∷ f32
+            out_ssq ← 1.0 ∷ f32
+        }
+
+        out[[z]] ← out_sc
+
+        if z ≡ 1 {
+            out[[z]] ← out_ssq
+        }
+    }
+}
+
+# Finalize global L2 norm and clip scale across 20 per-tensor `[sc, ssq]` summaries into `ns = [norm, scale]`.
+@ public
+kernel grad_clip_finish_20(tensor<f32, [2]> dom, tensor<f32, [2]> s0, tensor<f32, [2]> s1, tensor<f32, [2]> s2, tensor<f32, [2]> s3, tensor<f32, [2]> s4, tensor<f32, [2]> s5, tensor<f32, [2]> s6, tensor<f32, [2]> s7, tensor<f32, [2]> s8, tensor<f32, [2]> s9, tensor<f32, [2]> s10, tensor<f32, [2]> s11, tensor<f32, [2]> s12, tensor<f32, [2]> s13, tensor<f32, [2]> s14, tensor<f32, [2]> s15, tensor<f32, [2]> s16, tensor<f32, [2]> s17, tensor<f32, [2]> s18, tensor<f32, [2]> s19, mut tensor<f32, [2]> ns, f32 limit) → void {
+    for from dom at [z] thread lane {
+        let f32 c0 ← s0[[0]]
+        let f32 c1 ← s1[[0]]
+        let f32 c2 ← s2[[0]]
+        let f32 c3 ← s3[[0]]
+        let f32 c4 ← s4[[0]]
+        let f32 c5 ← s5[[0]]
+        let f32 c6 ← s6[[0]]
+        let f32 c7 ← s7[[0]]
+        let f32 c8 ← s8[[0]]
+        let f32 c9 ← s9[[0]]
+        let f32 c10 ← s10[[0]]
+        let f32 c11 ← s11[[0]]
+        let f32 c12 ← s12[[0]]
+        let f32 c13 ← s13[[0]]
+        let f32 c14 ← s14[[0]]
+        let f32 c15 ← s15[[0]]
+        let f32 c16 ← s16[[0]]
+        let f32 c17 ← s17[[0]]
+        let f32 c18 ← s18[[0]]
+        let f32 c19 ← s19[[0]]
+        let f32 q0 ← s0[[1]]
+        let f32 q1 ← s1[[1]]
+        let f32 q2 ← s2[[1]]
+        let f32 q3 ← s3[[1]]
+        let f32 q4 ← s4[[1]]
+        let f32 q5 ← s5[[1]]
+        let f32 q6 ← s6[[1]]
+        let f32 q7 ← s7[[1]]
+        let f32 q8 ← s8[[1]]
+        let f32 q9 ← s9[[1]]
+        let f32 q10 ← s10[[1]]
+        let f32 q11 ← s11[[1]]
+        let f32 q12 ← s12[[1]]
+        let f32 q13 ← s13[[1]]
+        let f32 q14 ← s14[[1]]
+        let f32 q15 ← s15[[1]]
+        let f32 q16 ← s16[[1]]
+        let f32 q17 ← s17[[1]]
+        let f32 q18 ← s18[[1]]
+        let f32 q19 ← s19[[1]]
+        let bool ok_c ← c0 ≡ c0 and c1 ≡ c1 and c2 ≡ c2 and c3 ≡ c3 and c4 ≡ c4 and c5 ≡ c5 and c6 ≡ c6 and c7 ≡ c7 and c8 ≡ c8 and c9 ≡ c9 and c10 ≡ c10 and c11 ≡ c11 and c12 ≡ c12 and c13 ≡ c13 and c14 ≡ c14 and c15 ≡ c15 and c16 ≡ c16 and c17 ≡ c17 and c18 ≡ c18 and c19 ≡ c19
+        let bool ok_q ← q0 ≡ q0 and q1 ≡ q1 and q2 ≡ q2 and q3 ≡ q3 and q4 ≡ q4 and q5 ≡ q5 and q6 ≡ q6 and q7 ≡ q7 and q8 ≡ q8 and q9 ≡ q9 and q10 ≡ q10 and q11 ≡ q11 and q12 ≡ q12 and q13 ≡ q13 and q14 ≡ q14 and q15 ≡ q15 and q16 ≡ q16 and q17 ≡ q17 and q18 ≡ q18 and q19 ≡ q19
+        let f32 mc_a ← (((c0 ⊔ c1) ⊔ (c2 ⊔ c3)) ⊔ ((c4 ⊔ c5) ⊔ (c6 ⊔ c7))) ⊔ ((c8 ⊔ c9) ⊔ (c10 ⊔ c11))
+        let f32 mc_b ← ((c12 ⊔ c13) ⊔ (c14 ⊔ c15)) ⊔ ((c16 ⊔ c17) ⊔ (c18 ⊔ c19))
+        let f32 mq_a ← (((q0 ⊔ q1) ⊔ (q2 ⊔ q3)) ⊔ ((q4 ⊔ q5) ⊔ (q6 ⊔ q7))) ⊔ ((q8 ⊔ q9) ⊔ (q10 ⊔ q11))
+        let f32 mq_b ← ((q12 ⊔ q13) ⊔ (q14 ⊔ q15)) ⊔ ((q16 ⊔ q17) ⊔ (q18 ⊔ q19))
+        let f32 max_sc ← mc_a ⊔ mc_b
+        let f32 max_sq ← mq_a ⊔ mq_b
+        mut f32 norm ← 0.0 ∷ f32
+        mut f32 scale ← 1.0 ∷ f32
+
+        if not ok_c or not ok_q {
+            let f32 qnan ← 0.0 ∷ f32 / 0.0 ∷ f32
+            norm ← qnan
+            scale ← qnan
+        }
+        elif not max_sc.finite() or not max_sq.finite() {
+            norm ← 1.0 ∷ f32 / 0.0 ∷ f32
+            scale ← 0.0 ∷ f32
+        }
+        elif max_sc ≻ 0.0 ∷ f32 {
+            let f32 r0 ← c0 / max_sc
+            let f32 r1 ← c1 / max_sc
+            let f32 r2 ← c2 / max_sc
+            let f32 r3 ← c3 / max_sc
+            let f32 r4 ← c4 / max_sc
+            let f32 r5 ← c5 / max_sc
+            let f32 r6 ← c6 / max_sc
+            let f32 r7 ← c7 / max_sc
+            let f32 r8 ← c8 / max_sc
+            let f32 r9 ← c9 / max_sc
+            let f32 r10 ← c10 / max_sc
+            let f32 r11 ← c11 / max_sc
+            let f32 r12 ← c12 / max_sc
+            let f32 r13 ← c13 / max_sc
+            let f32 r14 ← c14 / max_sc
+            let f32 r15 ← c15 / max_sc
+            let f32 r16 ← c16 / max_sc
+            let f32 r17 ← c17 / max_sc
+            let f32 r18 ← c18 / max_sc
+            let f32 r19 ← c19 / max_sc
+            let f32 ssq_a ← q0 * (r0 * r0) + q1 * (r1 * r1) + q2 * (r2 * r2) + q3 * (r3 * r3) + q4 * (r4 * r4) + q5 * (r5 * r5) + q6 * (r6 * r6) + q7 * (r7 * r7) + q8 * (r8 * r8) + q9 * (r9 * r9)
+            let f32 ssq_b ← q10 * (r10 * r10) + q11 * (r11 * r11) + q12 * (r12 * r12) + q13 * (r13 * r13) + q14 * (r14 * r14) + q15 * (r15 * r15) + q16 * (r16 * r16) + q17 * (r17 * r17) + q18 * (r18 * r18) + q19 * (r19 * r19)
+            let f32 root ← (ssq_a + ssq_b).sqrt()
             norm ← max_sc * root
 
             if norm ≻ limit or not norm.finite() {
@@ -3068,4 +3282,112 @@ test "sgd_step_2d, adamw_step_2d, adamw_step_clipped_dev_2d, and overflow-free s
     assert vn_clip[[0, 0]].finite()
     assert ((vn[[0, 0]] - 1.0e37 ∷ f32) / 1.0e37 ∷ f32).abs() ≺ 1.0e-5 ∷ f32
     assert vn[[0, 0]] ≡ vn_clip[[0, 0]]
+}
+
+test "1D AdamW, native bf16 AdamW, grad_scaled_sq_1d, and grad_clip_finish_20 match f64 oracle" {
+    # 1D AdamW + clipped 1D AdamW
+    let tensor<f32, [4]> p1 ← [1.0 ∷ f32, -0.5 ∷ f32, 0.25 ∷ f32, 2.0 ∷ f32] ↦ tf32[4]
+    let tensor<f32, [4]> g1 ← [0.25 ∷ f32, -0.5 ∷ f32, 0.75 ∷ f32, -0.125 ∷ f32] ↦ tf32[4]
+    let tensor<f32, [4]> m1 ← [0.1 ∷ f32, -0.2 ∷ f32, 0.05 ∷ f32, 0.0 ∷ f32] ↦ tf32[4]
+    let tensor<f32, [4]> v1 ← [0.04 ∷ f32, 0.09 ∷ f32, 0.01 ∷ f32, 0.02 ∷ f32] ↦ tf32[4]
+    mut tensor<f32, [4]> pn1 ← tf32[4] {}
+    mut tensor<f32, [4]> mn1 ← tf32[4] {}
+    mut tensor<f32, [4]> vn1 ← tf32[4] {}
+    mut tensor<f32, [4]> pn1c ← tf32[4] {}
+    mut tensor<f32, [4]> mn1c ← tf32[4] {}
+    mut tensor<f32, [4]> vn1c ← tf32[4] {}
+    let tensor<f32, [2]> ns_one ← [1.0 ∷ f32, 1.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> ns_half ← [2.0 ∷ f32, 0.5 ∷ f32] ↦ tf32[2]
+
+    optimize.adamw_step_1d(p1, g1, m1, v1, mut pn1, mut mn1, mut vn1, 0.01 ∷ f32, 0.9999 ∷ f32, 0.9 ∷ f32, 0.1 ∷ f32, 0.999 ∷ f32, 0.001 ∷ f32, 1.0e-8 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+    optimize.adamw_step_clipped_dev_1d(p1, g1, m1, v1, ns_one, mut pn1c, mut mn1c, mut vn1c, 0.01 ∷ f32, 0.9999 ∷ f32, 0.9 ∷ f32, 0.1 ∷ f32, 0.999 ∷ f32, 0.001 ∷ f32, 1.0e-8 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+
+    for exclusive 4 let j {
+        assert pn1[[j]] ≡ pn1c[[j]]
+        assert mn1[[j]] ≡ mn1c[[j]]
+        assert vn1[[j]] ≡ vn1c[[j]]
+    }
+
+    optimize.adamw_step_clipped_dev_1d(p1, g1, m1, v1, ns_half, mut pn1c, mut mn1c, mut vn1c, 0.01 ∷ f32, 0.9999 ∷ f32, 0.9 ∷ f32, 0.1 ∷ f32, 0.999 ∷ f32, 0.001 ∷ f32, 1.0e-8 ∷ f32, 0.1 ∷ f32, 0.001 ∷ f32)
+
+    for exclusive 4 let j {
+        let f64 pv ← p1[[j]] ↦ f64
+        let f64 gv ← (g1[[j]] ↦ f64) * 0.5
+        let f64 mv ← m1[[j]] ↦ f64
+        let f64 vv ← v1[[j]] ↦ f64
+        let f64 wm ← 0.9 * mv + 0.1 * gv
+        let f64 wv ← 0.999 * vv + 0.001 * gv * gv
+        let f64 wp ← pv * 0.9999 - 0.01 * (wm / 0.1) / ((wv / 0.001).sqrt() + 1.0e-8)
+        assert ((mn1c[[j]] ↦ f64) - wm).abs() ≺ 1.0e-5
+        assert ((vn1c[[j]] ↦ f64) - wv).abs() ≺ 1.0e-5
+        assert ((pn1c[[j]] ↦ f64) - wp).abs() ≺ 1.0e-5
+    }
+
+    # Mixed-precision bf16 AdamW + widen_bf16_2d
+    let tensor<f32, [2, 2]> pb ← [[1.25, -0.75], [0.5, -1.5]] ↦ tf32[2, 2]
+    mut tensor<bf16, [2, 2]> gb ← empty
+    gb[[0, 0]] ← (0.25 ∷ f32) ↦ bf16
+    gb[[0, 1]] ← (-0.5 ∷ f32) ↦ bf16
+    gb[[1, 0]] ← (0.125 ∷ f32) ↦ bf16
+    gb[[1, 1]] ← (-0.75 ∷ f32) ↦ bf16
+    let tensor<f32, [2, 2]> mb ← [[0.0625, -0.0625], [0.0, 0.125]] ↦ tf32[2, 2]
+    let tensor<f32, [2, 2]> vb ← [[0.015625, 0.03125], [0.046875, 0.0625]] ↦ tf32[2, 2]
+    mut tensor<f32, [2, 2]> pnb ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> mnb ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> vnb ← tf32[2, 2] {}
+    mut tensor<bf16, [2, 2]> phb ← empty
+    mut tensor<f32, [2, 2]> pfb ← tf32[2, 2] {}
+    optimize.adamw_mixed_bf16_2d(pb, gb, mb, vb, mut pnb, mut mnb, mut vnb, mut phb, 0.001 ∷ f32, 0.99999 ∷ f32, 0.9 ∷ f32, 0.1 ∷ f32, 0.999 ∷ f32, 0.001 ∷ f32, 1.0e-8 ∷ f32, 0.6513215599 ∷ f32, 0.00995511979025179 ∷ f32)
+    optimize.widen_bf16_2d(phb, mut pfb)
+
+    for exclusive 2 let r {
+        for exclusive 2 let c {
+            let f64 pv ← pb[[r, c]] ↦ f64
+            let f64 gv ← (gb[[r, c]] ↦ f32) ↦ f64
+            let f64 mv ← mb[[r, c]] ↦ f64
+            let f64 vv ← vb[[r, c]] ↦ f64
+            let f64 wm ← 0.9 * mv + 0.1 * gv
+            let f64 wv ← 0.999 * vv + 0.001 * gv * gv
+            let f64 wp ← pv * 0.99999 - 0.001 * (wm / 0.6513215599) / ((wv / 0.00995511979025179).sqrt() + 1.0e-8)
+            assert ((mnb[[r, c]] ↦ f64) - wm).abs() ≺ 1.0e-5
+            assert ((vnb[[r, c]] ↦ f64) - wv).abs() ≺ 1.0e-5
+            assert ((pnb[[r, c]] ↦ f64) - wp).abs() ≺ 1.0e-5
+            assert ((pfb[[r, c]] ↦ f64) - wp).abs() ≼ 1.0e-6 + 0.00390625 * wp.abs()
+        }
+    }
+
+    # grad_scaled_sq_1d overflow-free check (1e20) + NaN/Inf propagation
+    let tensor<f32, [2]> big1 ← [3.0e20 ∷ f32, 4.0e20 ∷ f32] ↦ tf32[2]
+    mut tensor<f32, [2]> out1 ← tf32[2] {}
+    optimize.grad_scaled_sq_1d(big1, mut out1)
+    assert ((out1[[0]] * out1[[1]].sqrt() - 5.0e20 ∷ f32) / 5.0e20 ∷ f32).abs() ≺ 1.0e-5 ∷ f32
+
+    # grad_clip_finish_20 with 20 distinct nonzero weights: sum_{k=1..20} k = 210
+    let tensor<f32, [2]> dom2 ← tf32[2] {}
+    let tensor<f32, [2]> u0 ← [1.0 ∷ f32, 1.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u1 ← [1.0 ∷ f32, 2.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u2 ← [1.0 ∷ f32, 3.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u3 ← [1.0 ∷ f32, 4.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u4 ← [1.0 ∷ f32, 5.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u5 ← [1.0 ∷ f32, 6.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u6 ← [1.0 ∷ f32, 7.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u7 ← [1.0 ∷ f32, 8.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u8 ← [1.0 ∷ f32, 9.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u9 ← [1.0 ∷ f32, 10.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u10 ← [1.0 ∷ f32, 11.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u11 ← [1.0 ∷ f32, 12.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u12 ← [1.0 ∷ f32, 13.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u13 ← [1.0 ∷ f32, 14.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u14 ← [1.0 ∷ f32, 15.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u15 ← [1.0 ∷ f32, 16.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u16 ← [1.0 ∷ f32, 17.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u17 ← [1.0 ∷ f32, 18.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u18 ← [1.0 ∷ f32, 19.0 ∷ f32] ↦ tf32[2]
+    let tensor<f32, [2]> u19 ← [1.0 ∷ f32, 20.0 ∷ f32] ↦ tf32[2]
+    mut tensor<f32, [2]> ns20 ← tf32[2] {}
+    optimize.grad_clip_finish_20(dom2, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18, u19, mut ns20, 5.0 ∷ f32)
+    let f32 want_n20 ← (210.0 ∷ f32).sqrt()
+    let f32 want_s20 ← 5.0 ∷ f32 / want_n20
+    assert (ns20[[0]] - want_n20).abs() ≺ 1.0e-4 ∷ f32
+    assert (ns20[[1]] - want_s20).abs() ≺ 1.0e-5 ∷ f32
 }

@@ -1,0 +1,139 @@
++++ toml
+locale = "en"
+
++++ faber
+# Shape-generic 2D packed-head split-half RoPE forward and backward kernels,
+# admitted on Cranelift CPU, Metal, and CUDA KIR.
+#
+# Public import: import from "gradus:rope_bwd" let rope_k
+# Zero imports: self-contained under the compiler's kernel subset.
+#
+# Layout:
+#   x, y, d, dx : [T, C] where each head has width `2 * H` (split-half pairs
+#                 `(c, c + H)` for `c % (2 * H) < H`).
+#   cs, sn      : [T, H] precomputed cosine and sine tables per position `t`
+#                 and half-head pair index `p in 0..H`.
+#
+# Forward rotation:
+#   y[t, c]     = x[t, c] * cos[t, p] - x[t, c + H] * sin[t, p]   (first half)
+#   y[t, c + H] = x[t, c + H] * cos[t, p] + x[t, c] * sin[t, p]   (second half)
+#
+# Backward (exact orthogonal transpose):
+#   dx[t, c]     = d[t, c] * cos[t, p] + d[t, c + H] * sin[t, p]  (first half)
+#   dx[t, c + H] = d[t, c + H] * cos[t, p] - d[t, c] * sin[t, p]  (second half)
+
+@ public
+kernel rope_forward_2d<size T, size C, size H>(tensor<f32, [T, C]> x, tensor<f32, [T, H]> cs, tensor<f32, [T, H]> sn, mut tensor<f32, [T, C]> y) → void {
+    let i32 half ← H ↦ i32 ⊥ 1
+
+    for from y at [t, c] thread lane {
+        mut f32 out ← x[[t, c]]
+
+        if half ≻ 0 {
+            let i32 q ← c / half
+            let i32 p ← c % half
+
+            if p ≽ 0 and p ≺ H {
+                if (q % 2) ≡ 0 {
+                    let i32 partner ← c + half
+
+                    if partner ≽ 0 and partner ≺ C {
+                        out ← x[[t, c]] * cs[[t, p]] - x[[t, partner]] * sn[[t, p]]
+                    }
+                }
+                else {
+                    let i32 partner ← c - half
+
+                    if partner ≽ 0 and partner ≺ C {
+                        out ← x[[t, c]] * cs[[t, p]] + x[[t, partner]] * sn[[t, p]]
+                    }
+                }
+            }
+        }
+
+        y[[t, c]] ← out
+    }
+}
+
+@ public
+kernel rope_backward_2d<size T, size C, size H>(tensor<f32, [T, C]> d, tensor<f32, [T, H]> cs, tensor<f32, [T, H]> sn, mut tensor<f32, [T, C]> dx) → void {
+    let i32 half ← H ↦ i32 ⊥ 1
+
+    for from dx at [t, c] thread lane {
+        mut f32 out ← d[[t, c]]
+
+        if half ≻ 0 {
+            let i32 q ← c / half
+            let i32 p ← c % half
+
+            if p ≽ 0 and p ≺ H {
+                if (q % 2) ≡ 0 {
+                    let i32 partner ← c + half
+
+                    if partner ≽ 0 and partner ≺ C {
+                        out ← d[[t, c]] * cs[[t, p]] + d[[t, partner]] * sn[[t, p]]
+                    }
+                }
+                else {
+                    let i32 partner ← c - half
+
+                    if partner ≽ 0 and partner ≺ C {
+                        out ← d[[t, c]] * cs[[t, p]] - d[[t, partner]] * sn[[t, p]]
+                    }
+                }
+            }
+        }
+
+        dx[[t, c]] ← out
+    }
+}
+
++++ faber test
+import from "gradus:rope_bwd" let rope_k
+
+fn close(f64 a, f64 b, f64 tol) → bool {
+    return (a - b).abs() ≼ tol
+}
+
+test "rope_forward_2d and rope_backward_2d are orthogonal inverses and match f64 oracle" {
+    # T = 4, 3 heads of width 6 (H = 3, C = 18).
+    mut tensor<f32, [4, 18]> x ← tf32[4, 18] {}
+    mut tensor<f32, [4, 3]> cs ← tf32[4, 3] {}
+    mut tensor<f32, [4, 3]> sn ← tf32[4, 3] {}
+
+    for exclusive 4 let t {
+        for exclusive 3 let p {
+            let f64 angle ← ((t + 1) ↦ f64) * 0.37 / ((p + 1) ↦ f64)
+            cs[[t, p]] ← angle.cos() ↦ f32
+            sn[[t, p]] ← angle.sin() ↦ f32
+        }
+
+        for exclusive 18 let c {
+            x[[t, c]] ← (((t * 5 + c * 3 + 1) % 11 - 5) ↦ f32) * 0.25 ∷ f32
+        }
+    }
+
+    mut tensor<f32, [4, 18]> y ← tf32[4, 18] {}
+    mut tensor<f32, [4, 18]> rt ← tf32[4, 18] {}
+    rope_k.rope_forward_2d(x, cs, sn, mut y)
+    rope_k.rope_backward_2d(y, cs, sn, mut rt)
+
+    for exclusive 4 let t {
+        for exclusive 18 let c {
+            let int j ← c % 6
+            let int p ← j % 3
+            let f64 cv ← cs[[t, p]] ↦ f64
+            let f64 sv ← sn[[t, p]] ↦ f64
+            mut f64 want_y ← 0.0
+
+            if j ≺ 3 {
+                want_y ← (x[[t, c]] ↦ f64) * cv - (x[[t, c + 3]] ↦ f64) * sv
+            }
+            else {
+                want_y ← (x[[t, c]] ↦ f64) * cv + (x[[t, c - 3]] ↦ f64) * sv
+            }
+            assert close(y[[t, c]] ↦ f64, want_y, 1.0e-5)
+            assert close(rt[[t, c]] ↦ f64, x[[t, c]] ↦ f64, 1.0e-5)
+        }
+    }
+}
