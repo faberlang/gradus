@@ -64,7 +64,7 @@ That is a category error against live law:
 | --- | --- | --- |
 | `src/tensor.fab` (materialization, ~L61–67) | A validated `NumericBlock` is turned into a typed compiler tensor by the consumer, which pins the static shape (`t.data ↦ tensor<f32, [2,2]>`) | Never pins. The bag is the graph. |
 | Wave 0 ruling 2026-08-26 | Envelope, not a math object. Weights exit **at load**. A carrier never crosses a kernel boundary. Activations are the only remaining staged tenant, and only until shape-generic admission lands. | Weights stay bags through every layer and the lm_head. |
-| `src/math.fab` | Production split already exists: `@ kernel add<size M, size N>(tensor<f32, [M, N]>…)` vs leftover `add_carrier` | Dense calls `nn.linear_carrier` / `nn.rmsnorm` / `transformer.dense_block` — all bags. |
+| `src/math.fab` | Production split already exists: `@ kernel add<size M, size N>(tensor<f32, [M, N]>…)` vs leftover `add_carrier` | At the time, dense called carrier primitives and the staged transformer block — all bags. |
 | `src/nn.fab` | Typed `linear<size M, K, N>` already landed (~L351) | Dense does not use it. `rmsnorm` (~L508) is still a bag. |
 
 Observable slop in `dense.fab` is the tax of staying on the envelope:
@@ -194,10 +194,9 @@ belong to `gradus:kernel`.
 
 ### Forbidden fake rewrite
 
-Tidying `dense.fab` (DRY the four loops, keep calling today’s
-`transformer.dense_block(NumericBlock, …) → NumericBlock`) is out of
-scope. That hides the carrier one stack frame down and does not satisfy
-the invariant.
+Tidying `dense.fab` (DRY the four loops while keeping the former
+bag-in, bag-out transformer block) is out of scope. That hides the carrier
+one stack frame down and does not satisfy the invariant.
 
 ### Non-goals
 
