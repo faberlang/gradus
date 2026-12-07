@@ -263,50 +263,13 @@ Reserved data-module import surface; no public functions are currently declared.
 
 ## gradus:decode
 
-One-token decode, prefill, explicit sessions, cancellation, replica-loop mechanics, and cached decode.
+Explicit sessions, cancellation, and deterministic replay.
 
 **Source**: `src/decode.fab`
 
 ### Public types
 
 - `union DecodeError` — IdOutOfRange, InvalidPosition, LimitReached, InvalidDecoder, ShapeMismatch, DtypeMismatch, ElementMismatch, Incompatible, InvalidDimension, Cancelled, SamplingFailure
-- `class Weights`
-  - fields: tensor.NumericBlock ln1_s, tensor.NumericBlock ln1_o, tensor.NumericBlock wq, tensor.NumericBlock bq, tensor.NumericBlock wk, tensor.NumericBlock bk, tensor.NumericBlock wv, tensor.NumericBlock bv, tensor.NumericBlock wo, tensor.NumericBlock bo, tensor.NumericBlock ln2_s, tensor.NumericBlock ln2_o, tensor.NumericBlock wf1, tensor.NumericBlock bf1, tensor.NumericBlock wf2, tensor.NumericBlock bf2, tensor.NumericBlock ln3_s, tensor.NumericBlock ln3_o
-  - methods:
-    - `fn ln1_s() → tensor.NumericBlock`
-    - `fn ln1_o() → tensor.NumericBlock`
-    - `fn wq() → tensor.NumericBlock`
-    - `fn bq() → tensor.NumericBlock`
-    - `fn wk() → tensor.NumericBlock`
-    - `fn bk() → tensor.NumericBlock`
-    - `fn wv() → tensor.NumericBlock`
-    - `fn bv() → tensor.NumericBlock`
-    - `fn wo() → tensor.NumericBlock`
-    - `fn bo() → tensor.NumericBlock`
-    - `fn ln2_s() → tensor.NumericBlock`
-    - `fn ln2_o() → tensor.NumericBlock`
-    - `fn wf1() → tensor.NumericBlock`
-    - `fn bf1() → tensor.NumericBlock`
-    - `fn wf2() → tensor.NumericBlock`
-    - `fn bf2() → tensor.NumericBlock`
-    - `fn ln3_s() → tensor.NumericBlock`
-    - `fn ln3_o() → tensor.NumericBlock`
-- `class Decoder`
-  - fields: tensor.NumericBlock table, Weights weights, tensor.NumericBlock projection, tensor.NumericBlock projection_bias, f32 scale, int vocabulary, int context, int dimension
-  - methods:
-    - `fn table() → tensor.NumericBlock`
-    - `fn weights() → Weights`
-    - `fn projection() → tensor.NumericBlock`
-    - `fn projection_bias() → tensor.NumericBlock`
-    - `fn scale() → f32`
-    - `fn vocabulary() → int`
-    - `fn context() → int`
-    - `fn dimension() → int`
-- `class DecodeStep`
-  - fields: tensor.NumericBlock logits, kv.KVCache state
-  - methods:
-    - `fn logits() → tensor.NumericBlock`
-    - `fn state() → kv.KVCache`
 - `class Session`
   - fields: int position, int context
   - methods:
@@ -320,13 +283,6 @@ One-token decode, prefill, explicit sessions, cancellation, replica-loop mechani
 ### Public functions
 
 - `fn message(DecodeError e) → string`
-- `fn construct_weights(tensor.NumericBlock ln1_s, tensor.NumericBlock ln1_o, tensor.NumericBlock wq, tensor.NumericBlock bq, tensor.NumericBlock wk, tensor.NumericBlock bk, tensor.NumericBlock wv, tensor.NumericBlock bv, tensor.NumericBlock wo, tensor.NumericBlock bo, tensor.NumericBlock ln2_s, tensor.NumericBlock ln2_o, tensor.NumericBlock wf1, tensor.NumericBlock bf1, tensor.NumericBlock wf2, tensor.NumericBlock bf2, tensor.NumericBlock ln3_s, tensor.NumericBlock ln3_o) → Weights`
-- `fn construct_decoder(tensor.NumericBlock table, Weights weights, tensor.NumericBlock projection, tensor.NumericBlock projection_bias, f32 scale, int vocabulary, int context, int dimension) → Decoder ⇥ DecodeError`
-- `fn default() → Decoder`
-- `fn decode_data(int token_id, int position, Decoder m) → tensor.NumericBlock ⇥ DecodeError`
-- `fn default_step() → DecodeStep`
-- `fn decode_cached(int token_id, int position, Decoder m, kv.KVCache layer) → DecodeStep ⇥ DecodeError`
-- `fn prefill(list<int> tokens, Decoder m) → tensor.NumericBlock ⇥ DecodeError`
 - `fn fresh_session(int context) → Session ⇥ DecodeError`
 - `fn default_session() → Session`
 - `fn advance(Session s) → Session ⇥ DecodeError`
