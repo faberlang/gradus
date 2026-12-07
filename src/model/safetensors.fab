@@ -159,6 +159,7 @@ class SelectedTensor {
 class Token {
     mut int kind
     mut string payload
+    mut string decoded
 }
 
 # Extracted row structure after the header walk.
@@ -166,16 +167,18 @@ class Structure {
     mut list<string> meta_keys
     mut list<string> meta_values
     mut list<string> names
+    mut list<string> decoded_names
     mut list<string> dtypes
     mut list<list<int>> shapes
     mut list<int> starts
     mut list<int> end
 }
 
-# String-lexer result: new index + decoded value.
+# String-lexer result: new index + surface payload + RFC-8259 decoded value.
 class StringValue {
     mut int pos
     mut string payload
+    mut string decoded
 }
 
 # Metadata-object parse result.
@@ -243,6 +246,61 @@ fn is_digit_byte(b8 c) → bool {
 fn is_hex_byte(b8 c) → bool {
     let char ch ← (c ↦ u8) ↦ char via code ⊥ '?'
     return (ch ≽ '0' and ch ≼ '9') or (ch ≽ 'a' and ch ≼ 'f') or (ch ≽ 'A' and ch ≼ 'F')
+}
+
+fn hex_byte_value(b8 c) → int ⇥ SafetensorError {
+    let int v ← (c ↦ u8) ↦ int
+
+    if v ≽ 48 and v ≼ 57 then return v - 48
+
+    if v ≽ 65 and v ≼ 70 then return v - 55
+
+    if v ≽ 97 and v ≼ 102 then return v - 87
+
+    throw variant BadFormat { message = "malformed \\u escape" }
+}
+
+fn read_u16_hex(list<b8> h, int start) → int ⇥ SafetensorError {
+    require start + 3 ≺ h.length() throw variant BadFormat { message = "truncated \\u escape" }
+
+    let int d0 ← hex_byte_value(h.get(start) coalesce 0x00 ∷ b8)
+    let int d1 ← hex_byte_value(h.get(start + 1) coalesce 0x00 ∷ b8)
+    let int d2 ← hex_byte_value(h.get(start + 2) coalesce 0x00 ∷ b8)
+    let int d3 ← hex_byte_value(h.get(start + 3) coalesce 0x00 ∷ b8)
+    return (d0 ⇐ 12) + (d1 ⇐ 8) + (d2 ⇐ 4) + d3
+}
+
+fn codepoint_to_utf8_string(int cp) → string ⇥ SafetensorError {
+    mut list<b8> bytes ← empty
+
+    if cp ≽ 0 and cp ≼ 0x7f {
+        bytes.append((cp ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    }
+    elif cp ≼ 0x7ff {
+        bytes.append(((0xc0 + (cp ⇒ 6)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        bytes.append(((0x80 + (cp ∧ 0x3f)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    }
+    elif cp ≼ 0xffff {
+        bytes.append(((0xe0 + (cp ⇒ 12)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        bytes.append(((0x80 + ((cp ⇒ 6) ∧ 0x3f)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        bytes.append(((0x80 + (cp ∧ 0x3f)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    }
+    elif cp ≼ 0x10ffff {
+        bytes.append(((0xf0 + (cp ⇒ 18)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        bytes.append(((0x80 + ((cp ⇒ 12) ∧ 0x3f)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        bytes.append(((0x80 + ((cp ⇒ 6) ∧ 0x3f)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        bytes.append(((0x80 + (cp ∧ 0x3f)) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    }
+    else {
+        throw variant BadFormat { message = "invalid Unicode codepoint in \\u escape" }
+    }
+
+    do {
+        return bytes ↦ string
+    }
+    catch err {
+        throw variant BadFormat { message = "invalid UTF-8 encoding for \\u escape" }
+    }
 }
 
 # Whole-digest predicate: exactly 64 lowercase hex characters.
@@ -334,12 +392,16 @@ fn word_at(list<b8> h, int pos, string word) → bool {
 }
 
 # Parse a JSON string starting at byte offset i (the opening quote). Handles
-# the standard escapes; \uXXXX is form-validated (4 hex digits) and
-# preserved verbatim (no codepoint intrinsic — compiler-boundary note
-# above). Unescaped text is carried as whole spans between escapes; the
-# five unescaped control bytes that JSON forbids here fail closed.
-fn read_string(list<b8> h, int i) → StringValue ⇥ SafetensorError {
+# standard escapes and RFC-8259 `\uXXXX` (including UTF-16 surrogate pairs,
+# rejecting lone surrogates). `decoded` always holds the full UTF-8 decoded
+# string (used for duplicate detection and `parse_container`); when
+# `decode_unicode` is false (legacy `admit`/`inspect`), control escapes
+# (`< 0x20`, emitted by `encode_f32_tensors`) decode to UTF-8 in `payload` so
+# writer-emitted names stay distinct, while printable `\uXXXX` escapes stay
+# verbatim in `payload`.
+fn read_string(list<b8> h, int i, bool decode_unicode) → StringValue ⇥ SafetensorError {
     mut string payload ← ""
+    mut string decoded ← ""
     mut int pos ← i + 1
     mut int span ← pos
 
@@ -347,12 +409,16 @@ fn read_string(list<b8> h, int i) → StringValue ⇥ SafetensorError {
         let b8 c ← h.get(pos) coalesce 0x00 ∷ b8
 
         if c ≡ 0x22 ∷ b8 {
-            payload ← payload + span_text(h, span, pos)
-            return StringValue { pos = pos + 1, payload = payload }
+            let string tail ← span_text(h, span, pos)
+            payload ← payload + tail
+            decoded ← decoded + tail
+            return StringValue { pos = pos + 1, payload = payload, decoded = decoded }
         }
 
         if c ≡ 0x5c ∷ b8 {
-            payload ← payload + span_text(h, span, pos)
+            let string prefix ← span_text(h, span, pos)
+            payload ← payload + prefix
+            decoded ← decoded + prefix
 
             require pos + 1 ≺ h.length() throw variant BadFormat { message = "unterminated string escape" }
 
@@ -360,46 +426,85 @@ fn read_string(list<b8> h, int i) → StringValue ⇥ SafetensorError {
 
             if e ≡ 0x22 ∷ b8 {
                 payload ← payload + «"»
+                decoded ← decoded + «"»
                 pos ← pos + 2
             }
             elif e ≡ 0x5c ∷ b8 {
                 payload ← payload + "\\"
+                decoded ← decoded + "\\"
                 pos ← pos + 2
             }
             elif e ≡ 0x2f ∷ b8 {
                 payload ← payload + "/"
+                decoded ← decoded + "/"
                 pos ← pos + 2
             }
             elif e ≡ 0x6e ∷ b8 {
                 payload ← payload + "\n"
+                decoded ← decoded + "\n"
                 pos ← pos + 2
             }
             elif e ≡ 0x72 ∷ b8 {
                 payload ← payload + "\r"
+                decoded ← decoded + "\r"
                 pos ← pos + 2
             }
             elif e ≡ 0x74 ∷ b8 {
                 payload ← payload + "\t"
+                decoded ← decoded + "\t"
                 pos ← pos + 2
             }
             elif e ≡ 0x62 ∷ b8 {
                 payload ← payload + "\u{08}"
+                decoded ← decoded + "\u{08}"
                 pos ← pos + 2
             }
             elif e ≡ 0x66 ∷ b8 {
                 payload ← payload + "\u{0C}"
+                decoded ← decoded + "\u{0C}"
                 pos ← pos + 2
             }
             elif e ≡ 0x75 ∷ b8 {
-                require pos + 5 ≺ h.length() throw variant BadFormat { message = "truncated \\u escape" }
+                let int u0 ← read_u16_hex(h, pos + 2)
 
-                for exclusive 4 let j {
-                    require is_hex_byte(h.get(pos + 2 + j) coalesce 0x00 ∷ b8) throw variant BadFormat { message = "malformed \\u escape" }
+                if u0 ≽ 0xd800 and u0 ≼ 0xdbff {
+                    require pos + 11 ≺ h.length() throw variant BadFormat { message = "unpaired high surrogate in \\u escape" }
+
+                    require (h.get(pos + 6) coalesce 0x00 ∷ b8) ≡ 0x5c ∷ b8 and (h.get(pos + 7) coalesce 0x00 ∷ b8) ≡ 0x75 ∷ b8 throw variant BadFormat { message = "unpaired high surrogate in \\u escape" }
+
+                    let int u1 ← read_u16_hex(h, pos + 8)
+
+                    require u1 ≽ 0xdc00 and u1 ≼ 0xdfff throw variant BadFormat { message = "invalid low surrogate in \\u escape" }
+
+                    let int cp ← 0x10000 + ((u0 - 0xd800) ⇐ 10) + (u1 - 0xdc00)
+                    let string u_str ← codepoint_to_utf8_string(cp)
+                    decoded ← decoded + u_str
+
+                    if decode_unicode {
+                        payload ← payload + u_str
+                    }
+                    else {
+                        payload ← payload + span_text(h, pos, pos + 12)
+                    }
+
+                    pos ← pos + 12
                 }
+                elif u0 ≽ 0xdc00 and u0 ≼ 0xdfff {
+                    throw variant BadFormat { message = "unpaired low surrogate in \\u escape" }
+                }
+                else {
+                    let string u_str ← codepoint_to_utf8_string(u0)
+                    decoded ← decoded + u_str
 
-                # \uXXXX is preserved verbatim: the raw 6 escape bytes.
-                payload ← payload + span_text(h, pos, pos + 6)
-                pos ← pos + 6
+                    if decode_unicode or u0 ≺ 32 {
+                        payload ← payload + u_str
+                    }
+                    else {
+                        payload ← payload + span_text(h, pos, pos + 6)
+                    }
+
+                    pos ← pos + 6
+                }
             }
             else {
                 throw variant BadFormat { message = "unknown string escape" }
@@ -407,7 +512,7 @@ fn read_string(list<b8> h, int i) → StringValue ⇥ SafetensorError {
 
             span ← pos
         }
-        elif c ≡ 0x0a ∷ b8 or c ≡ 0x0d ∷ b8 or c ≡ 0x09 ∷ b8 or c ≡ 0x08 ∷ b8 or c ≡ 0x0c ∷ b8 {
+        elif (c ↦ u8) ≺ 32 ∷ u8 {
             throw variant BadFormat { message = "unescaped control character in string" }
         }
         else {
@@ -474,12 +579,13 @@ fn read_number(list<b8> h, int i) → StringValue ⇥ SafetensorError {
         }
     }
 
-    return StringValue { pos = pos, payload = span_text(h, i, pos) }
+    let string num_text ← span_text(h, i, pos)
+    return StringValue { pos = pos, payload = num_text, decoded = num_text }
 }
 
 # Tokenize the whole header (strict lexical validation, bounded token
 # count — checked before more tokens are appended).
-fn scan(list<b8> h) → list<Token> ⇥ SafetensorError {
+fn scan(list<b8> h, bool decode_unicode) → list<Token> ⇥ SafetensorError {
     mut list<Token> tks ← empty
     mut int pos ← 0
 
@@ -490,42 +596,42 @@ fn scan(list<b8> h) → list<Token> ⇥ SafetensorError {
             pos ← pos + 1
         }
         elif c ≡ 0x7b ∷ b8 {
-            tks.append(Token { kind = 0, payload = "{" })
+            tks.append(Token { kind = 0, payload = "{", decoded = "{" })
             pos ← pos + 1
         }
         elif c ≡ 0x7d ∷ b8 {
-            tks.append(Token { kind = 1, payload = "}" })
+            tks.append(Token { kind = 1, payload = "}", decoded = "}" })
             pos ← pos + 1
         }
         elif c ≡ 0x5b ∷ b8 {
-            tks.append(Token { kind = 2, payload = "[" })
+            tks.append(Token { kind = 2, payload = "[", decoded = "[" })
             pos ← pos + 1
         }
         elif c ≡ 0x5d ∷ b8 {
-            tks.append(Token { kind = 3, payload = "]" })
+            tks.append(Token { kind = 3, payload = "]", decoded = "]" })
             pos ← pos + 1
         }
         elif c ≡ 0x3a ∷ b8 {
-            tks.append(Token { kind = 4, payload = ":" })
+            tks.append(Token { kind = 4, payload = ":", decoded = ":" })
             pos ← pos + 1
         }
         elif c ≡ 0x2c ∷ b8 {
-            tks.append(Token { kind = 5, payload = "," })
+            tks.append(Token { kind = 5, payload = ",", decoded = "," })
             pos ← pos + 1
         }
         elif c ≡ 0x22 ∷ b8 {
-            let StringValue s ← read_string(h, pos)
-            tks.append(Token { kind = 6, payload = s.payload })
+            let StringValue s ← read_string(h, pos, decode_unicode)
+            tks.append(Token { kind = 6, payload = s.payload, decoded = s.decoded })
             pos ← s.pos
         }
         elif is_digit_byte(c) or c ≡ 0x2d ∷ b8 {
             let StringValue n ← read_number(h, pos)
-            tks.append(Token { kind = 7, payload = n.payload })
+            tks.append(Token { kind = 7, payload = n.payload, decoded = n.decoded })
             pos ← n.pos
         }
         elif c ≡ 0x74 ∷ b8 {
             if word_at(h, pos, "true") {
-                tks.append(Token { kind = 8, payload = "true" })
+                tks.append(Token { kind = 8, payload = "true", decoded = "true" })
                 pos ← pos + 4
             }
             else {
@@ -534,7 +640,7 @@ fn scan(list<b8> h) → list<Token> ⇥ SafetensorError {
         }
         elif c ≡ 0x66 ∷ b8 {
             if word_at(h, pos, "false") {
-                tks.append(Token { kind = 9, payload = "false" })
+                tks.append(Token { kind = 9, payload = "false", decoded = "false" })
                 pos ← pos + 5
             }
             else {
@@ -543,7 +649,7 @@ fn scan(list<b8> h) → list<Token> ⇥ SafetensorError {
         }
         elif c ≡ 0x6e ∷ b8 {
             if word_at(h, pos, "null") {
-                tks.append(Token { kind = 10, payload = "null" })
+                tks.append(Token { kind = 10, payload = "null", decoded = "null" })
                 pos ← pos + 4
             }
             else {
@@ -568,13 +674,18 @@ fn scan(list<b8> h) → list<Token> ⇥ SafetensorError {
 # failable ripples through the whole header walker; conversion is outside
 # this unit.
 fn dtype_kind(list<Token> tks, int i) → int {
-    let Token t ← tks.get(i) coalesce Token { kind = -1, payload = "" }
+    let Token t ← tks.get(i) coalesce Token { kind = -1, payload = "", decoded = "" }
     return t.kind
 }
 
 fn value_at(list<Token> tks, int i) → string {
-    let Token t ← tks.get(i) coalesce Token { kind = -1, payload = "" }
+    let Token t ← tks.get(i) coalesce Token { kind = -1, payload = "", decoded = "" }
     return t.payload
+}
+
+fn decoded_at(list<Token> tks, int i) → string {
+    let Token t ← tks.get(i) coalesce Token { kind = -1, payload = "", decoded = "" }
+    return t.decoded
 }
 
 # Integer-valued JSON number -> number (digits only, length-capped). A
@@ -789,6 +900,7 @@ fn walk(list<Token> tks) → Structure ⇥ SafetensorError {
     mut list<string> meta_keys ← empty
     mut list<string> meta_values ← empty
     mut list<string> names ← empty
+    mut list<string> decoded_names ← empty
     mut list<string> dtypes ← empty
     mut list<list<int>> shapes ← empty
     mut list<int> starts ← empty
@@ -802,19 +914,20 @@ fn walk(list<Token> tks) → Structure ⇥ SafetensorError {
             # close exactly at the end of the token stream.
             require pos ≡ tks.length() throw variant BadFormat { message = "trailing tokens after the header object" }
 
-            return Structure { meta_keys = meta_keys, meta_values = meta_values, names = names, dtypes = dtypes, shapes = shapes, starts = starts, end = end }
+            return Structure { meta_keys = meta_keys, meta_values = meta_values, names = names, decoded_names = decoded_names, dtypes = dtypes, shapes = shapes, starts = starts, end = end }
         }
 
         require dtype_kind(tks, pos) ≡ 6 throw variant BadFormat { message = "malformed header member" }
 
         let string key ← value_at(tks, pos)
+        let string decoded_key ← decoded_at(tks, pos)
         pos ← pos + 1
 
         require dtype_kind(tks, pos) ≡ 4 throw variant BadFormat { message = "missing colon in header" }
 
         pos ← pos + 1
 
-        if key ≡ "__metadata__" {
+        if key ≡ "__metadata__" or decoded_key ≡ "__metadata__" {
             reject seen_meta throw variant BadMetadata { message = "duplicate __metadata__" }
 
             seen_meta ← true
@@ -831,6 +944,7 @@ fn walk(list<Token> tks) → Structure ⇥ SafetensorError {
             let TensorCursor t ← parse_tensor(tks, pos, key)
             pos ← t.pos
             names.append(key)
+            decoded_names.append(decoded_key)
             dtypes.append(t.dtype)
             shapes.append(t.shape)
             starts.append(t.start)
@@ -1038,22 +1152,34 @@ fn validate_identity(artifact.ContentIdentity id, int artifact_length) → artif
     }
 }
 
-fn admit_header_parts(int header_len, list<b8> header_bytes, int artifact_length, artifact.ContentIdentity identity) → capsule.Capsule ⇥ SafetensorError {
+fn admit_header_parts(int header_len, list<b8> header_bytes, int artifact_length, artifact.ContentIdentity identity, bool decode_unicode) → capsule.Capsule ⇥ SafetensorError {
     let artifact.ContentIdentity clean_id ← validate_identity(identity, artifact_length)
     let int data_length ← artifact_length - 8 - header_len
 
     require data_length ≻ 0 throw variant BadBounds { message = "empty Safetensors data region" }
 
-    let list<Token> tks ← scan(header_bytes)
+    let list<Token> tks ← scan(header_bytes, decode_unicode)
     let Structure st ← walk(tks)
     let int n ← st.names.length()
-    let list<string> sorted_names ← st.names.sorted()
 
-    for range 1 ‥ n let i {
-        let string previous ← sorted_names.get(i - 1) coalesce ""
-        let string current ← sorted_names.get(i) coalesce ""
+    if n ≻ 1 {
+        let list<string> sorted_decoded ← st.decoded_names.sorted()
 
-        reject previous ≡ current throw variant BadOffset { message = "duplicate tensor name: §"(current) }
+        for range 1 ‥ n let i {
+            let string previous ← sorted_decoded.get(i - 1) coalesce ""
+            let string current ← sorted_decoded.get(i) coalesce ""
+
+            reject previous ≡ current throw variant BadOffset { message = "duplicate tensor name: §"(current) }
+        }
+
+        let list<string> sorted_emitted ← st.names.sorted()
+
+        for range 1 ‥ n let i {
+            let string previous ← sorted_emitted.get(i - 1) coalesce ""
+            let string current ← sorted_emitted.get(i) coalesce ""
+
+            reject previous ≡ current throw variant BadOffset { message = "duplicate emitted tensor name: §"(current) }
+        }
     }
 
     mut int total_elements ← 0
@@ -1085,11 +1211,13 @@ fn admit_header_parts(int header_len, list<b8> header_bytes, int artifact_length
         return tensor_range.start
     }
 
-    for range 1 ‥ n let i {
-        let TensorRange previous ← sorted_ranges.get(i - 1) coalesce TensorRange { start = 0, end = 0 }
-        let TensorRange current ← sorted_ranges.get(i) coalesce TensorRange { start = 0, end = 0 }
+    if n ≻ 1 {
+        for range 1 ‥ n let i {
+            let TensorRange previous ← sorted_ranges.get(i - 1) coalesce TensorRange { start = 0, end = 0 }
+            let TensorRange current ← sorted_ranges.get(i) coalesce TensorRange { start = 0, end = 0 }
 
-        reject previous.end ≻ current.start throw variant BadOffset { message = "overlapping tensor data regions" }
+            reject previous.end ≻ current.start throw variant BadOffset { message = "overlapping tensor data regions" }
+        }
     }
 
     do {
@@ -1107,7 +1235,7 @@ fn admit_header_parts(int header_len, list<b8> header_bytes, int artifact_length
 @ public
 fn admit_header(list<u8> header_bytes, int artifact_length, artifact.ContentIdentity identity) → capsule.Capsule ⇥ SafetensorError {
     let HeaderCursor cc ← header_with_length(header_bytes, artifact_length)
-    return admit_header_parts(cc.header, cc.text, artifact_length, identity)
+    return admit_header_parts(cc.header, cc.text, artifact_length, identity, false)
 }
 
 # Range-based header inspection: reads `[0..8)` length prefix, then
@@ -1141,7 +1269,286 @@ fn inspect((int, int) capture → list<b8> ⇥ SafetensorError source, int artif
         throw variant BadFormat { message = "header is not valid UTF-8" }
     }
 
-    return admit_header_parts(header_len, header_wire, artifact_length, identity)
+    return admit_header_parts(header_len, header_wire, artifact_length, identity, false)
+}
+
+@ public
+class MetadataField {
+    let string key
+    let string payload
+}
+
+@ public
+class F32TensorEntry {
+    let string name
+    let list<int> shape
+    let list<f32> payload
+}
+
+@ public
+class DecodedSafetensors {
+    let list<MetadataField> metadata
+    let int data_start
+    let list<capsule.SafetensorsTensorDescriptor> tensors
+}
+
+fn hex_digit_byte(int n) → b8 {
+    if n ≺ 10 then return ((48 + n) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8
+    return ((87 + n) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8
+}
+
+fn json_escape_bytes(string s) → list<b8> {
+    let list<b8> raw ↤ s
+    mut list<b8> out ← empty
+
+    for from raw let b {
+        let int c ← (b ↦ u8) ↦ int
+
+        if c ≡ 34 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((34 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 92 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((92 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 8 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((98 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 12 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((102 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 10 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((110 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 13 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((114 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 9 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((116 ∷ u8) ↦ b8)
+        }
+        elif c ≺ 32 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((117 ∷ u8) ↦ b8)
+            out.append((48 ∷ u8) ↦ b8)
+            out.append((48 ∷ u8) ↦ b8)
+            out.append(hex_digit_byte(c ⇒ 4))
+            out.append(hex_digit_byte(c ∧ 15))
+        }
+        else {
+            out.append(b)
+        }
+    }
+
+    return out
+}
+
+fn json_quote(string s) → string {
+    let list<b8> esc ← json_escape_bytes(s)
+    let string body ← esc ↦ string ⊥ ""
+    return "\"§\""(body)
+}
+
+fn append_u64_le_bytes(mut list<b8> dst, int v) → void {
+    mut int cur ← v
+
+    for exclusive 8 {
+        let int lo ← cur ∧ 255
+        dst.append((lo ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        cur ← cur ⇒ 8
+    }
+}
+
+fn append_f32_le_bytes(mut list<b8> dst, f32 x) → void {
+    let u32 bits ← (x ↦ b32) ↦ u32
+    let u32 m ← 255 ∷ u32
+    dst.append(((bits ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (8 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (16 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+    dst.append((((bits ⇒ (24 ∷ u32)) ∧ m) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+}
+
+fn validate_metadata_fields(list<MetadataField> meta) → void ⇥ SafetensorError {
+    let int mlen ← meta.length()
+
+    require mlen ≼ KV_LIMIT throw variant BadBounds { message = "metadata count exceeds ceiling" }
+
+    mut list<string> keys ← empty
+
+    for exclusive mlen let i {
+        let string k ← meta[i].key
+
+        require k.length() ≽ 1 throw variant BadMetadata { message = "metadata key must be non-empty" }
+
+        require k.length() ≼ NAME_LIMIT throw variant BadBounds { message = "metadata key length exceeds ceiling" }
+
+        keys.append(k)
+    }
+
+    if mlen ≻ 1 {
+        let list<string> sorted_keys ← keys.sorted()
+
+        for range 1 ‥ mlen let i {
+            let string prev ← sorted_keys.get(i - 1) coalesce ""
+            let string cur ← sorted_keys.get(i) coalesce ""
+
+            reject prev ≡ cur throw variant BadMetadata { message = "duplicate metadata key: §"(cur) }
+        }
+    }
+}
+
+fn format_shape_json(list<int> shape) → string {
+    mut string out ← "["
+
+    for exclusive shape.length() let i {
+        if i ≻ 0 {
+            out ← out + ","
+        }
+
+        out ← out + (shape[i] ↦ string)
+    }
+
+    return out + "]"
+}
+
+# Encode a validated set of F32 tensors and optional string metadata into a
+# standards-compliant Safetensors container (`8-byte u64 LE header_len || JSON || data`).
+@ public
+fn encode_f32_tensors(list<MetadataField> meta, list<F32TensorEntry> tensors) → list<b8> ⇥ SafetensorError {
+    let int n ← tensors.length()
+
+    require n ≽ 1 throw variant BadFormat { message = "safetensors container must contain at least one tensor" }
+
+    require n ≼ TENSOR_LIMIT throw variant BadBounds { message = "tensor count exceeds ceiling" }
+
+    validate_metadata_fields(meta)
+
+    mut list<string> names ← empty
+
+    for exclusive n let i {
+        let string nm ← tensors[i].name
+
+        require nm.length() ≽ 1 throw variant BadFormat { message = "tensor name must be non-empty" }
+
+        require nm.length() ≼ NAME_LIMIT throw variant BadBounds { message = "tensor name length exceeds ceiling" }
+
+        reject nm ≡ "__metadata__" throw variant BadFormat { message = "tensor name cannot be __metadata__" }
+
+        names.append(nm)
+    }
+
+    if n ≻ 1 {
+        let list<string> sorted_names ← names.sorted()
+
+        for range 1 ‥ n let i {
+            let string prev ← sorted_names.get(i - 1) coalesce ""
+            let string cur ← sorted_names.get(i) coalesce ""
+
+            reject prev ≡ cur throw variant BadOffset { message = "duplicate tensor name: §"(cur) }
+        }
+    }
+
+    mut string hdr ← "{"
+    mut int token_count ← 2
+    mut bool need_comma ← false
+
+    if meta.length() ≻ 0 {
+        # "__metadata__" : { k : v , ... }
+        token_count ← add(token_count, add(3, mul(meta.length(), 4)))
+
+        require token_count ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
+
+        hdr ← hdr + "\"__metadata__\":{"
+
+        for exclusive meta.length() let i {
+            if i ≻ 0 {
+                hdr ← hdr + ","
+            }
+
+            hdr ← hdr + "§:§"(json_quote(meta[i].key), json_quote(meta[i].payload))
+        }
+
+        hdr ← hdr + "}"
+        need_comma ← true
+    }
+
+    mut int byte_off ← 0
+    mut list<b8> payload_bytes ← empty
+
+    for exclusive n let i {
+        let F32TensorEntry entry ← tensors[i]
+
+        require entry.shape.length() ≼ ARRAY_LIMIT throw variant BadBounds { message = "tensor shape rank exceeds ceiling" }
+
+        let int rank ← entry.shape.length()
+        let int shape_tokens ← rank ≻ 0 ✓ (mul(rank, 2) - 1) ✗ 0
+        let int entry_tokens ← add(20, shape_tokens)
+        let int sep_tokens ← need_comma ✓ 1 ✗ 0
+        token_count ← add(token_count, add(entry_tokens, sep_tokens))
+
+        require token_count ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
+
+        let int elems ← numel(entry.shape)
+
+        require elems ≡ entry.payload.length() throw variant BadShape { message = "tensor payload length does not match shape for §"(entry.name) }
+
+        let int nbytes ← mul(elems, 4)
+        let int end_off ← add(byte_off, nbytes)
+
+        if need_comma {
+            hdr ← hdr + ","
+        }
+
+        hdr ← hdr + "§:{\"dtype\":\"F32\",\"shape\":§,\"data_offsets\":[§,§]}"(json_quote(entry.name), format_shape_json(entry.shape), byte_off ↦ string, end_off ↦ string)
+        need_comma ← true
+        byte_off ← end_off
+
+        for from entry.payload let v {
+            append_f32_le_bytes(mut payload_bytes, v)
+        }
+    }
+
+    hdr ← hdr + "}"
+    let list<b8> hdr_bytes ↤ hdr
+
+    require hdr_bytes.length() ≽ 1 and hdr_bytes.length() ≼ HEADER_LIMIT throw variant BadBounds { message = "encoded header size out of bounds" }
+
+    mut list<b8> out ← empty
+    append_u64_le_bytes(mut out, hdr_bytes.length())
+    out.extend(hdr_bytes)
+    out.extend(payload_bytes)
+    return out
+}
+
+# Parse and structurally validate a raw Safetensors byte buffer, returning
+# its metadata key-value pairs, data region offset (`8 + header_len`), and
+# validated tensor descriptors without requiring an external digest.
+@ public
+fn parse_container(list<b8> raw) → DecodedSafetensors ⇥ SafetensorError {
+    let list<u8> corpus ← raw ↦ list<u8>
+    let HeaderCursor cc ← header(corpus)
+    let artifact.ContentIdentity id ← artifact.ContentIdentity { algorithm = DIGEST_SHA256, digest = "0000000000000000000000000000000000000000000000000000000000000000", length = corpus.length() }
+    let capsule.Capsule cap ← admit_header_parts(cc.header, cc.text, corpus.length(), id, true)
+    let capsule.SafetensorsManifest ∪ none maybe_m ← cap.safetensors_manifest()
+
+    if maybe_m is none {
+        throw variant BadAdmission { message = "expected safetensors manifest" }
+    }
+
+    let capsule.SafetensorsManifest m ← maybe_m
+    mut list<MetadataField> meta_out ← empty
+
+    for from m.metadata let entry {
+        meta_out.append(MetadataField { key = entry.key, payload = entry.payload })
+    }
+
+    validate_metadata_fields(meta_out)
+    return DecodedSafetensors { metadata = meta_out, data_start = 8 + cc.header, tensors = m.tensors }
 }
 
 # Parse one whole Safetensors member into the generic schema-2 capsule. The
@@ -1154,7 +1561,7 @@ fn admit(list<u8> corpus, string digest) → capsule.Capsule ⇥ SafetensorError
     require hex_ok(digest) throw variant BadDigest { message = "malformed digest value" }
 
     let artifact.ContentIdentity identity ← artifact.ContentIdentity { algorithm = DIGEST_SHA256, digest = digest, length = corpus.length() }
-    return admit_header_parts(cc.header, cc.text, corpus.length(), identity)
+    return admit_header_parts(cc.header, cc.text, corpus.length(), identity, false)
 }
 
 +++ faber test
@@ -1651,5 +2058,242 @@ test "admit_selected supports U32, F8_E4M3, I8, and 0-D scalars without compute-
     }
     catch err {
         assert err.message ≡ "selected tensor range does not match its shape"
+    }
+}
+
+test "encode_f32_tensors round-trips through admit and parse_container with JSON escaping and fail-closed guards" {
+    let list<safetensors.MetadataField> meta ← [
+        safetensors.MetadataField { key = "schema", payload = "gradus/test/1.0.0" },
+        safetensors.MetadataField { key = "note\"\\k", payload = "line1\nline2\t\"quoted\"\\slash\\u0001" }
+    ]
+    let list<safetensors.F32TensorEntry> entries ← [
+        safetensors.F32TensorEntry { name = "layer.0.w", shape = [2, 2], payload = [1.5 ∷ f32, -0.25 ∷ f32, 0.0 ∷ f32, 3.25 ∷ f32] },
+        safetensors.F32TensorEntry { name = "layer.0.s", shape = [], payload = [-42.5 ∷ f32] }
+    ]
+
+    mut list<b8> w_slice ← empty
+
+    do {
+        let list<b8> wire ← safetensors.encode_f32_tensors(meta, entries)
+        let list<u8> corpus ← wire ↦ list<u8>
+        let capsule.Capsule cap ← safetensors.admit(corpus, ALT_DIGEST)
+        assert cap.tensor_count() ≡ 2
+
+        let safetensors.DecodedSafetensors dec ← safetensors.parse_container(wire)
+        assert dec.metadata.length() ≡ 2
+        assert dec.metadata[0].key ≡ "schema"
+        assert dec.metadata[0].payload ≡ "gradus/test/1.0.0"
+        assert dec.metadata[1].key ≡ "note\"\\k"
+        assert dec.metadata[1].payload ≡ "line1\nline2\t\"quoted\"\\slash\\u0001"
+        assert dec.tensors.length() ≡ 2
+        assert dec.tensors[0].name ≡ "layer.0.w"
+        assert dec.tensors[0].dtype ≡ "F32"
+        assert dec.tensors[0].start ≡ 0
+        assert dec.tensors[0].end ≡ 16
+        assert dec.tensors[1].name ≡ "layer.0.s"
+        assert dec.tensors[1].shape.length() ≡ 0
+        assert dec.tensors[1].start ≡ 16
+        assert dec.tensors[1].end ≡ 20
+
+        w_slice ← wire[dec.data_start ‥ dec.data_start + 16]
+    }
+    catch err {
+        assert false
+    }
+
+    # Verify exact IEEE-754 LE payload round-trip
+    do {
+        let tensor<f32, [2, 2]> w_t ← w_slice ↦ tensor<f32, [2, 2]> via le
+        assert w_t[[0, 0]] ≡ 1.5 ∷ f32
+        assert w_t[[0, 1]] ≡ -0.25 ∷ f32
+        assert w_t[[1, 0]] ≡ 0.0 ∷ f32
+        assert w_t[[1, 1]] ≡ 3.25 ∷ f32
+    }
+    catch err {
+        assert false
+    }
+
+    # Empty tensors fails closed
+    do {
+        let list<safetensors.F32TensorEntry> no_t ← empty
+        let list<b8> ? ← safetensors.encode_f32_tensors(meta, no_t)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Duplicate tensor name fails closed
+    do {
+        let list<safetensors.F32TensorEntry> dup_t ← [
+            safetensors.F32TensorEntry { name = "dup", shape = [1], payload = [1.0 ∷ f32] },
+            safetensors.F32TensorEntry { name = "dup", shape = [1], payload = [2.0 ∷ f32] }
+        ]
+        let list<b8> ? ← safetensors.encode_f32_tensors(empty, dup_t)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Shape/payload mismatch fails closed
+    do {
+        let list<safetensors.F32TensorEntry> bad_s ← [
+            safetensors.F32TensorEntry { name = "w", shape = [2, 2], payload = [1.0 ∷ f32] }
+        ]
+        let list<b8> ? ← safetensors.encode_f32_tensors(empty, bad_s)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Reserved __metadata__ tensor name fails closed
+    do {
+        let list<safetensors.F32TensorEntry> bad_n ← [
+            safetensors.F32TensorEntry { name = "__metadata__", shape = [1], payload = [1.0 ∷ f32] }
+        ]
+        let list<b8> ? ← safetensors.encode_f32_tensors(empty, bad_n)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Duplicate metadata key fails closed on encode
+    do {
+        let list<safetensors.MetadataField> dup_m ← [
+            safetensors.MetadataField { key = "k", payload = "1" },
+            safetensors.MetadataField { key = "k", payload = "2" }
+        ]
+        let list<b8> ? ← safetensors.encode_f32_tensors(dup_m, entries)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Duplicate metadata key in raw header fails closed on parse_container
+    do {
+        let string dup_hdr ← «{"__metadata__":{"schema":"a","schema":"b"},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}»
+        let list<b8> dup_raw ↤ contain_raw(dup_hdr, data_pattern(4))
+        let safetensors.DecodedSafetensors ? ← safetensors.parse_container(dup_raw)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Control character U+0001 and literal "\u0001" round-trip distinctly in both metadata AND tensor names across parse_container, admit, and admit_header
+    do {
+        let list<safetensors.MetadataField> ctrl_m ← [
+            safetensors.MetadataField { key = "ctrl\u{01}k", payload = "a\u{01}b\u{1F}c" },
+            safetensors.MetadataField { key = "lit\\u0001k", payload = "a\\u0001b" }
+        ]
+        let list<safetensors.F32TensorEntry> ctrl_t ← [
+            safetensors.F32TensorEntry { name = "t\u{01}x", shape = [1], payload = [1.0 ∷ f32] },
+            safetensors.F32TensorEntry { name = "t\\u0001x", shape = [1], payload = [2.0 ∷ f32] }
+        ]
+        let list<b8> ctrl_wire ← safetensors.encode_f32_tensors(ctrl_m, ctrl_t)
+        let safetensors.DecodedSafetensors ctrl_dec ← safetensors.parse_container(ctrl_wire)
+        assert ctrl_dec.metadata.length() ≡ 2
+        assert ctrl_dec.metadata[0].key ≡ "ctrl\u{01}k"
+        assert ctrl_dec.metadata[0].payload ≡ "a\u{01}b\u{1F}c"
+        assert ctrl_dec.metadata[1].key ≡ "lit\\u0001k"
+        assert ctrl_dec.metadata[1].payload ≡ "a\\u0001b"
+        assert ctrl_dec.metadata[0].payload ≢ ctrl_dec.metadata[1].payload
+        assert ctrl_dec.tensors.length() ≡ 2
+        assert ctrl_dec.tensors[0].name ≡ "t\u{01}x"
+        assert ctrl_dec.tensors[1].name ≡ "t\\u0001x"
+        assert ctrl_dec.tensors[0].name ≢ ctrl_dec.tensors[1].name
+
+        let list<u8> ctrl_corpus ← ctrl_wire ↦ list<u8>
+        let capsule.Capsule ctrl_cap ← safetensors.admit(ctrl_corpus, ALT_DIGEST)
+        assert ctrl_cap.tensor_count() ≡ 2
+        let capsule.SafetensorsManifest ctrl_mf ← ctrl_cap.safetensors_manifest() coalesce capsule.SafetensorsManifest { format = "", version = "", artifact_length = 0, data_length = 0, metadata = [], tensors = [] }
+        assert ctrl_mf.tensors[0].name ≡ "t\u{01}x"
+        assert ctrl_mf.tensors[1].name ≡ "t\\u0001x"
+
+        let artifact.ContentIdentity ctrl_id ← artifact.ContentIdentity { algorithm = "sha-256", digest = ALT_DIGEST, length = ctrl_corpus.length() }
+        let capsule.Capsule ctrl_hdr_cap ← safetensors.admit_header(ctrl_corpus, ctrl_corpus.length(), ctrl_id)
+        assert ctrl_hdr_cap.tensor_count() ≡ 2
+        let capsule.SafetensorsManifest ctrl_hdr_mf ← ctrl_hdr_cap.safetensors_manifest() coalesce capsule.SafetensorsManifest { format = "", version = "", artifact_length = 0, data_length = 0, metadata = [], tensors = [] }
+        assert ctrl_hdr_mf.tensors[0].name ≡ "t\u{01}x"
+        assert ctrl_hdr_mf.tensors[1].name ≡ "t\\u0001x"
+    }
+    catch err {
+        assert false
+    }
+
+    # Unicode escapes (BMP + surrogate pair) decode in parse_container
+    do {
+        let string uni_hdr ← «{"__metadata__":{"u":"\\u0041\\u00e9\\uD83D\\uDE00"},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}»
+        let list<b8> uni_raw ↤ contain_raw(uni_hdr, data_pattern(4))
+        let safetensors.DecodedSafetensors uni_dec ← safetensors.parse_container(uni_raw)
+        assert uni_dec.metadata.length() ≡ 1
+        assert uni_dec.metadata[0].payload ≡ "Aé😀"
+    }
+    catch err {
+        assert false
+    }
+
+    # Duplicate metadata key via \uXXXX escape ("schema" vs "\u0073chema") fails closed in parse_container
+    do {
+        let string esc_dup_m ← «{"__metadata__":{"schema":"a","\\u0073chema":"b"},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}»
+        let list<b8> esc_dup_raw ↤ contain_raw(esc_dup_m, data_pattern(4))
+        let safetensors.DecodedSafetensors ? ← safetensors.parse_container(esc_dup_raw)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Duplicate tensor name via \uXXXX escape ("w" vs "\u0077") fails closed in parse_container
+    do {
+        let string esc_dup_t ← «{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"\\u0077":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}»
+        let list<b8> esc_dup_traw ↤ contain_raw(esc_dup_t, data_pattern(8))
+        let safetensors.DecodedSafetensors ? ← safetensors.parse_container(esc_dup_traw)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Colliding legacy surface names ("\u0041" and "\\u0041") must fail closed in admit/admit_header while parse_container distinguishes them as "A" and "\\u0041"
+    do {
+        let string col_hdr ← «{"\\u0041":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"\\\\u0041":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}»
+        let list<u8> col_corpus ← contain_raw(col_hdr, data_pattern(8))
+        assert admitted(col_corpus, ALT_DIGEST) ≡ false
+
+        let list<b8> col_raw ↤ col_corpus
+        let safetensors.DecodedSafetensors col_dec ← safetensors.parse_container(col_raw)
+        assert col_dec.tensors.length() ≡ 2
+        assert col_dec.tensors[0].name ≡ "A"
+        assert col_dec.tensors[1].name ≡ "\\u0041"
+    }
+    catch err {
+        assert false
+    }
+
+    # Lone high surrogate fails closed in parse_container
+    do {
+        let string lone_hi ← «{"__metadata__":{"bad":"\\uD800"},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}»
+        let list<b8> lone_hi_raw ↤ contain_raw(lone_hi, data_pattern(4))
+        let safetensors.DecodedSafetensors ? ← safetensors.parse_container(lone_hi_raw)
+        assert false
+    }
+    catch err {
+        assert true
+    }
+
+    # Lone low surrogate fails closed in parse_container
+    do {
+        let string lone_lo ← «{"__metadata__":{"bad":"\\uDC00"},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}»
+        let list<b8> lone_lo_raw ↤ contain_raw(lone_lo, data_pattern(4))
+        let safetensors.DecodedSafetensors ? ← safetensors.parse_container(lone_lo_raw)
+        assert false
+    }
+    catch err {
+        assert true
     }
 }
