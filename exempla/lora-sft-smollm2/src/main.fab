@@ -5,13 +5,14 @@ locale = "en"
 # End-to-end 32-layer SmolLM2-360M-Instruct LoRA SFT runner over gradus:lora_sft.
 #
 # Admits BF16 Safetensors weights via range-based gradus:model/safetensors.inspect
-# and real streamed SHA-256 content identities, validates config.json semantics and
+# and SHA-256 identities of captured bytes, validates config.json semantics and
 # per-tensor dtype/shape, streams packed binary records on demand per microbatch
 # and validation step, runs prompt-masked causal CE SFT with token-weighted
 # microbatch accumulation, cosine LR scheduling, global L2 gradient clipping,
 # decoupled AdamW, held-out validation, and optional F32 .safetensors export.
 
 import from "./config_guard" let cg
+import from "./snapshot" let snapshot
 import from "./packed_dataset" let pd
 import from "gradus:dtype"
 import from "gradus:lora_block"
@@ -19,7 +20,6 @@ import from "gradus:lora_sft"
 import from "gradus:model/artifact" let artifact
 import from "gradus:model/bundle" let bundle
 import from "gradus:model/capsule" let capsule
-import from "gradus:model/safetensors" let st
 import from "gradus:model/tensor_directory" let td
 import from "gradus:random"
 import from "gradus:schedule"
@@ -146,7 +146,7 @@ fn shape_matches(list<int> actual, list<int> expected) → bool {
     return true
 }
 
-fn read_bf16_entry_bytes(string st_path, td.TensorDirectory dir, string name, list<int> expected_shape) → list<b8> ⇥ string {
+fn read_bf16_entry_bytes(list<b8> st_bytes, td.TensorDirectory dir, string name, list<int> expected_shape) → list<b8> ⇥ string {
     mut td.DirectoryEntry ∪ none maybe_e ← null
     do {
         maybe_e ← td.lookup_backbone(dir, name)
@@ -161,7 +161,7 @@ fn read_bf16_entry_bytes(string st_path, td.TensorDirectory dir, string name, li
 
     mut list<b8> bytes ← empty
     do {
-        bytes ← fs.read_range(st_path, e.byte_offset, e.byte_length)
+        bytes ← snapshot.range(st_bytes, e.byte_offset, e.byte_length)
     }
     catch err {
         throw "lora_sft_smollm2: failed reading tensor §"(name)
@@ -170,8 +170,8 @@ fn read_bf16_entry_bytes(string st_path, td.TensorDirectory dir, string name, li
     return bytes
 }
 
-fn load_bf16_1d<size NH, size N>(string st_path, td.TensorDirectory dir, string name) → tensor<f32, [N]> ⇥ string {
-    let list<b8> raw ← read_bf16_entry_bytes(st_path, dir, name, [N ↦ int])
+fn load_bf16_1d<size NH, size N>(list<b8> st_bytes, td.TensorDirectory dir, string name) → tensor<f32, [N]> ⇥ string {
+    let list<b8> raw ← read_bf16_entry_bytes(st_bytes, dir, name, [N ↦ int])
     mut tensor<u32, [NH]> raw_t ← tensor<u32, [NH]> {}
     do {
         raw_t ← raw ↦ tensor<u32, [NH]> via le
@@ -184,8 +184,8 @@ fn load_bf16_1d<size NH, size N>(string st_path, td.TensorDirectory dir, string 
     return dst
 }
 
-fn load_bf16_2d<size R, size CH, size C>(string st_path, td.TensorDirectory dir, string name) → tensor<f32, [R, C]> ⇥ string {
-    let list<b8> raw ← read_bf16_entry_bytes(st_path, dir, name, [R ↦ int, C ↦ int])
+fn load_bf16_2d<size R, size CH, size C>(list<b8> st_bytes, td.TensorDirectory dir, string name) → tensor<f32, [R, C]> ⇥ string {
+    let list<b8> raw ← read_bf16_entry_bytes(st_bytes, dir, name, [R ↦ int, C ↦ int])
     mut tensor<u32, [R, CH]> raw_t ← tensor<u32, [R, CH]> {}
     do {
         raw_t ← raw ↦ tensor<u32, [R, CH]> via le
@@ -198,8 +198,8 @@ fn load_bf16_2d<size R, size CH, size C>(string st_path, td.TensorDirectory dir,
     return dst
 }
 
-fn load_bf16_transpose_2d<size R, size CH, size C>(string st_path, td.TensorDirectory dir, string name) → tensor<f32, [C, R]> ⇥ string {
-    let list<b8> raw ← read_bf16_entry_bytes(st_path, dir, name, [R ↦ int, C ↦ int])
+fn load_bf16_transpose_2d<size R, size CH, size C>(list<b8> st_bytes, td.TensorDirectory dir, string name) → tensor<f32, [C, R]> ⇥ string {
+    let list<b8> raw ← read_bf16_entry_bytes(st_bytes, dir, name, [R ↦ int, C ↦ int])
     mut tensor<u32, [R, CH]> raw_t ← tensor<u32, [R, CH]> {}
     do {
         raw_t ← raw ↦ tensor<u32, [R, CH]> via le
@@ -212,50 +212,23 @@ fn load_bf16_transpose_2d<size R, size CH, size C>(string st_path, td.TensorDire
     return dst
 }
 
-fn read_st_range(string st_path, int st_len, int off, int length) → list<b8> ⇥ st.SafetensorError {
-    if off ≺ 0 or length ≺ 0 or off + length ≻ st_len {
-        throw variant st.SafetensorError.BadBounds { message = "safetensors range out of bounds" }
-    }
-    do {
-        return fs.read_range(st_path, off, length)
-    }
-    catch err {
-        throw variant st.SafetensorError.BadFormat { message = "safetensors range read failed" }
-    }
-}
-
-fn compute_content_identity(string path) → artifact.ContentIdentity ⇥ string {
-    mut int flen ← 0
-    mut string digest ← ""
-    do {
-        flen ← fs.byte_length(path)
-        digest ← fs.digest_file(path)
-    }
-    catch err {
-        throw "lora_sft_smollm2: failed hashing artifact §"(path)
-    }
-    mut artifact.ContentIdentity ∪ none maybe_id ← null
-    do {
-        maybe_id ← artifact.identity("sha-256", digest, flen)
-    }
-    catch err {
-        throw "lora_sft_smollm2: invalid content identity for §"(path)
-    }
-    if maybe_id is none then throw "lora_sft_smollm2: invalid content identity for §"(path)
-    return maybe_id
-}
-
-fn admit_safetensors_dir(string model_dir) → AdmittedModel ⇥ string {
+fn admit_safetensors_dir(string model_dir, snapshot.Snapshot snap) → AdmittedModel ⇥ string {
     let string cfg_path ← "§/config.json"(model_dir)
-    let string st_path ← "§/model.safetensors"(model_dir)
-    let cg.ModelHyper hyper ← cg.verify_smollm2_config(cfg_path)
-    let artifact.ContentIdentity cfg_id ← compute_content_identity(cfg_path)
-    let artifact.ContentIdentity st_id ← compute_content_identity(st_path)
-    let int st_len ← st_id.length
+    mut list<b8> cfg_bytes ← empty
+    do {
+        cfg_bytes ← fs.read_bytes(cfg_path)
+    }
+    catch err {
+        throw "lora_sft_smollm2: cannot open config §"(cfg_path)
+    }
+    let cg.ValidatedConfig config ← cg.validate_config_bytes(cfg_bytes)
+    let cg.ModelHyper hyper ← config.hyper
+    let artifact.ContentIdentity cfg_id ← config.identity
+    let artifact.ContentIdentity st_id ← snap.identity
 
     mut capsule.Capsule ∪ none maybe_cap ← null
     do {
-        maybe_cap ← st.inspect((int s, int n) capture → list<b8> ⇥ st.SafetensorError ∴ read_st_range(st_path, st_len, s, n), st_len, st_id)
+        maybe_cap ← snapshot.inspect(snap)
     }
     catch err {
         throw "lora_sft_smollm2: safetensors inspection failed: §"(err.message)
@@ -292,7 +265,9 @@ fn admit_safetensors_dir(string model_dir) → AdmittedModel ⇥ string {
 
 fn load_smollm2_360m(string model_dir) → LoadedModel ⇥ string {
     let string st_path ← "§/model.safetensors"(model_dir)
-    let AdmittedModel admitted ← admit_safetensors_dir(model_dir)
+    let snapshot.Snapshot snap ← snapshot.capture(st_path)
+    let list<b8> st_bytes ← snap.bytes
+    let AdmittedModel admitted ← admit_safetensors_dir(model_dir, snap)
     let td.TensorDirectory dir ← admitted.dir
 
     mut td.DirectoryEntry ∪ none maybe_lm_head ← null
@@ -302,22 +277,22 @@ fn load_smollm2_360m(string model_dir) → LoadedModel ⇥ string {
     catch err { }
     if maybe_lm_head not is none then throw "lora_sft_smollm2: separate untied lm_head.weight is not supported"
 
-    let tensor<f32, [SMOL_V, SMOL_D]> embed ← load_bf16_2d<size SMOL_V, size SMOL_D_H, size SMOL_D>(st_path, dir, "model.embed_tokens.weight")
-    let tensor<f32, [SMOL_D]> onorm ← load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_path, dir, "model.norm.weight")
+    let tensor<f32, [SMOL_V, SMOL_D]> embed ← load_bf16_2d<size SMOL_V, size SMOL_D_H, size SMOL_D>(st_bytes, dir, "model.embed_tokens.weight")
+    let tensor<f32, [SMOL_D]> onorm ← load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_bytes, dir, "model.norm.weight")
     let _ head ← lora_sft.LoraHeadBase<size SMOL_V, size SMOL_D> { embed = embed, onorm = onorm }
 
     mut list<lora_block.LoraBlockBase<size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F>> layers ← empty
     for exclusive SMOL_LAYERS let l {
         let string pfx ← "model.layers.§"(l ↦ string)
-        let tensor<f32, [SMOL_D]> anorm ← load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_path, dir, "§.input_layernorm.weight"(pfx))
-        let tensor<f32, [SMOL_D, SMOL_QD]> wq ← load_bf16_transpose_2d<size SMOL_QD, size SMOL_D_H, size SMOL_D>(st_path, dir, "§.self_attn.q_proj.weight"(pfx))
-        let tensor<f32, [SMOL_D, SMOL_KVD]> wk ← load_bf16_transpose_2d<size SMOL_KVD, size SMOL_D_H, size SMOL_D>(st_path, dir, "§.self_attn.k_proj.weight"(pfx))
-        let tensor<f32, [SMOL_D, SMOL_KVD]> wv ← load_bf16_transpose_2d<size SMOL_KVD, size SMOL_D_H, size SMOL_D>(st_path, dir, "§.self_attn.v_proj.weight"(pfx))
-        let tensor<f32, [SMOL_QD, SMOL_D]> wo ← load_bf16_transpose_2d<size SMOL_D, size SMOL_QD_H, size SMOL_QD>(st_path, dir, "§.self_attn.o_proj.weight"(pfx))
-        let tensor<f32, [SMOL_D]> fnorm ← load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_path, dir, "§.post_attention_layernorm.weight"(pfx))
-        let tensor<f32, [SMOL_D, SMOL_F]> wg ← load_bf16_transpose_2d<size SMOL_F, size SMOL_D_H, size SMOL_D>(st_path, dir, "§.mlp.gate_proj.weight"(pfx))
-        let tensor<f32, [SMOL_D, SMOL_F]> wu ← load_bf16_transpose_2d<size SMOL_F, size SMOL_D_H, size SMOL_D>(st_path, dir, "§.mlp.up_proj.weight"(pfx))
-        let tensor<f32, [SMOL_F, SMOL_D]> wd ← load_bf16_transpose_2d<size SMOL_D, size SMOL_F_H, size SMOL_F>(st_path, dir, "§.mlp.down_proj.weight"(pfx))
+        let tensor<f32, [SMOL_D]> anorm ← load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_bytes, dir, "§.input_layernorm.weight"(pfx))
+        let tensor<f32, [SMOL_D, SMOL_QD]> wq ← load_bf16_transpose_2d<size SMOL_QD, size SMOL_D_H, size SMOL_D>(st_bytes, dir, "§.self_attn.q_proj.weight"(pfx))
+        let tensor<f32, [SMOL_D, SMOL_KVD]> wk ← load_bf16_transpose_2d<size SMOL_KVD, size SMOL_D_H, size SMOL_D>(st_bytes, dir, "§.self_attn.k_proj.weight"(pfx))
+        let tensor<f32, [SMOL_D, SMOL_KVD]> wv ← load_bf16_transpose_2d<size SMOL_KVD, size SMOL_D_H, size SMOL_D>(st_bytes, dir, "§.self_attn.v_proj.weight"(pfx))
+        let tensor<f32, [SMOL_QD, SMOL_D]> wo ← load_bf16_transpose_2d<size SMOL_D, size SMOL_QD_H, size SMOL_QD>(st_bytes, dir, "§.self_attn.o_proj.weight"(pfx))
+        let tensor<f32, [SMOL_D]> fnorm ← load_bf16_1d<size SMOL_D_H, size SMOL_D>(st_bytes, dir, "§.post_attention_layernorm.weight"(pfx))
+        let tensor<f32, [SMOL_D, SMOL_F]> wg ← load_bf16_transpose_2d<size SMOL_F, size SMOL_D_H, size SMOL_D>(st_bytes, dir, "§.mlp.gate_proj.weight"(pfx))
+        let tensor<f32, [SMOL_D, SMOL_F]> wu ← load_bf16_transpose_2d<size SMOL_F, size SMOL_D_H, size SMOL_D>(st_bytes, dir, "§.mlp.up_proj.weight"(pfx))
+        let tensor<f32, [SMOL_F, SMOL_D]> wd ← load_bf16_transpose_2d<size SMOL_D, size SMOL_F_H, size SMOL_F>(st_bytes, dir, "§.mlp.down_proj.weight"(pfx))
         let _ blk ← lora_block.LoraBlockBase<size SMOL_D, size SMOL_QD, size SMOL_KVD, size SMOL_F> { anorm = anorm, wq = wq, wk = wk, wv = wv, wo = wo, fnorm = fnorm, wg = wg, wu = wu, wd = wd }
         layers.append(blk)
     }
