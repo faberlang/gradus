@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PKG="$ROOT/tests/exl3-geometry-guards"
-WORKSPACE="$(cd "$ROOT/.." && pwd)"
+WORKSPACE="${LIBRARY_HOME:-$(cd "$ROOT/.." && pwd)}"
 
 fail() {
     echo "exl3-geometry-guards: FAIL: $1" >&2
