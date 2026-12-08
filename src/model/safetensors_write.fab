@@ -1,0 +1,1049 @@
++++ toml
+locale = "en"
+
++++ faber
+# Pathless Safetensors serializer and shard planner (issue #484).
+#
+# Public import: import from "gradus:model/safetensors_write" let stw
+# Depends on: nothing (self-contained library module; tests import
+#   gradus:model/safetensors and gradus:model/capsule for round-trip proof).
+#
+# --- Contract ------------------------------------------------------------
+#
+# Emits standards-compliant single-file and sharded Safetensors containers
+# without touching filesystem paths or host I/O:
+#   * `plan_header` validates metadata, tensor descriptors, dtypes, shapes,
+#     and alignments, then computes byte offsets and the aligned
+#     `8-byte u64 LE length || JSON header` prefix so streaming drivers can
+#     write multi-GB shards layer-by-layer without buffering the whole file.
+#   * `encode_raw_tensors` assembles a complete Safetensors byte container
+#     for any supported dtype (`BOOL`, `U8`, `I8`, `F8_E4M3`, `F8_E5M2`,
+#     `U16`, `I16`, `F16`, `BF16`, `U32`, `I32`, `F32`, `U64`, `I64`, `F64`).
+#   * `partition_shards` and `encode_shard_index_json` plan multi-shard
+#     checkpoints and serialize HuggingFace-compatible
+#     `model.safetensors.index.json` documents.
+#   * Typed little-endian packers (`pack_f32_le`, `pack_u32_le`, `pack_i32_le`,
+#     `pack_u16_le`, `pack_f16_le`, `pack_bf16_le`, `pack_u8`) convert host
+#     lists into raw byte payloads.
+
+const int HEADER_LIMIT = 104857600
+
+const int TOKEN_LIMIT = 1048576
+
+const int KV_LIMIT = 65536
+
+const int TENSOR_LIMIT = 65536
+
+const int NAME_LIMIT = 4096
+
+const int ARRAY_LIMIT = 1024
+
+const int ALIGNMENT_LIMIT = 65536
+
+const int MAX_NUMBER = 9223372036854775807
+
+@ private
+const map<string, int> SUPPORTED_DTYPE_WIDTHS = { "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "U16": 2, "I16": 2, "F16": 2, "BF16": 2, "U32": 4, "I32": 4, "F32": 4, "U64": 8, "I64": 8, "F64": 8 }
+
+@ public
+union SafetensorWriteError {
+    @ shared
+    string message
+
+    BadName,
+    DuplicateName,
+    BadDtype,
+    BadShape,
+    BadPayload,
+    BadMetadata,
+    BadAlignment,
+    BadShard,
+    BadBounds
+}
+
+@ public
+class MetadataEntry {
+    let string key
+    let string payload
+}
+
+@ public
+class TensorPlanSpec {
+    let string name
+    let string dtype
+    let list<int> shape
+}
+
+@ public
+class RawTensorEntry {
+    let string name
+    let string dtype
+    let list<int> shape
+    let list<b8> payload
+}
+
+@ public
+class PlannedTensor {
+    let string name
+    let string dtype
+    let list<int> shape
+    let int byte_length
+    let int relative_start
+    let int relative_end
+    let int file_offset
+}
+
+@ public
+class HeaderPlan {
+    let int header_length
+    let int data_start
+    let int data_length
+    let int total_length
+    let int data_alignment
+    let int tensor_alignment
+    let list<b8> prefix_and_header
+    let list<PlannedTensor> tensors
+}
+
+@ public
+class ShardAssignment {
+    let string shard_name
+    let list<TensorPlanSpec> tensors
+}
+
+@ public
+class ShardPartition {
+    let int shard_index
+    let string shard_name
+    let int total_bytes
+    let list<TensorPlanSpec> tensors
+}
+
+fn checked_add(int a, int b) → int ⇥ SafetensorWriteError {
+    reject a ≺ 0 or b ≺ 0 or a ≻ MAX_NUMBER - b throw variant BadBounds { message = "checked integer addition overflow" }
+
+    return a + b
+}
+
+fn checked_mul(int a, int b) → int ⇥ SafetensorWriteError {
+    reject a ≺ 0 or b ≺ 0 or b ≢ 0 and a ≻ MAX_NUMBER / b throw variant BadBounds { message = "checked integer multiplication overflow" }
+
+    return a * b
+}
+
+fn validate_alignment(int align, string label) → void ⇥ SafetensorWriteError {
+    require align ≽ 1 and align ≼ ALIGNMENT_LIMIT throw variant BadAlignment { message = "§ alignment out of bounds: §"(label, align ↦ string) }
+
+    require align ∧ align - 1 ≡ 0 throw variant BadAlignment { message = "§ alignment must be a power of two: §"(label, align ↦ string) }
+}
+
+fn align_up(int value, int align) → int ⇥ SafetensorWriteError {
+    if align ≼ 1 then return value
+
+    let int rem ← value % align
+
+    if rem ≡ 0 then return value
+
+    return checked_add(value, align - rem)
+}
+
+# Byte width for any supported Safetensors wire dtype tag.
+@ public
+fn dtype_width(string kind) → int ⇥ SafetensorWriteError {
+    let int w ← SUPPORTED_DTYPE_WIDTHS.get(kind) coalesce 0
+
+    require w ≻ 0 throw variant BadDtype { message = "unsupported safetensors dtype: §"(kind) }
+
+    return w
+}
+
+# Checked byte length for a tensor of the given dtype and shape.
+# An empty shape `[]` denotes a scalar (1 element); every listed dimension must be >= 1.
+@ public
+fn tensor_byte_length(string kind, list<int> shape) → int ⇥ SafetensorWriteError {
+    let int width ← dtype_width(kind)
+
+    require shape.length() ≼ ARRAY_LIMIT throw variant BadBounds { message = "tensor shape rank exceeds ceiling" }
+
+    mut int elems ← 1
+
+    for from shape let dim {
+        require dim ≽ 1 throw variant BadShape { message = "tensor dimension must be positive" }
+
+        elems ← checked_mul(elems, dim)
+    }
+
+    return checked_mul(elems, width)
+}
+
+fn hex_digit_byte(int n) → b8 {
+    if n ≺ 10 then return ((48 + n) ↦ u8 ⊥ 0 ∷ u8) ↦ b8
+
+    return ((87 + n) ↦ u8 ⊥ 0 ∷ u8) ↦ b8
+}
+
+fn json_escape_bytes(string s) → list<b8> {
+    let list<b8> raw ↤ s
+    mut list<b8> out ← empty
+
+    for from raw let b {
+        let int c ← (b ↦ u8) ↦ int
+
+        if c ≡ 34 {
+            out.append(92 ∷ u8 ↦ b8)
+            out.append(34 ∷ u8 ↦ b8)
+        }
+        elif c ≡ 92 {
+            out.append(92 ∷ u8 ↦ b8)
+            out.append(92 ∷ u8 ↦ b8)
+        }
+        elif c ≡ 8 {
+            out.append(92 ∷ u8 ↦ b8)
+            out.append(98 ∷ u8 ↦ b8)
+        }
+        elif c ≡ 12 {
+            out.append(92 ∷ u8 ↦ b8)
+            out.append(102 ∷ u8 ↦ b8)
+        }
+        elif c ≡ 10 {
+            out.append(92 ∷ u8 ↦ b8)
+            out.append(110 ∷ u8 ↦ b8)
+        }
+        elif c ≡ 13 {
+            out.append(92 ∷ u8 ↦ b8)
+            out.append(114 ∷ u8 ↦ b8)
+        }
+        elif c ≡ 9 {
+            out.append(92 ∷ u8 ↦ b8)
+            out.append(116 ∷ u8 ↦ b8)
+        }
+        elif c ≺ 32 {
+            out.append(92 ∷ u8 ↦ b8)
+            out.append(117 ∷ u8 ↦ b8)
+            out.append(48 ∷ u8 ↦ b8)
+            out.append(48 ∷ u8 ↦ b8)
+            out.append(hex_digit_byte(c ⇒ 4))
+            out.append(hex_digit_byte(c ∧ 15))
+        }
+        else {
+            out.append(b)
+        }
+    }
+
+    return out
+}
+
+fn json_quote(string s) → string {
+    let list<b8> esc ← json_escape_bytes(s)
+    let string body ← esc ↦ string ⊥ ""
+    return "\"§\""(body)
+}
+
+fn format_shape_json(list<int> shape) → string {
+    mut list<string> parts ← empty
+
+    for from shape let dim {
+        parts.append(dim ↦ string)
+    }
+
+    return "[§]"(parts.join(","))
+}
+
+fn append_u64_le(mut list<b8> dst, int v) → void {
+    mut int cur ← v
+
+    for exclusive 8 {
+        let int lo ← cur ∧ 255
+        dst.append((lo ↦ u8 ⊥ 0 ∷ u8) ↦ b8)
+        cur ← cur ⇒ 8
+    }
+}
+
+fn append_u32_le(mut list<b8> dst, u32 bits) → void {
+    let u32 m ← 255 ∷ u32
+    dst.append(((bits ∧ m) ↦ u8 ⊥ 0 ∷ u8) ↦ b8)
+    dst.append(((bits ⇒ 8 ∷ u32 ∧ m) ↦ u8 ⊥ 0 ∷ u8) ↦ b8)
+    dst.append(((bits ⇒ 16 ∷ u32 ∧ m) ↦ u8 ⊥ 0 ∷ u8) ↦ b8)
+    dst.append(((bits ⇒ 24 ∷ u32 ∧ m) ↦ u8 ⊥ 0 ∷ u8) ↦ b8)
+}
+
+fn append_u16_le(mut list<b8> dst, u16 bits) → void {
+    let u16 m ← 255 ∷ u16
+    dst.append(((bits ∧ m) ↦ u8 ⊥ 0 ∷ u8) ↦ b8)
+    dst.append(((bits ⇒ 8 ∷ u16 ∧ m) ↦ u8 ⊥ 0 ∷ u8) ↦ b8)
+}
+
+fn validate_metadata(list<MetadataEntry> meta) → void ⇥ SafetensorWriteError {
+    let int mlen ← meta.length()
+
+    require mlen ≼ KV_LIMIT throw variant BadBounds { message = "metadata entry count exceeds ceiling" }
+
+    mut list<string> keys ← empty
+
+    for exclusive mlen let i {
+        let string k ← meta[i].key
+
+        require k.length() ≽ 1 throw variant BadMetadata { message = "metadata key must be non-empty" }
+
+        require k.length() ≼ NAME_LIMIT throw variant BadBounds { message = "metadata key length exceeds ceiling" }
+
+        keys.append(k)
+    }
+
+    if mlen ≻ 1 {
+        let list<string> sorted_keys ← keys.sorted()
+
+        for range 1 ‥ mlen let i {
+            let string prev ← sorted_keys.get(i - 1) coalesce ""
+            let string cur ← sorted_keys.get(i) coalesce ""
+
+            reject prev ≡ cur throw variant BadMetadata { message = "duplicate metadata key: §"(cur) }
+        }
+    }
+}
+
+fn validate_unique_tensor_names(list<string> names) → void ⇥ SafetensorWriteError {
+    let int n ← names.length()
+
+    for exclusive n let i {
+        let string nm ← names[i]
+
+        require nm.length() ≽ 1 throw variant BadName { message = "tensor name must be non-empty" }
+
+        require nm.length() ≼ NAME_LIMIT throw variant BadBounds { message = "tensor name length exceeds ceiling" }
+
+        reject nm ≡ "__metadata__" throw variant BadName { message = "tensor name cannot be __metadata__" }
+    }
+
+    if n ≻ 1 {
+        let list<string> sorted_names ← names.sorted()
+
+        for range 1 ‥ n let i {
+            let string prev ← sorted_names.get(i - 1) coalesce ""
+            let string cur ← sorted_names.get(i) coalesce ""
+
+            reject prev ≡ cur throw variant DuplicateName { message = "duplicate tensor name: §"(cur) }
+        }
+    }
+}
+
+class HeaderBuild {
+    let string hdr_json
+    let int data_length
+    let list<int> byte_lengths
+    let list<int> starts
+    let list<int> ends
+}
+
+fn build_header_json(list<MetadataEntry> meta, list<TensorPlanSpec> specs, int tensor_alignment) → HeaderBuild ⇥ SafetensorWriteError {
+    mut list<string> top_entries ← empty
+    mut int token_count ← 2
+
+    if meta.length() ≻ 0 {
+        token_count ← checked_add(token_count, checked_add(3, checked_mul(meta.length(), 4)))
+
+        require token_count ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
+
+        mut list<string> meta_parts ← empty
+
+        for exclusive meta.length() let i {
+            meta_parts.append("§:§"(json_quote(meta[i].key), json_quote(meta[i].payload)))
+        }
+
+        top_entries.append("\"__metadata__\":{§}"(meta_parts.join(",")))
+    }
+
+    mut int byte_off ← 0
+    mut list<int> byte_lengths ← empty
+    mut list<int> starts ← empty
+    mut list<int> ends ← empty
+
+    for exclusive specs.length() let i {
+        let TensorPlanSpec spec ← specs[i]
+        let int nbytes ← tensor_byte_length(spec.dtype, spec.shape)
+        let int rank ← spec.shape.length()
+        let int shape_tokens ← when rank ≻ 0 then checked_mul(rank, 2) - 1 else 0
+        let int entry_tokens ← checked_add(20, shape_tokens)
+        let int sep_tokens ← when top_entries.length() ≻ 0 then 1 else 0
+        token_count ← checked_add(token_count, checked_add(entry_tokens, sep_tokens))
+
+        require token_count ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
+
+        let int start_off ← align_up(byte_off, tensor_alignment)
+        let int end_off ← checked_add(start_off, nbytes)
+        top_entries.append("§:{\"dtype\":§,\"shape\":§,\"data_offsets\":[§,§]}"(json_quote(spec.name), json_quote(spec.dtype), format_shape_json(spec.shape), start_off ↦ string, end_off ↦ string))
+        byte_lengths.append(nbytes)
+        starts.append(start_off)
+        ends.append(end_off)
+        byte_off ← end_off
+    }
+
+    return HeaderBuild { hdr_json = "{§}"(top_entries.join(",")), data_length = byte_off, byte_lengths = byte_lengths, starts = starts, ends = ends }
+}
+
+# Plan tensor offsets and serialize the aligned Safetensors header prefix
+# (`8-byte u64 LE header_len || space-padded JSON header`) without holding
+# tensor payload bytes in memory.
+#
+# `data_alignment` aligns `data_start = 8 + header_length` (default 8).
+# `tensor_alignment` aligns each tensor's relative offset (default 1, packed).
+@ public
+fn plan_header(list<MetadataEntry> meta, list<TensorPlanSpec> specs, int data_alignment coalesce 8, int tensor_alignment coalesce 1) → HeaderPlan ⇥ SafetensorWriteError {
+    let int n ← specs.length()
+
+    require n ≽ 1 throw variant BadShape { message = "safetensors container must contain at least one tensor" }
+
+    require n ≼ TENSOR_LIMIT throw variant BadBounds { message = "tensor count exceeds ceiling" }
+
+    validate_alignment(data_alignment, "data")
+    validate_alignment(tensor_alignment, "tensor")
+    validate_metadata(meta)
+
+    mut list<string> names ← empty
+
+    for exclusive n let i {
+        names.append(specs[i].name)
+    }
+
+    validate_unique_tensor_names(names)
+
+    let HeaderBuild built ← build_header_json(meta, specs, tensor_alignment)
+    mut list<b8> hdr_bytes ↤ built.hdr_json
+    let int raw_hdr_len ← hdr_bytes.length()
+
+    require raw_hdr_len ≽ 1 and raw_hdr_len ≼ HEADER_LIMIT throw variant BadBounds { message = "encoded header size out of bounds" }
+
+    let int aligned_data_start ← align_up(checked_add(8, raw_hdr_len), data_alignment)
+    let int padded_hdr_len ← aligned_data_start - 8
+
+    require padded_hdr_len ≼ HEADER_LIMIT throw variant BadBounds { message = "padded header size exceeds ceiling" }
+
+    let int pad_count ← padded_hdr_len - raw_hdr_len
+
+    for exclusive pad_count {
+        hdr_bytes.append(32 ∷ u8 ↦ b8)
+    }
+
+    mut list<b8> prefix_and_header ← empty
+    append_u64_le(mut prefix_and_header, padded_hdr_len)
+    prefix_and_header.extend(hdr_bytes)
+
+    mut list<PlannedTensor> planned ← empty
+
+    for exclusive n let i {
+        let TensorPlanSpec spec ← specs[i]
+        let int rel_start ← built.starts[i]
+        let int rel_end ← built.ends[i]
+        let int file_off ← checked_add(aligned_data_start, rel_start)
+        planned.append(PlannedTensor { name = spec.name, dtype = spec.dtype, shape = spec.shape, byte_length = built.byte_lengths[i], relative_start = rel_start, relative_end = rel_end, file_offset = file_off })
+    }
+
+    let int total_len ← checked_add(aligned_data_start, built.data_length)
+    return HeaderPlan { header_length = padded_hdr_len, data_start = aligned_data_start, data_length = built.data_length, total_length = total_len, data_alignment = data_alignment, tensor_alignment = tensor_alignment, prefix_and_header = prefix_and_header, tensors = planned }
+}
+
+# Encode validated raw tensor payloads of arbitrary supported dtypes into one
+# complete Safetensors container (`8-byte u64 LE header_len || JSON || data`).
+@ public
+fn encode_raw_tensors(list<MetadataEntry> meta, list<RawTensorEntry> tensors, int data_alignment coalesce 8, int tensor_alignment coalesce 1) → list<b8> ⇥ SafetensorWriteError {
+    let int n ← tensors.length()
+    mut list<TensorPlanSpec> specs ← empty
+
+    for exclusive n let i {
+        let RawTensorEntry entry ← tensors[i]
+        specs.append(TensorPlanSpec { name = entry.name, dtype = entry.dtype, shape = entry.shape })
+    }
+
+    let HeaderPlan plan ← plan_header(meta, specs, data_alignment, tensor_alignment)
+    mut list<b8> out ← empty
+    out.extend(plan.prefix_and_header)
+    mut int written_data ← 0
+
+    for exclusive n let i {
+        let RawTensorEntry entry ← tensors[i]
+        let PlannedTensor pt ← plan.tensors[i]
+
+        require entry.payload.length() ≡ pt.byte_length throw variant BadPayload { message = "payload byte length mismatch for §: expected §, got §"(entry.name, pt.byte_length ↦ string, entry.payload.length() ↦ string) }
+
+        let int gap ← pt.relative_start - written_data
+
+        for exclusive gap {
+            out.append(0 ∷ u8 ↦ b8)
+        }
+
+        out.extend(entry.payload)
+        written_data ← pt.relative_end
+    }
+
+    return out
+}
+
+# Little-endian payload packers for common compute and quantized storage types.
+@ public
+fn pack_f32_le(list<f32> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        append_u32_le(mut out, (v ↦ b32) ↦ u32)
+    }
+
+    return out
+}
+
+@ public
+fn pack_u32_le(list<u32> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        append_u32_le(mut out, v)
+    }
+
+    return out
+}
+
+@ public
+fn pack_i32_le(list<i32> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        append_u32_le(mut out, (v ↦ b32) ↦ u32)
+    }
+
+    return out
+}
+
+@ public
+fn pack_u16_le(list<u16> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        append_u16_le(mut out, v)
+    }
+
+    return out
+}
+
+fn encode_f16_subnormal(u32 sign, u32 mant, int h_exp) → u16 {
+    if h_exp ≺ -10 then return sign ↦ u16 ⊥ 0 ∷ u16
+
+    let u32 sig ← mant ∨ 8388608 ∷ u32
+    let u32 shift ← (14 - h_exp) ↦ u32 ⊥ 14 ∷ u32
+    let u32 half ← 1 ∷ u32 ⇐ shift - 1 ∷ u32
+    let u32 mask ← (1 ∷ u32 ⇐ shift) - 1 ∷ u32
+    let u32 rem ← sig ∧ mask
+    mut u32 q ← sig ⇒ shift
+
+    if rem ≻ half or rem ≡ half and q ∧ 1 ∷ u32 ≡ 1 ∷ u32 {
+        q ← q + 1 ∷ u32
+    }
+
+    return (sign ∨ q) ↦ u16 ⊥ 0 ∷ u16
+}
+
+fn encode_f16_normal(u32 sign, u32 mant, int h_exp) → u16 {
+    let u32 round_bits ← mant ∧ 8191 ∷ u32
+    mut u32 h_mant ← mant ⇒ 13 ∷ u32
+    mut int final_exp ← h_exp
+
+    if round_bits ≻ 4096 ∷ u32 or round_bits ≡ 4096 ∷ u32 and h_mant ∧ 1 ∷ u32 ≡ 1 ∷ u32 {
+        h_mant ← h_mant + 1 ∷ u32
+
+        if h_mant ≡ 1024 ∷ u32 {
+            h_mant ← 0 ∷ u32
+            final_exp ← final_exp + 1
+
+            if final_exp ≽ 31 then return (sign ∨ 31744 ∷ u32) ↦ u16 ⊥ 0 ∷ u16
+        }
+    }
+
+    let u32 exp_field ← final_exp ↦ u32 ⊥ 0 ∷ u32 ⇐ 10 ∷ u32
+    return (sign ∨ exp_field ∨ h_mant) ↦ u16 ⊥ 0 ∷ u16
+}
+
+# Bit-exact IEEE-754 f32 -> f16 (binary16) round-to-nearest-even encoding.
+@ public
+fn f32_to_f16_bits(f32 value) → u16 {
+    let u32 bits ← (value ↦ b32) ↦ u32
+    let u32 sign ← bits ⇒ 16 ∷ u32 ∧ 32768 ∷ u32
+    let int exp_bits ← (bits ⇒ 23 ∷ u32 ∧ 255 ∷ u32) ↦ int
+    let u32 mant ← bits ∧ 8388607 ∷ u32
+
+    if exp_bits ≡ 255 {
+        if mant ≡ 0 ∷ u32 then return (sign ∨ 31744 ∷ u32) ↦ u16 ⊥ 0 ∷ u16
+
+        let u32 qnan ← 32256 ∷ u32 ∨ mant ⇒ 13 ∷ u32 ∧ 511 ∷ u32
+        return (sign ∨ qnan) ↦ u16 ⊥ 0 ∷ u16
+    }
+
+    let int h_exp ← exp_bits - 112
+
+    if h_exp ≽ 31 then return (sign ∨ 31744 ∷ u32) ↦ u16 ⊥ 0 ∷ u16
+
+    if h_exp ≼ 0 then return encode_f16_subnormal(sign, mant, h_exp)
+
+    return encode_f16_normal(sign, mant, h_exp)
+}
+
+# Bit-exact IEEE-754 f32 -> bf16 (bfloat16) round-to-nearest-even encoding.
+@ public
+fn f32_to_bf16_bits(f32 value) → u16 {
+    let u32 bits ← (value ↦ b32) ↦ u32
+    let u32 abs_bits ← bits ∧ 2147483647 ∷ u32
+
+    if abs_bits ≻ 2139095040 ∷ u32 then return ((bits ⇒ 16 ∷ u32 ∨ 64 ∷ u32) ∧ 65535 ∷ u32) ↦ u16 ⊥ 0 ∷ u16
+
+    let u32 lsb ← bits ⇒ 16 ∷ u32 ∧ 1 ∷ u32
+    let wrapping<u32> rounded ← (bits ↦ wrapping<u32>) + ((32767 ∷ u32 + lsb) ↦ wrapping<u32>)
+    return (rounded ↦ u32 ⇒ 16 ∷ u32) ↦ u16 ⊥ 0 ∷ u16
+}
+
+@ public
+fn pack_f32_as_f16_le(list<f32> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        append_u16_le(mut out, f32_to_f16_bits(v))
+    }
+
+    return out
+}
+
+@ public
+fn pack_f32_as_bf16_le(list<f32> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        append_u16_le(mut out, f32_to_bf16_bits(v))
+    }
+
+    return out
+}
+
+@ public
+fn pack_f16_le(list<f16> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        append_u16_le(mut out, f32_to_f16_bits(v ↦ f32))
+    }
+
+    return out
+}
+
+@ public
+fn pack_bf16_le(list<bf16> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        append_u16_le(mut out, f32_to_bf16_bits(v ↦ f32))
+    }
+
+    return out
+}
+
+@ public
+fn pack_u8(list<u8> values) → list<b8> {
+    mut list<b8> out ← empty
+
+    for from values let v {
+        out.append(v ↦ b8)
+    }
+
+    return out
+}
+
+fn pad_five_digits(int value) → string {
+    let string raw ← value ↦ string
+
+    if raw.length() ≽ 5 then return raw
+
+    mut string zeros ← ""
+    let int need ← 5 - raw.length()
+
+    for exclusive need {
+        zeros ← zeros + "0"
+    }
+
+    return zeros + raw
+}
+
+# Format a standard HuggingFace 1-based shard filename such as
+# `model-00001-of-00004.safetensors`.
+@ public
+fn shard_filename(int index_one_based, int total_shards, string prefix coalesce "model") → string ⇥ SafetensorWriteError {
+    require prefix.length() ≽ 1 throw variant BadShard { message = "shard prefix must be non-empty" }
+
+    require total_shards ≽ 1 and total_shards ≼ 99999 throw variant BadShard { message = "total shard count out of range: §"(total_shards ↦ string) }
+
+    require index_one_based ≽ 1 and index_one_based ≼ total_shards throw variant BadShard { message = "shard index out of range: § of §"(index_one_based ↦ string, total_shards ↦ string) }
+
+    return "§-§-of-§.safetensors"(prefix, pad_five_digits(index_one_based), pad_five_digits(total_shards))
+}
+
+# Partition tensors in caller order across shards bounded by `max_shard_bytes`.
+# A single tensor larger than `max_shard_bytes` occupies its own shard.
+@ public
+fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string prefix coalesce "model") → list<ShardPartition> ⇥ SafetensorWriteError {
+    let int n ← specs.length()
+
+    require n ≽ 1 throw variant BadShard { message = "cannot partition an empty tensor list" }
+
+    require n ≼ TENSOR_LIMIT throw variant BadBounds { message = "tensor count exceeds ceiling" }
+
+    require max_shard_bytes ≽ 1 throw variant BadShard { message = "max_shard_bytes must be positive" }
+
+    require prefix.length() ≽ 1 throw variant BadShard { message = "shard prefix must be non-empty" }
+
+    mut list<string> names ← empty
+    mut list<int> sizes ← empty
+
+    for exclusive n let i {
+        names.append(specs[i].name)
+        sizes.append(tensor_byte_length(specs[i].dtype, specs[i].shape))
+    }
+
+    validate_unique_tensor_names(names)
+
+    mut list<list<TensorPlanSpec>> groups ← empty
+    mut list<int> group_bytes ← empty
+    mut list<TensorPlanSpec> current ← empty
+    mut int current_bytes ← 0
+
+    for exclusive n let i {
+        let TensorPlanSpec spec ← specs[i]
+        let int sz ← sizes[i]
+
+        if current.length() ≻ 0 and current_bytes ≻ max_shard_bytes - sz {
+            groups.append(current)
+            group_bytes.append(current_bytes)
+            current ← empty
+            current_bytes ← 0
+        }
+
+        current.append(spec)
+        current_bytes ← checked_add(current_bytes, sz)
+    }
+
+    if current.length() ≻ 0 {
+        groups.append(current)
+        group_bytes.append(current_bytes)
+    }
+
+    let int total ← groups.length()
+    mut list<ShardPartition> out ← empty
+
+    for exclusive total let idx {
+        let string fname ← shard_filename(idx + 1, total, prefix)
+        out.append(ShardPartition { shard_index = idx, shard_name = fname, total_bytes = group_bytes[idx], tensors = groups[idx] })
+    }
+
+    return out
+}
+
+# Serialize a HuggingFace-compatible `model.safetensors.index.json` document
+# with exact `metadata.total_size` and `weight_map`.
+@ public
+fn encode_shard_index_json(list<ShardAssignment> shards) → string ⇥ SafetensorWriteError {
+    require shards.length() ≽ 1 throw variant BadShard { message = "shard index requires at least one shard" }
+
+    mut list<string> all_names ← empty
+    mut list<string> shard_names ← empty
+    mut list<string> map_entries ← empty
+    mut int total_size ← 0
+
+    for exclusive shards.length() let si {
+        let ShardAssignment sh ← shards[si]
+
+        require sh.shard_name.length() ≽ 1 throw variant BadShard { message = "shard filename must be non-empty" }
+
+        require sh.tensors.length() ≽ 1 throw variant BadShard { message = "shard § must contain at least one tensor"(sh.shard_name) }
+
+        shard_names.append(sh.shard_name)
+
+        for exclusive sh.tensors.length() let ti {
+            let TensorPlanSpec spec ← sh.tensors[ti]
+            let int sz ← tensor_byte_length(spec.dtype, spec.shape)
+            total_size ← checked_add(total_size, sz)
+            all_names.append(spec.name)
+            map_entries.append("§:§"(json_quote(spec.name), json_quote(sh.shard_name)))
+        }
+    }
+
+    if shard_names.length() ≻ 1 {
+        let list<string> sorted_shards ← shard_names.sorted()
+
+        for range 1 ‥ shard_names.length() let i {
+            let string prev ← sorted_shards.get(i - 1) coalesce ""
+            let string cur ← sorted_shards.get(i) coalesce ""
+
+            reject prev ≡ cur throw variant BadShard { message = "duplicate shard filename: §"(cur) }
+        }
+    }
+
+    require all_names.length() ≼ TENSOR_LIMIT throw variant BadBounds { message = "total tensor count exceeds ceiling" }
+
+    validate_unique_tensor_names(all_names)
+    return "{\"metadata\":{\"total_size\":§},\"weight_map\":{§}}"(total_size ↦ string, map_entries.join(","))
+}
+
++++ faber test
+
+import from "gradus:model/safetensors_write" let stw
+import from "gradus:model/safetensors" let st
+import from "gradus:model/capsule" let capsule
+
+const string TEST_DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "safetensors_write: multi-dtype round-trip through safetensors.admit" {
+    let list<stw.MetadataEntry> meta ← [
+        stw.MetadataEntry { key = "format", payload = "gradus-exl3" },
+        stw.MetadataEntry { key = "note", payload = "line1\n\"quoted\"\\end" }
+    ]
+    let list<b8> f32_bytes ← stw.pack_f32_le([1.5 ∷ f32, -2.25 ∷ f32])
+    let list<b8> u32_bytes ← stw.pack_u32_le([305419896 ∷ u32, 2271560481 ∷ u32, 4294967295 ∷ u32])
+    let list<b8> f16_bytes ← stw.pack_f32_as_f16_le([0.5 ∷ f32, -1.0 ∷ f32])
+    let list<b8> bf16_bytes ← stw.pack_f32_as_bf16_le([2.0 ∷ f32, 4.0 ∷ f32])
+    let list<b8> u8_bytes ← stw.pack_u8([7 ∷ u8, 42 ∷ u8, 255 ∷ u8])
+    let list<b8> scalar_bytes ← stw.pack_f32_le([0.125 ∷ f32])
+
+    # Spot-check little-endian bit patterns: 0x12345678 -> [0x78, 0x56, 0x34, 0x12]
+    assert (u32_bytes[0] ↦ u8) ≡ (120 ∷ u8)
+    assert (u32_bytes[1] ↦ u8) ≡ (86 ∷ u8)
+    assert (u32_bytes[2] ↦ u8) ≡ (52 ∷ u8)
+    assert (u32_bytes[3] ↦ u8) ≡ (18 ∷ u8)
+    # f16 0.5 -> 0x3800 LE -> [0x00, 0x38]; bf16 2.0 -> 0x4000 LE -> [0x00, 0x40]
+    assert (f16_bytes[0] ↦ u8) ≡ (0 ∷ u8)
+    assert (f16_bytes[1] ↦ u8) ≡ (56 ∷ u8)
+    assert (bf16_bytes[0] ↦ u8) ≡ (0 ∷ u8)
+    assert (bf16_bytes[1] ↦ u8) ≡ (64 ∷ u8)
+
+    let list<stw.RawTensorEntry> entries ← [
+        stw.RawTensorEntry { name = "layer.0.norm", dtype = "F32", shape = [2], payload = f32_bytes },
+        stw.RawTensorEntry { name = "layer.0.trellis", dtype = "U32", shape = [1, 3], payload = u32_bytes },
+        stw.RawTensorEntry { name = "layer.0.suh", dtype = "F16", shape = [2], payload = f16_bytes },
+        stw.RawTensorEntry { name = "layer.0.svh", dtype = "BF16", shape = [2], payload = bf16_bytes },
+        stw.RawTensorEntry { name = "layer.0.scales", dtype = "F8_E4M3", shape = [3], payload = u8_bytes },
+        stw.RawTensorEntry { name = "layer.0.global_scale", dtype = "F32", shape = empty, payload = scalar_bytes }
+    ]
+
+    mut list<b8> blob ← empty
+
+    do {
+        blob ← stw.encode_raw_tensors(meta, entries, 64, 16)
+    }
+    catch err {
+        assert false
+    }
+
+    do {
+        let list<u8> raw_u8 ← blob ↦ list<u8>
+        let capsule.Capsule cap ← st.admit(raw_u8, TEST_DIGEST)
+        let capsule.SafetensorsManifest ∪ none maybe_m ← cap.safetensors_manifest()
+        assert maybe_m ≢ null
+
+        if maybe_m ≢ null {
+            let capsule.SafetensorsManifest m ← maybe_m
+            assert m.tensors.length() ≡ 6
+            assert m.metadata.length() ≡ 2
+            assert m.tensors[0].name ≡ "layer.0.norm"
+            assert m.tensors[0].dtype ≡ "F32"
+            assert m.tensors[0].start ≡ 0
+            assert m.tensors[0].end ≡ 8
+            assert m.tensors[1].name ≡ "layer.0.trellis"
+            assert m.tensors[1].dtype ≡ "U32"
+            assert m.tensors[1].start ≡ 16
+            assert m.tensors[1].end ≡ 28
+            assert m.tensors[2].start ≡ 32
+            assert m.tensors[2].end ≡ 36
+            assert m.tensors[5].name ≡ "layer.0.global_scale"
+            assert m.tensors[5].end - m.tensors[5].start ≡ 4
+        }
+
+        let st.DecodedSafetensors dec ← st.parse_container(blob)
+        assert dec.data_start % 64 ≡ 0
+        assert dec.tensors.length() ≡ 6
+        assert dec.metadata[1].payload ≡ "line1\n\"quoted\"\\end"
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "safetensors_write: streaming header plan matches full encode" {
+    let list<stw.TensorPlanSpec> specs ← [
+        stw.TensorPlanSpec { name = "a.weight", dtype = "U16", shape = [2, 3] },
+        stw.TensorPlanSpec { name = "b.weight", dtype = "I32", shape = [2] }
+    ]
+
+    do {
+        let stw.HeaderPlan plan ← stw.plan_header(empty, specs, 32, 8)
+        assert plan.data_start % 32 ≡ 0
+        assert plan.data_start ≡ 8 + plan.header_length
+        assert plan.prefix_and_header.length() ≡ plan.data_start
+        assert plan.tensors.length() ≡ 2
+        assert plan.tensors[0].byte_length ≡ 12
+        assert plan.tensors[0].relative_start ≡ 0
+        assert plan.tensors[0].relative_end ≡ 12
+        assert plan.tensors[0].file_offset ≡ plan.data_start
+        assert plan.tensors[1].byte_length ≡ 8
+        assert plan.tensors[1].relative_start ≡ 16
+        assert plan.tensors[1].relative_end ≡ 24
+        assert plan.tensors[1].file_offset ≡ plan.data_start + 16
+        assert plan.data_length ≡ 24
+        assert plan.total_length ≡ plan.data_start + 24
+
+        let list<stw.RawTensorEntry> raw_entries ← [
+            stw.RawTensorEntry { name = "a.weight", dtype = "U16", shape = [2, 3], payload = stw.pack_u16_le([1 ∷ u16, 2 ∷ u16, 3 ∷ u16, 4 ∷ u16, 5 ∷ u16, 6 ∷ u16]) },
+            stw.RawTensorEntry { name = "b.weight", dtype = "I32", shape = [2], payload = stw.pack_i32_le([-7 ∷ i32, 9 ∷ i32]) }
+        ]
+        let list<b8> full ← stw.encode_raw_tensors(empty, raw_entries, 32, 8)
+        assert full.length() ≡ plan.total_length
+
+        for exclusive plan.data_start let i {
+            assert full[i] ≡ plan.prefix_and_header[i]
+        }
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "safetensors_write: shard partitioning and index json" {
+    let list<stw.TensorPlanSpec> specs ← [
+        stw.TensorPlanSpec { name = "w0", dtype = "F32", shape = [4] },
+        stw.TensorPlanSpec { name = "w1", dtype = "F32", shape = [4] },
+        stw.TensorPlanSpec { name = "w2", dtype = "F32", shape = [10] },
+        stw.TensorPlanSpec { name = "w3", dtype = "U8", shape = [8] }
+    ]
+
+    do {
+        let list<stw.ShardPartition> parts ← stw.partition_shards(specs, 32)
+        assert parts.length() ≡ 3
+        assert parts[0].shard_name ≡ "model-00001-of-00003.safetensors"
+        assert parts[0].total_bytes ≡ 32
+        assert parts[0].tensors.length() ≡ 2
+        assert parts[1].shard_name ≡ "model-00002-of-00003.safetensors"
+        assert parts[1].total_bytes ≡ 40
+        assert parts[1].tensors.length() ≡ 1
+        assert parts[2].shard_name ≡ "model-00003-of-00003.safetensors"
+        assert parts[2].total_bytes ≡ 8
+        assert parts[2].tensors.length() ≡ 1
+
+        mut list<stw.ShardAssignment> assigns ← empty
+
+        for from parts let p {
+            assigns.append(stw.ShardAssignment { shard_name = p.shard_name, tensors = p.tensors })
+        }
+
+        let string idx_json ← stw.encode_shard_index_json(assigns)
+        assert idx_json ≡ "{\"metadata\":{\"total_size\":80},\"weight_map\":{\"w0\":\"model-00001-of-00003.safetensors\",\"w1\":\"model-00001-of-00003.safetensors\",\"w2\":\"model-00002-of-00003.safetensors\",\"w3\":\"model-00003-of-00003.safetensors\"}}"
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "safetensors_write: fail-closed validation negatives" {
+    mut bool caught_dup ← false
+
+    do {
+        let list<stw.TensorPlanSpec> dup ← [
+            stw.TensorPlanSpec { name = "dup", dtype = "F32", shape = [2] },
+            stw.TensorPlanSpec { name = "dup", dtype = "F32", shape = [2] }
+        ]
+        let stw.HeaderPlan ? ← stw.plan_header(empty, dup)
+    }
+    catch err {
+        caught_dup ← true
+    }
+
+    assert caught_dup
+
+    mut bool caught_dtype ← false
+
+    do {
+        let int ? ← stw.dtype_width("Q4_K")
+    }
+    catch err {
+        caught_dtype ← true
+    }
+
+    assert caught_dtype
+
+    mut bool caught_len ← false
+
+    do {
+        let list<stw.RawTensorEntry> bad_len ← [
+            stw.RawTensorEntry { name = "x", dtype = "F32", shape = [2], payload = stw.pack_u8([1 ∷ u8, 2 ∷ u8, 3 ∷ u8]) }
+        ]
+        let list<b8> ? ← stw.encode_raw_tensors(empty, bad_len)
+    }
+    catch err {
+        caught_len ← true
+    }
+
+    assert caught_len
+
+    mut bool caught_align ← false
+
+    do {
+        let list<stw.TensorPlanSpec> one ← [stw.TensorPlanSpec { name = "x", dtype = "U8", shape = [4] }]
+        let stw.HeaderPlan ? ← stw.plan_header(empty, one, 6, 1)
+    }
+    catch err {
+        caught_align ← true
+    }
+
+    assert caught_align
+
+    mut bool caught_meta_name ← false
+
+    do {
+        let list<stw.TensorPlanSpec> reserved ← [stw.TensorPlanSpec { name = "__metadata__", dtype = "U8", shape = [1] }]
+        let stw.HeaderPlan ? ← stw.plan_header(empty, reserved)
+    }
+    catch err {
+        caught_meta_name ← true
+    }
+
+    assert caught_meta_name
+
+    mut bool caught_shape ← false
+
+    do {
+        let int ? ← stw.tensor_byte_length("F32", [4, 0])
+    }
+    catch err {
+        caught_shape ← true
+    }
+
+    assert caught_shape
+}
+
+test "safetensors_write: f16 and bf16 IEEE RNE bit encoding" {
+    # +0.0, -0.0, 1.0, -2.0, 65504.0 (max f16), overflow -> +Inf, smallest f16 subnormal (2^-24)
+    assert stw.f32_to_f16_bits(0.0 ∷ f32) ≡ (0 ∷ u16)
+    assert stw.f32_to_f16_bits(-0.0 ∷ f32) ≡ (32768 ∷ u16)
+    assert stw.f32_to_f16_bits(1.0 ∷ f32) ≡ (15360 ∷ u16)
+    assert stw.f32_to_f16_bits(-2.0 ∷ f32) ≡ (49152 ∷ u16)
+    assert stw.f32_to_f16_bits(65504.0 ∷ f32) ≡ (31743 ∷ u16)
+    assert stw.f32_to_f16_bits(70000.0 ∷ f32) ≡ (31744 ∷ u16)
+    assert stw.f32_to_f16_bits(0.000000059604645 ∷ f32) ≡ (1 ∷ u16)
+    # RNE tie-to-even in f16: 1.0 + 2^-11 (exact midpoint between 0x3C00 and 0x3C01) rounds to even 0x3C00;
+    # 1.0 + 3*2^-11 (midpoint between 0x3C01 and 0x3C02) rounds to even 0x3C02.
+    assert stw.f32_to_f16_bits(1.00048828125 ∷ f32) ≡ (15360 ∷ u16)
+    assert stw.f32_to_f16_bits(1.00146484375 ∷ f32) ≡ (15362 ∷ u16)
+
+    # BF16: 1.0 -> 0x3F80 (16256), -2.0 -> 0xC000 (49152), +0.0 -> 0, -0.0 -> 0x8000 (32768)
+    assert stw.f32_to_bf16_bits(0.0 ∷ f32) ≡ (0 ∷ u16)
+    assert stw.f32_to_bf16_bits(-0.0 ∷ f32) ≡ (32768 ∷ u16)
+    assert stw.f32_to_bf16_bits(1.0 ∷ f32) ≡ (16256 ∷ u16)
+    assert stw.f32_to_bf16_bits(-2.0 ∷ f32) ≡ (49152 ∷ u16)
+    # BF16 NaN stays quiet NaN (exp=0xFF, mant!=0)
+    let u16 bf_nan ← stw.f32_to_bf16_bits(NaN)
+    assert (bf_nan ∧ (32640 ∷ u16)) ≡ (32640 ∷ u16)
+    assert (bf_nan ∧ (127 ∷ u16)) ≢ (0 ∷ u16)
+    let u16 f16_nan ← stw.f32_to_f16_bits(NaN)
+    assert (f16_nan ∧ (31744 ∷ u16)) ≡ (31744 ∷ u16)
+    assert (f16_nan ∧ (1023 ∷ u16)) ≢ (0 ∷ u16)
+}

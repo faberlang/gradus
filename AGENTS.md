@@ -77,6 +77,7 @@ One `.fab` file → one import path. Nested dirs for packages.
 | **Weight admission and model assembly (issue #33 seams)** | |
 | `gradus:model/schedule` | `ExecutionSchedule` — physical/visit/step separation, slot specs, `ArenaKind` |
 | `gradus:model/safetensors` | Range-based Safetensors header inspection and multi-dtype admission |
+| `gradus:model/safetensors_write` | Pathless single-file and sharded Safetensors serializer, streaming header planner, and shard index builder |
 | `gradus:model/gguf` | GGUF container parsing |
 | `gradus:model/gguf_manifest` | GGUF v3 format-general manifest parser and pathless range seam |
 | `gradus:model/bundle` | `ModelBundle` — pathless multi-member bundle contract |
