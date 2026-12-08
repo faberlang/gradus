@@ -47,12 +47,30 @@ resolve_faber() {
 
 FABER="$(resolve_faber)"
 
+# Keep default local runs independent of the checkout's directory name by
+# linking this checkout as gradus inside a temporary library home.
+STUB_HOME=""
+cleanup() {
+    if [[ -n "$STUB_HOME" && -d "$STUB_HOME" ]]; then
+        rm -rf "$STUB_HOME"
+    fi
+}
+trap cleanup EXIT
+
+if [[ -n "${LIBRARY_HOME:-}" ]]; then
+    RESOLVED_HOME="$LIBRARY_HOME"
+else
+    STUB_HOME="$(mktemp -d)"
+    ln -s "$ROOT" "$STUB_HOME/gradus"
+    RESOLVED_HOME="$STUB_HOME"
+fi
+
 check_case() {
     local mode="$1"
     local expected="$2"
     local out rc
     set +e
-    out="$("$FABER" run --library-home "$WORKSPACE" "$PKG" -- "$mode" 2>&1)"
+    out="$("$FABER" run --library-home "$RESOLVED_HOME" "$PKG" -- "$mode" 2>&1)"
     rc=$?
     set -e
     if [[ "$rc" -eq 0 ]]; then
