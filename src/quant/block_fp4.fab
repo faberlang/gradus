@@ -202,6 +202,66 @@ fn ref_matvec(int out_features, int in_features, list<f32> w_dense, list<f32> x)
 }
 
 # -------------------------------------------------------------------------
+# MXFP4 group-32 encoder. Scale is rounded upward to a UE8M0 power
+# of two; E2M1 values round to nearest, with midpoint ties toward zero.
+# Input values must be finite. Each pass has a single writer per output.
+@ public
+kernel encode_mxfp4_scales<size Out, size In, size Groups>(tensor<f32, [Out, In]> input, mut tensor<u8, [Out, Groups]> scales) → void {
+    assert In ∈ 32 … 16777216 and Groups ∈ 1 … 524288 and In ≡ Groups * 32 panic "encode_mxfp4_scales: invalid geometry"
+    for from scales at [row, group] thread lane let e {
+        mut f32 maximum ← 0.0 ∷ f32
+        for exclusive 32 let k {
+            let f32 v ← input[[row, group * 32 + k]].abs()
+            assert v.finite() panic "FP4 encoder: nonfinite input"
+            if v ≻ maximum { maximum ← v }
+        }
+        mut u32 exponent ← 127 ∷ u32
+        if maximum ≻ 0.0 {
+            let f32 target ← maximum / (6.0 ∷ f32)
+            let b32 raw ← target ↦ b32
+            exponent ← ((raw ⇒ 23) ∧ (255 ∷ b32)) ↦ u32
+            if exponent ≡ 0 ∷ u32 {
+                if (raw ↦ u32) ≻ 4194304 ∷ u32 { exponent ← 1 ∷ u32 }
+            }
+            elif (raw ∧ (8388607 ∷ b32)) ≢ 0 ∷ b32 {
+                exponent ← exponent + (1 ∷ u32)
+            }
+            if exponent ≻ 254 ∷ u32 { exponent ← 254 ∷ u32 }
+        }
+        scales[[row, group]] ← exponent ↦ u8 ⊥ 0 ∷ u8
+    }
+}
+
+kernel encode_e2m1_nearest(f32 value) → u32 {
+    let f32 v ← value.abs()
+    mut u32 code ← 0 ∷ u32
+    if v ≻ 0.25 { code ← 1 ∷ u32 }
+    if v ≻ 0.75 { code ← 2 ∷ u32 }
+    if v ≻ 1.25 { code ← 3 ∷ u32 }
+    if v ≻ 1.75 { code ← 4 ∷ u32 }
+    if v ≻ 2.5 { code ← 5 ∷ u32 }
+    if v ≻ 3.5 { code ← 6 ∷ u32 }
+    if v ≻ 5.0 { code ← 7 ∷ u32 }
+    if value ≺ 0.0 { code ← code ∨ (8 ∷ u32) }
+    return code
+}
+
+@ public
+kernel encode_mxfp4_u8<size Out, size In, size Groups, size PackedIn>(tensor<f32, [Out, In]> input, tensor<u8, [Out, Groups]> scales, mut tensor<u8, [Out, PackedIn]> weight) → void {
+    assert In ∈ 32 … 16777216 and Groups ∈ 1 … 524288 and In ≡ Groups * 32 and PackedIn * 2 ≡ In panic "encode_mxfp4_u8: invalid geometry"
+    for from weight at [row, col] thread lane let e {
+        let i32 j ← col * 2
+        let u32 scale_bits ← scales[[row, j / 32]] ↦ u32
+        assert scale_bits ≼ 254 ∷ u32 and input[[row, j]].finite() and input[[row, j + 1]].finite() panic "encode_mxfp4_u8: invalid input or scale"
+        let f32 scale ← decode_ue8m0_fast(scale_bits)
+        let u32 lo ← encode_e2m1_nearest(input[[row, j]] / scale)
+        let u32 hi ← encode_e2m1_nearest(input[[row, j + 1]] / scale)
+        let b32 packed ← (lo ↦ b32) ∨ ((hi ↦ b32) ⇐ 4)
+        weight[[row, col]] ← (packed ↦ u32) ↦ u8 ⊥ 0 ∷ u8
+    }
+}
+
+# -------------------------------------------------------------------------
 # Shape-generic @ kernel packed GEMV contractions (CPU + Metal + CUDA)
 # -------------------------------------------------------------------------
 
@@ -1827,4 +1887,42 @@ test "BlockFp4 probes, dequant_u32_g32_bits, and fast G=32 Split-K match referen
     bf4.linear_matvec_u32_g32_part(ov_w, ov_s, ov_x, mut ov_p)
     bf4.splitk_combine_u32_g32(ov_w, ov_s, ov_x, ov_p, mut ov_y)
     assert ov_y[[0]] ≢ ov_y[[0]]
+}
+test "MXFP4 encoder emits group-32 scales and packed nearest E2M1" {
+    mut tensor<f32, [2, 32]> input ← tf32[2, 32] {}
+    for exclusive 32 let j {
+        input[[0, j]] ← ((j % 13) ↦ f32) - (6.0 ∷ f32)
+    }
+    mut tensor<u8, [2, 1]> scales ← tu8[2, 1] {}
+    mut tensor<u8, [2, 16]> weight ← tu8[2, 16] {}
+    bf4.encode_mxfp4_scales(input, mut scales)
+    bf4.encode_mxfp4_u8(input, scales, mut weight)
+    assert scales[[0, 0]] ≡ 127 ∷ u8
+    assert scales[[1, 0]] ≡ 127 ∷ u8
+    mut list<u8> bytes ← empty
+    for exclusive 2 let r { for exclusive 16 let j { bytes.append(weight[[r, j]]) } }
+    do {
+        let bf4.BlockFp4Spec spec ← bf4.admit_group_spec(2, 32, 32, variant bf4.PackKind.PackU8)
+        let list<f32> dense ← bf4.ref_dequantize_u8(spec, bytes, [scales[[0, 0]], scales[[1, 0]]])
+        for exclusive 64 let j { assert (dense[j] - input[[j / 32, j % 32]]).abs() ≼ 1.0 }
+        assert dense[0] ≡ -6.0
+        assert dense[6] ≡ 0.0
+    }
+    catch err { assert false }
+}
+
+test "MXFP4 scales round upward and nibbles preserve sign and ordering" {
+    mut tensor<f32, [1, 32]> input ← tf32[1, 32] {}
+    input[[0, 0]] ← 6.5
+    input[[0, 1]] ← -6.5
+    input[[0, 2]] ← 1.5
+    input[[0, 3]] ← -1.5
+    mut tensor<u8, [1, 1]> scales ← tu8[1, 1] {}
+    mut tensor<u8, [1, 16]> weight ← tu8[1, 16] {}
+    bf4.encode_mxfp4_scales(input, mut scales)
+    bf4.encode_mxfp4_u8(input, scales, mut weight)
+    assert scales[[0, 0]] ≡ 128 ∷ u8
+    # 3.25 -> 3 and -3; 0.75 ties toward zero -> 0.5 and -0.5.
+    assert weight[[0, 0]] ≡ 213 ∷ u8
+    assert weight[[0, 1]] ≡ 145 ∷ u8
 }

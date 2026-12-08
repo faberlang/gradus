@@ -1,0 +1,141 @@
++++ toml
+locale = "en"
+
++++ faber
+# Per-tensor quantization interchange. Format names and metadata are open
+# strings so downstream encoders need not modify a closed format union.
+# Tensor descriptors are compatible with the streaming Safetensors planner;
+# payloads are deliberately separate so a driver can release each input
+# tensor before processing the next one.
+import from "gradus:model/safetensors_write" let stw
+
+@ public
+class QuantTarget {
+    let string format
+    let map<string, string> parameters
+}
+
+@ public
+union SignalToNoise {
+    Finite { f64 db },
+    Exact,
+    ZeroSignal
+}
+
+@ public
+class QualityReceipt {
+    let f64 mse
+    let f64 rmse
+    let f64 max_abs_error
+    let SignalToNoise snr
+}
+
+@ public
+class QuantizedTensorSet {
+    let QuantTarget target
+    let list<stw.TensorPlanSpec> tensors
+    let map<string, string> metadata
+    let QualityReceipt quality
+}
+
+@ public
+union QuantizeError {
+    @ shared
+    string message
+    BadShape,
+    NonFinite
+}
+
+# Accumulation can be fed bounded chunks; it never retains source payloads.
+@ public
+class QualityAccumulator {
+    let int count
+    let f64 error_sum
+    let f64 signal_sum
+    let f64 max_error
+}
+
+@ public
+fn quality_accumulator() → QualityAccumulator {
+    return QualityAccumulator { count = 0, error_sum = 0.0, signal_sum = 0.0, max_error = 0.0 }
+}
+
+@ public
+fn add_quality_chunk(QualityAccumulator acc, list<f32> reference, list<f32> reconstructed) → QualityAccumulator ⇥ QuantizeError {
+    require reference.length() ≡ reconstructed.length() throw variant BadShape { message = "quality inputs must have equal lengths" }
+    require acc.count ≽ 0 and reference.length() ≼ 9223372036854775807 - acc.count throw variant BadShape { message = "quality count overflow" }
+    mut f64 error_sum ← acc.error_sum
+    mut f64 signal_sum ← acc.signal_sum
+    mut f64 max_error ← acc.max_error
+    for exclusive reference.length() let i {
+        let f64 a ← reference[i] ↦ f64
+        let f64 b ← reconstructed[i] ↦ f64
+        require a ≡ a and b ≡ b and a.abs() ≼ 3.4028234663852886e38 and b.abs() ≼ 3.4028234663852886e38 throw variant NonFinite { message = "quality inputs must be finite" }
+        let f64 d ← (a - b).abs()
+        error_sum ← error_sum + d * d
+        signal_sum ← signal_sum + a * a
+        if d ≻ max_error { max_error ← d }
+    }
+    return QualityAccumulator { count = acc.count + reference.length(), error_sum = error_sum, signal_sum = signal_sum, max_error = max_error }
+}
+
+# SNR is 10 log10(sum(reference^2) / sum(error^2)). Exact includes
+# the all-zero identical case; ZeroSignal denotes nonzero error with zero
+# reference energy. Accumulate in f64 to avoid f32-square overflow.
+@ public
+fn finish_quality(QualityAccumulator acc) → QualityReceipt ⇥ QuantizeError {
+    require acc.count ≻ 0 throw variant BadShape { message = "quality inputs must be nonempty" }
+    let f64 mse ← acc.error_sum / (acc.count ↦ f64)
+    mut SignalToNoise snr ← variant SignalToNoise.Exact
+    if acc.error_sum ≻ 0.0 {
+        if acc.signal_sum ≡ 0.0 {
+            snr ← variant SignalToNoise.ZeroSignal
+        }
+        else {
+            snr ← variant SignalToNoise.Finite { db = 10.0 * (acc.signal_sum / acc.error_sum).ln() / (10.0 ∷ f64).ln() }
+        }
+    }
+    return QualityReceipt { mse = mse, rmse = mse.sqrt(), max_abs_error = acc.max_error, snr = snr }
+}
+
+@ public
+fn measure_quality(list<f32> reference, list<f32> reconstructed) → QualityReceipt ⇥ QuantizeError {
+    return finish_quality(add_quality_chunk(quality_accumulator(), reference, reconstructed))
+}
+
++++ faber test
+import from "gradus:quant/quantize" let q
+
+fn quality_error(list<f32> a, list<f32> b) → string {
+    do {
+        q.measure_quality(a, b)
+        return "ok"
+    }
+    catch err { return err.message }
+}
+
+test "quality receipt measures reconstruction and special SNR cases" {
+    do {
+        let q.QualityReceipt r ← q.measure_quality([1.0, 2.0], [0.0, 2.0])
+        let q.QualityAccumulator a ← q.add_quality_chunk(q.quality_accumulator(), [1.0], [0.0])
+        let q.QualityAccumulator b ← q.add_quality_chunk(a, [2.0], [2.0])
+        let q.QualityReceipt chunks ← q.finish_quality(b)
+        assert chunks.mse ≡ r.mse
+        assert chunks.max_abs_error ≡ r.max_abs_error
+        assert (r.mse - 0.5).abs() ≺ 1.0e-9
+        assert (r.rmse - (0.5 ∷ f64).sqrt()).abs() ≺ 1.0e-9
+        assert r.max_abs_error ≡ 1.0
+        match r.snr {
+            case Finite let db { assert (db - 6.98970004336).abs() ≺ 1.0e-8 }
+            default { assert false }
+        }
+        let q.QualityReceipt exact ← q.measure_quality([0.0], [0.0])
+        match exact.snr { case Exact { pass } default { assert false } }
+        let q.QualityReceipt zero ← q.measure_quality([0.0], [1.0])
+        match zero.snr { case ZeroSignal { pass } default { assert false } }
+    }
+    catch err { assert false }
+    assert quality_error([], []) ≡ "quality inputs must be nonempty"
+    assert quality_error([1.0], [1.0, 2.0]) ≡ "quality inputs must have equal lengths"
+    assert quality_error([NaN], [1.0]) ≡ "quality inputs must be finite"
+}

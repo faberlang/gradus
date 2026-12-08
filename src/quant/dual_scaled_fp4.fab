@@ -264,6 +264,69 @@ fn ref_matmul(int batch, int out_features, int in_features, list<f32> w_dense, l
 # -------------------------------------------------------------------------
 
 # Geometry invariant: Groups * group_size == In.
+kernel encode_e2m1_nearest(f32 value) → u32 {
+    let f32 v ← value.abs()
+    mut u32 code ← 0 ∷ u32
+    if v ≻ 0.25 { code ← 1 ∷ u32 }
+    if v ≻ 0.75 { code ← 2 ∷ u32 }
+    if v ≻ 1.25 { code ← 3 ∷ u32 }
+    if v ≻ 1.75 { code ← 4 ∷ u32 }
+    if v ≻ 2.5 { code ← 5 ∷ u32 }
+    if v ≻ 3.5 { code ← 6 ∷ u32 }
+    if v ≻ 5.0 { code ← 7 ∷ u32 }
+    if value ≺ 0.0 { code ← code ∨ (8 ∷ u32) }
+    return code
+}
+
+# NVFP4 group-16 encoder. The caller supplies a positive finite tensor-wide
+# scale; local scales round to the nearest nonnegative E4M3FN value.
+@ public
+kernel encode_nvfp4_scales<size Out, size In, size Groups>(tensor<f32, [Out, In]> input, mut tensor<u8, [Out, Groups]> scales, f32 global_scale) → void {
+    assert In ∈ 16 … 16777216 and Groups ∈ 1 … 1048576 and In ≡ Groups * 16 and global_scale ≻ 0.0 and global_scale.finite() panic "encode_nvfp4_scales: invalid geometry or scale"
+    for from scales at [row, group] thread lane let e {
+        mut f32 maximum ← 0.0 ∷ f32
+        for exclusive 16 let k {
+            let f32 v ← input[[row, group * 16 + k]].abs()
+            assert v.finite() panic "FP4 encoder: nonfinite input"
+            if v ≻ maximum { maximum ← v }
+        }
+        let f32 target ← (maximum / global_scale) / (6.0 ∷ f32)
+        mut i32 lo ← 0
+        mut i32 hi ← 126
+        for exclusive 7 let step {
+            let i32 mid ← (lo + hi + 1) / 2
+            if FP8_E4M3FN_LUT[mid] ≼ target { lo ← mid }
+            else { hi ← mid - 1 }
+        }
+        mut i32 result ← lo
+        if lo ≺ 126 {
+            let f32 lower ← FP8_E4M3FN_LUT[lo]
+            let f32 upper ← FP8_E4M3FN_LUT[lo + 1]
+            if target - lower ≻ upper - target { result ← lo + 1 }
+        }
+        scales[[row, group]] ← result ↦ u8 ⊥ 0 ∷ u8
+    }
+}
+
+@ public
+kernel encode_nvfp4_u8<size Out, size In, size Groups, size PackedIn>(tensor<f32, [Out, In]> input, tensor<u8, [Out, Groups]> scales, mut tensor<u8, [Out, PackedIn]> weight, f32 global_scale) → void {
+    assert In ∈ 16 … 16777216 and Groups ∈ 1 … 1048576 and In ≡ Groups * 16 and PackedIn * 2 ≡ In and global_scale ≻ 0.0 and global_scale.finite() panic "encode_nvfp4_u8: invalid geometry or scale"
+    for from weight at [row, col] thread lane let e {
+        let i32 j ← col * 2
+        let i32 scale_code ← scales[[row, j / 16]] ↦ i32
+        assert scale_code ≼ 126 and input[[row, j]].finite() and input[[row, j + 1]].finite() panic "encode_nvfp4_u8: invalid input or scale"
+        let f32 local ← FP8_E4M3FN_LUT[scale_code]
+        mut u32 lo ← 0 ∷ u32
+        mut u32 hi ← 0 ∷ u32
+        if local ≻ 0.0 {
+            lo ← encode_e2m1_nearest((input[[row, j]] / global_scale) / local)
+            hi ← encode_e2m1_nearest((input[[row, j + 1]] / global_scale) / local)
+        }
+        let b32 packed ← (lo ↦ b32) ∨ ((hi ↦ b32) ⇐ 4)
+        weight[[row, col]] ← (packed ↦ u32) ↦ u8 ⊥ 0 ∷ u8
+    }
+}
+
 @ public
 kernel linear_matvec_u8<size Out, size PackedIn, size Groups, size In>(tensor<u8, [Out, PackedIn]> weight, tensor<u8, [Out, Groups]> scales, tensor<f32, [In]> x, mut tensor<f32, [Out]> y, f32 global_scale, i32 group_size) → void {
     assert group_size ∈ 1 … 4096 and Groups ∈ 1 … 65536 and In ∈ 1 … 16777216 panic "linear_matvec_u8: invalid geometry"
@@ -3170,4 +3233,41 @@ test "DualScaledFp4 probes, dequant bits, fast G=16 u32/u8 Split-K, and u32 slab
     assert le_out1d[[1]] ≡ 0xbe ∷ u8
     assert le_out1d[[2]] ≡ 0xad ∷ u8
     assert le_out1d[[3]] ≡ 0xde ∷ u8
+}
+
+test "NVFP4 encoder round trips group scales and zero groups" {
+    mut tensor<f32, [2, 16]> input ← tf32[2, 16] {}
+    for exclusive 16 let j { input[[0, j]] ← ((j % 13) ↦ f32) - (6.0 ∷ f32) }
+    mut tensor<u8, [2, 1]> scales ← tu8[2, 1] {}
+    mut tensor<u8, [2, 8]> weight ← tu8[2, 8] {}
+    fp4.encode_nvfp4_scales(input, mut scales, 2.0)
+    fp4.encode_nvfp4_u8(input, scales, mut weight, 2.0)
+    assert scales[[0, 0]] ≡ 48 ∷ u8
+    assert scales[[1, 0]] ≡ 0 ∷ u8
+    mut list<u8> bytes ← empty
+    for exclusive 2 let r { for exclusive 8 let j { bytes.append(weight[[r, j]]) } }
+    do {
+        let fp4.DualScaledFp4Spec spec ← fp4.admit_spec(2, 16, 16, variant fp4.PackKind.PackU8)
+        let list<f32> dense ← fp4.ref_dequantize_u8(spec, bytes, [scales[[0, 0]], scales[[1, 0]]], 2.0)
+        for exclusive 32 let j { assert (dense[j] - input[[j / 16, j % 16]]).abs() ≼ 1.0 }
+        assert dense[0] ≡ -6.0
+        assert dense[6] ≡ 0.0
+    }
+    catch err { assert false }
+}
+
+test "NVFP4 scale encoding handles subnormal and saturated scales" {
+    mut tensor<f32, [1, 48]> input ← tf32[1, 48] {}
+    input[[0, 0]] ← 0.01171875
+    input[[0, 16]] ← 10000.0
+    mut tensor<u8, [1, 3]> scales ← tu8[1, 3] {}
+    mut tensor<u8, [1, 24]> weight ← tu8[1, 24] {}
+    fp4.encode_nvfp4_scales(input, mut scales, 1.0)
+    fp4.encode_nvfp4_u8(input, scales, mut weight, 1.0)
+    assert scales[[0, 0]] ≡ 1 ∷ u8
+    assert scales[[0, 1]] ≡ 126 ∷ u8
+    assert scales[[0, 2]] ≡ 0 ∷ u8
+    assert weight[[0, 0]] ≡ 7 ∷ u8
+    assert weight[[0, 8]] ≡ 7 ∷ u8
+    assert weight[[0, 16]] ≡ 0 ∷ u8
 }

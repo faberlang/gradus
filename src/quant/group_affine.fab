@@ -297,6 +297,105 @@ fn ref_matmul(int batch, int out_features, int in_features, list<f32> w_dense, l
 }
 
 # -------------------------------------------------------------------------
+# Encode in two passes: one lane per group computes the affine parameters,
+# then one lane per packed word writes all its bits without cross-lane races.
+# Inputs and resulting scales/biases must be finite. Constant groups use
+# scale 1 and code 0. Narrowed scales must remain positive.
+@ public
+kernel encode_affine_params<size Out, size In, size Groups>(tensor<f32, [Out, In]> input, mut tensor<f32, [Out, Groups]> scales, mut tensor<f32, [Out, Groups]> biases, i32 bits, i32 group_size) → void {
+    assert bits ∈ 4 … 8 and bits ≢ 5 and bits ≢ 7 and In ∈ 1 … 16777216 and Groups ∈ 1 … 65536 and group_size ∈ 1 … 4096 and In ≡ Groups * group_size panic "encode_affine_params: invalid geometry"
+    for from scales at [row, group] thread lane let e {
+        let i32 base ← group * group_size
+        mut f32 lo ← input[[row, base]]
+        mut f32 hi ← lo
+        for exclusive group_size let k {
+            let f32 v ← input[[row, base + k]]
+            assert v.finite() panic "encode_affine_params: nonfinite input"
+            if v ≺ lo { lo ← v }
+            if v ≻ hi { hi ← v }
+        }
+        mut f32 scale ← 1.0 ∷ f32
+        if hi ≻ lo {
+            mut i32 levels ← 15
+            if bits ≡ 6 { levels ← 63 }
+            if bits ≡ 8 { levels ← 255 }
+            let f32 span ← hi - lo
+            assert span.finite() panic "encode_affine_params: unrepresentable range"
+            scale ← span / (levels ↦ f32)
+            assert scale ≻ 0.0 and scale.finite() panic "encode_affine_params: unrepresentable scale"
+        }
+        scales[[row, group]] ← scale
+        biases[[row, group]] ← lo
+    }
+}
+
+# Narrow before packing, then use the widened rounded values for code
+# selection so reconstruction uses exactly the stored parameters. Callers
+# must ensure bias and scale are representable in the chosen dtype.
+@ public
+kernel narrow_affine_f16<size Out, size Groups>(tensor<f32, [Out, Groups]> scales, tensor<f32, [Out, Groups]> biases, mut tensor<f16, [Out, Groups]> stored_scales, mut tensor<f16, [Out, Groups]> stored_biases, mut tensor<f32, [Out, Groups]> rounded_scales, mut tensor<f32, [Out, Groups]> rounded_biases) → void {
+    for from stored_scales at [row, group] thread lane let e {
+        let f16 s ← scales[[row, group]] ↦ f16
+        let f16 b ← biases[[row, group]] ↦ f16
+        assert (s ↦ f32) ≻ 0.0 and (s ↦ f32).finite() and (b ↦ f32).finite() panic "narrow_affine_f16: unrepresentable parameters"
+        stored_scales[[row, group]] ← s
+        stored_biases[[row, group]] ← b
+        rounded_scales[[row, group]] ← s ↦ f32
+        rounded_biases[[row, group]] ← b ↦ f32
+    }
+}
+
+@ public
+kernel narrow_affine_bf16<size Out, size Groups>(tensor<f32, [Out, Groups]> scales, tensor<f32, [Out, Groups]> biases, mut tensor<bf16, [Out, Groups]> stored_scales, mut tensor<bf16, [Out, Groups]> stored_biases, mut tensor<f32, [Out, Groups]> rounded_scales, mut tensor<f32, [Out, Groups]> rounded_biases) → void {
+    for from stored_scales at [row, group] thread lane let e {
+        let bf16 s ← scales[[row, group]] ↦ bf16
+        let bf16 b ← biases[[row, group]] ↦ bf16
+        assert (s ↦ f32) ≻ 0.0 and (s ↦ f32).finite() and (b ↦ f32).finite() panic "narrow_affine_bf16: unrepresentable parameters"
+        stored_scales[[row, group]] ← s
+        stored_biases[[row, group]] ← b
+        rounded_scales[[row, group]] ← s ↦ f32
+        rounded_biases[[row, group]] ← b ↦ f32
+    }
+}
+
+@ public
+kernel encode_affine_u32<size Out, size In, size Groups, size PackedIn>(tensor<f32, [Out, In]> input, tensor<f32, [Out, Groups]> scales, tensor<f32, [Out, Groups]> biases, mut tensor<u32, [Out, PackedIn]> weight, i32 bits, i32 group_size) → void {
+    assert bits ∈ 4 … 8 and bits ≢ 5 and bits ≢ 7 and In ∈ 1 … 16777216 and Groups ∈ 1 … 65536 and group_size ∈ 1 … 4096 and In ≡ Groups * group_size and PackedIn * 32 ≡ In * bits panic "encode_affine_u32: invalid geometry"
+    for from weight at [row, word] thread lane let e {
+        mut b32 packed ← 0 ∷ b32
+        mut i32 levels ← 15
+        if bits ≡ 6 { levels ← 63 }
+        if bits ≡ 8 { levels ← 255 }
+        let i32 first_bit ← word * 32
+        let i32 first_j ← first_bit / bits
+        let i32 last_j ← (first_bit + 31) / bits
+        for exclusive 9 let k {
+            let i32 j ← first_j + k
+            if j ≼ last_j {
+                let i32 group ← j / group_size
+                let f32 s ← scales[[row, group]]
+                let f32 b ← biases[[row, group]]
+                assert s ≻ 0.0 and s.finite() and b.finite() and input[[row, j]].finite() panic "encode_affine_u32: invalid input or parameters"
+                let f32 delta ← input[[row, j]] - b
+                assert delta.finite() panic "encode_affine_u32: unrepresentable range"
+                mut f32 v ← delta / s
+                if v ≺ 0.0 { v ← 0.0 }
+                if v ≻ (levels ↦ f32) { v ← levels ↦ f32 }
+                let u32 q ← (v + (0.5 ∷ f32)) ↦ u32 via trunc ⊥ 0 ∷ u32
+                let i32 shift ← j * bits - first_bit
+                if shift ≺ 0 {
+                    packed ← packed ∨ ((q ↦ b32) ⇒ ((-shift) ↦ u32 ⊥ 0 ∷ u32))
+                }
+                else {
+                    packed ← packed ∨ ((q ↦ b32) ⇐ (shift ↦ u32 ⊥ 0 ∷ u32))
+                }
+            }
+        }
+        weight[[row, word]] ← packed ↦ u32
+    }
+}
+
+# -------------------------------------------------------------------------
 # Shape-generic @ kernel packed GEMV contractions (CPU + Metal)
 # -------------------------------------------------------------------------
 
@@ -4131,4 +4230,87 @@ test "GroupAffine native bf16 scales and biases ref decode and matmul match" {
     catch err {
         assert false
     }
+}
+
+test "GroupAffine encoder round trips 4 6 and 8 bit and constant groups" {
+    mut tensor<f32, [2, 32]> input ← tf32[2, 32] {}
+    for exclusive 32 let j {
+        input[[0, j]] ← (j ↦ f32) - (16.0 ∷ f32)
+        input[[1, j]] ← 3.0
+    }
+    for from [4, 6, 8] let bits {
+        mut tensor<f32, [2, 2]> scales ← tf32[2, 2] {}
+        mut tensor<f32, [2, 2]> biases ← tf32[2, 2] {}
+        ga.encode_affine_params(input, mut scales, mut biases, bits ↦ i32 ⊥ 4 ∷ i32, 16)
+        assert close(scales[[1, 0]], 1.0)
+        assert close(biases[[1, 1]], 3.0)
+        do {
+            if bits ≡ 4 {
+                mut tensor<u32, [2, 4]> w ← tu32[2, 4] {}
+                ga.encode_affine_u32(input, scales, biases, mut w, 4, 16)
+                mut list<u32> words ← empty
+                for exclusive 2 let r { for exclusive 4 let k { words.append(w[[r, k]]) } }
+                let ga.GroupAffineSpec spec ← ga.admit_spec(2, 32, 4, 16, variant ga.PackKind.PackU32)
+                let list<f32> dense ← ga.ref_dequantize_u32(spec, words, [scales[[0, 0]], scales[[0, 1]], scales[[1, 0]], scales[[1, 1]]], [biases[[0, 0]], biases[[0, 1]], biases[[1, 0]], biases[[1, 1]]])
+                for exclusive 64 let j { assert (dense[j] - input[[j / 32, j % 32]]).abs() ≼ 0.51 }
+            }
+            elif bits ≡ 6 {
+                mut tensor<u32, [2, 6]> w ← tu32[2, 6] {}
+                ga.encode_affine_u32(input, scales, biases, mut w, 6, 16)
+                mut list<u32> words ← empty
+                for exclusive 2 let r { for exclusive 6 let k { words.append(w[[r, k]]) } }
+                let ga.GroupAffineSpec spec ← ga.admit_spec(2, 32, 6, 16, variant ga.PackKind.PackU32)
+                let list<f32> dense ← ga.ref_dequantize_u32(spec, words, [scales[[0, 0]], scales[[0, 1]], scales[[1, 0]], scales[[1, 1]]], [biases[[0, 0]], biases[[0, 1]], biases[[1, 0]], biases[[1, 1]]])
+                for exclusive 64 let j { assert (dense[j] - input[[j / 32, j % 32]]).abs() ≼ 0.12 }
+            }
+            else {
+                mut tensor<u32, [2, 8]> w ← tu32[2, 8] {}
+                ga.encode_affine_u32(input, scales, biases, mut w, 8, 16)
+                mut list<u32> words ← empty
+                for exclusive 2 let r { for exclusive 8 let k { words.append(w[[r, k]]) } }
+                let ga.GroupAffineSpec spec ← ga.admit_spec(2, 32, 8, 16, variant ga.PackKind.PackU32)
+                let list<f32> dense ← ga.ref_dequantize_u32(spec, words, [scales[[0, 0]], scales[[0, 1]], scales[[1, 0]], scales[[1, 1]]], [biases[[0, 0]], biases[[0, 1]], biases[[1, 0]], biases[[1, 1]]])
+                for exclusive 64 let j { assert (dense[j] - input[[j / 32, j % 32]]).abs() ≼ 0.03 }
+            }
+        }
+        catch err { assert false }
+    }
+}
+
+test "GroupAffine parameter narrowing uses stored values for packing" {
+    mut tensor<f32, [1, 1]> scales ← tf32[1, 1] {}
+    mut tensor<f32, [1, 1]> biases ← tf32[1, 1] {}
+    scales[[0, 0]] ← 0.1
+    biases[[0, 0]] ← -0.3
+    mut tensor<f16, [1, 1]> hs ← tf16[1, 1] {}
+    mut tensor<f16, [1, 1]> hb ← tf16[1, 1] {}
+    mut tensor<bf16, [1, 1]> bs ← tbf16[1, 1] {}
+    mut tensor<bf16, [1, 1]> bb ← tbf16[1, 1] {}
+    mut tensor<f32, [1, 1]> rs ← tf32[1, 1] {}
+    mut tensor<f32, [1, 1]> rb ← tf32[1, 1] {}
+    ga.narrow_affine_f16(scales, biases, mut hs, mut hb, mut rs, mut rb)
+    assert rs[[0, 0]] ≡ (hs[[0, 0]] ↦ f32)
+    assert rb[[0, 0]] ≡ (hb[[0, 0]] ↦ f32)
+    assert rs[[0, 0]] ≢ scales[[0, 0]]
+    mut tensor<f32, [1, 8]> values ← tf32[1, 8] {}
+    for exclusive 8 let j { values[[0, j]] ← (j ↦ f32) * (0.1 ∷ f32) - (0.3 ∷ f32) }
+    mut tensor<u32, [1, 1]> words ← tu32[1, 1] {}
+    ga.encode_affine_u32(values, rs, rb, mut words, 4, 8)
+    do {
+        let ga.GroupAffineSpec spec ← ga.admit_spec(1, 8, 4, 8, variant ga.PackKind.PackU32)
+        let list<f32> decoded ← ga.ref_dequantize_u32(spec, [words[[0, 0]]], [hs[[0, 0]] ↦ f32], [hb[[0, 0]] ↦ f32])
+        for exclusive 8 let j { assert (decoded[j] - values[[0, j]]).abs() ≺ 0.001 }
+    }
+    catch err { assert false }
+    ga.narrow_affine_bf16(scales, biases, mut bs, mut bb, mut rs, mut rb)
+    assert rs[[0, 0]] ≡ (bs[[0, 0]] ↦ f32)
+    assert rb[[0, 0]] ≡ (bb[[0, 0]] ↦ f32)
+    assert rs[[0, 0]] ≢ scales[[0, 0]]
+    ga.encode_affine_u32(values, rs, rb, mut words, 4, 8)
+    do {
+        let ga.GroupAffineSpec spec ← ga.admit_spec(1, 8, 4, 8, variant ga.PackKind.PackU32)
+        let list<f32> decoded ← ga.ref_dequantize_u32(spec, [words[[0, 0]]], [bs[[0, 0]] ↦ f32], [bb[[0, 0]] ↦ f32])
+        for exclusive 8 let j { assert (decoded[j] - values[[0, j]]).abs() ≺ 0.003 }
+    }
+    catch err { assert false }
 }
