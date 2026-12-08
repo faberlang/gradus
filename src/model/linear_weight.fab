@@ -37,6 +37,7 @@ import from "gradus:model/tensor_directory" let td
 import from "gradus:storage" let storage
 import from "gradus:quant/block_fp8" let bf8
 import from "gradus:quant/dual_scaled_fp4" let fp4
+import from "gradus:quant/exl3" let exl3
 import from "gradus:quant/group_affine" let ga
 
 @ public
@@ -59,6 +60,9 @@ union LinearWeightError {
     },
     DualScaledFp4Failure {
         fp4.DualScaledFp4Error inner
+    },
+    Exl3Failure {
+        exl3.Exl3Error inner
     },
     DequantFailure {
         dequant.DequantError inner
@@ -86,6 +90,11 @@ fn from_dual_scaled_fp4_error(fp4.DualScaledFp4Error err) → LinearWeightError 
 }
 
 @ conversion
+fn from_exl3_error(exl3.Exl3Error err) → LinearWeightError {
+    return variant Exl3Failure { message = err.message, inner = err }
+}
+
+@ conversion
 fn from_dequant_error(dequant.DequantError err) → LinearWeightError {
     return variant DequantFailure { message = err.message, inner = err }
 }
@@ -107,7 +116,9 @@ union LinearWeightKind {
     BlockFp8U8,
     BlockFp8U32,
     DualScaledFp4U8,
-    DualScaledFp4U32
+    DualScaledFp4U32,
+    Exl3TileTrellis,
+    Exl3RowSlab
 }
 
 @ public
@@ -565,8 +576,96 @@ fn resolve_scales_sibling(td.TensorDirectory dir, bundle.MemberRole role, string
     return null
 }
 
+fn bind_exl3_tile(td.TensorDirectory dir, bundle.MemberRole role, string module_prefix, bool has_bias) → LinearWeight ⇥ LinearWeightError {
+    let td.DirectoryEntry trellis ← td.lookup(dir, role, "§.trellis"(module_prefix))
+
+    require trellis.shape.length() ≡ 3 throw variant BadShape { message = "EXL3 trellis tensor must be rank-3 [TK, TN, W]" }
+
+    let int tk ← trellis.shape.get(0) coalesce 0
+    let int tn ← trellis.shape.get(1) coalesce 0
+    let int w_dim ← trellis.shape.get(2) coalesce 0
+
+    require tk ≽ 1 and tn ≽ 1 and w_dim ≽ 1 throw variant BadShape { message = "EXL3 trellis dimensions must be positive" }
+
+    mut int bits ← 0
+
+    if trellis.raw_dtype ≡ "U32" {
+        require w_dim % 8 ≡ 0 throw variant BadShape { message = "EXL3 U32 trellis width must be divisible by 8" }
+
+        bits ← w_dim / 8
+    }
+    elif trellis.raw_dtype ≡ "U16" or trellis.raw_dtype ≡ "I16" {
+        require w_dim % 16 ≡ 0 throw variant BadShape { message = "EXL3 16-bit trellis width must be divisible by 16" }
+
+        bits ← w_dim / 16
+    }
+    else {
+        throw variant UnsupportedFormat { message = "EXL3 trellis dtype must be U32, U16, or I16, got §"(trellis.raw_dtype) }
+    }
+
+    let int in_features ← tk * 16
+    let int out_features ← tn * 16
+    let bool has_suh ← td.has_tensor(dir, role, "§.suh"(module_prefix))
+    let bool has_svh ← td.has_tensor(dir, role, "§.svh"(module_prefix))
+
+    if has_suh {
+        let td.DirectoryEntry suh ← td.lookup(dir, role, "§.suh"(module_prefix))
+
+        require suh.shape.length() ≡ 1 and (suh.shape.get(0) coalesce 0) ≡ in_features throw variant BadShape { message = "EXL3 suh shape must match [in_features]" }
+    }
+
+    if has_svh {
+        let td.DirectoryEntry svh ← td.lookup(dir, role, "§.svh"(module_prefix))
+
+        require svh.shape.length() ≡ 1 and (svh.shape.get(0) coalesce 0) ≡ out_features throw variant BadShape { message = "EXL3 svh shape must match [out_features]" }
+    }
+
+    let exl3.Exl3Spec spec ← exl3.validate_spec(out_features, in_features, bits, exl3.CODEBOOK_MUL1, variant exl3.Exl3Layout.TileTrellis, 16, has_suh, has_svh, td.has_tensor(dir, role, "§.scale"(module_prefix)))
+    return LinearWeight { kind = variant LinearWeightKind.Exl3TileTrellis, out_features = spec.out_features, in_features = spec.in_features, bits = spec.bits, group_size = 16, packed_cols = w_dim, group_cols = tk, has_bias = has_bias }
+}
+
+fn bind_exl3_row_slab(td.TensorDirectory dir, bundle.MemberRole role, string module_prefix, bool has_bias) → LinearWeight ⇥ LinearWeightError {
+    let td.DirectoryEntry slab ← td.lookup(dir, role, "§.w_slab"(module_prefix))
+
+    require slab.raw_dtype ≡ "U32" throw variant UnsupportedFormat { message = "EXL3 row slab dtype must be U32, got §"(slab.raw_dtype) }
+
+    require slab.shape.length() ≡ 1 throw variant BadShape { message = "EXL3 row slab tensor must be rank-1 [WFlat]" }
+
+    require td.has_tensor(dir, role, "§.suh"(module_prefix)) and td.has_tensor(dir, role, "§.svh"(module_prefix)) throw variant BadBinding { message = "EXL3 row slab requires sibling .suh and .svh tensors" }
+
+    let td.DirectoryEntry suh ← td.lookup(dir, role, "§.suh"(module_prefix))
+    let td.DirectoryEntry svh ← td.lookup(dir, role, "§.svh"(module_prefix))
+
+    require suh.shape.length() ≡ 1 and svh.shape.length() ≡ 1 throw variant BadShape { message = "EXL3 suh and svh must be rank-1" }
+
+    let int in_features ← suh.shape.get(0) coalesce 0
+    let int out_features ← svh.shape.get(0) coalesce 0
+    let int w_flat ← slab.shape.get(0) coalesce 0
+
+    require in_features ≽ 16 and out_features ≽ 32 and w_flat ≽ 1 throw variant BadShape { message = "EXL3 row slab extents out of bounds" }
+
+    let int total_weights ← out_features * in_features
+    let int total_bits ← w_flat * 32
+
+    require total_bits % total_weights ≡ 0 throw variant BadShape { message = "EXL3 row slab word count does not match integer bit width" }
+
+    let int bits ← total_bits / total_weights
+    let exl3.Exl3Spec spec ← exl3.validate_spec(out_features, in_features, bits, exl3.CODEBOOK_MUL1, variant exl3.Exl3Layout.RowTrellisSlab, 1, true, true, td.has_tensor(dir, role, "§.scale"(module_prefix)))
+    return LinearWeight { kind = variant LinearWeightKind.Exl3RowSlab, out_features = spec.out_features, in_features = spec.in_features, bits = spec.bits, group_size = bits ≡ 3 ✓ 32 ✗ 16, packed_cols = w_flat, group_cols = 0, has_bias = has_bias }
+}
+
 @ public
 fn bind_with_config(td.TensorDirectory dir, bundle.MemberRole role, string module_prefix, QuantConfigHint hint) → LinearWeight ⇥ LinearWeightError {
+    let bool has_bias ← td.has_tensor(dir, role, "§.bias"(module_prefix))
+
+    if td.has_tensor(dir, role, "§.w_slab"(module_prefix)) {
+        return bind_exl3_row_slab(dir, role, module_prefix, has_bias)
+    }
+
+    if td.has_tensor(dir, role, "§.trellis"(module_prefix)) {
+        return bind_exl3_tile(dir, role, module_prefix, has_bias)
+    }
+
     let td.SiblingSet sib ← td.siblings(dir, role, module_prefix)
     let td.DirectoryEntry weight ← sib.weight
 
@@ -575,8 +674,6 @@ fn bind_with_config(td.TensorDirectory dir, bundle.MemberRole role, string modul
     let int dim0 ← weight.shape.get(0) coalesce 0
     let int dim1 ← weight.shape.get(1) coalesce 0
     require dim0 ≽ 1 and dim1 ≽ 1 throw variant BadShape { message = "weight shape must have positive extents" }
-
-    let bool has_bias ← td.has_tensor(dir, role, "§.bias"(module_prefix))
     let td.DirectoryEntry ∪ none maybe_scales ← resolve_scales_sibling(dir, role, module_prefix, sib.scales)
     let td.DirectoryEntry ∪ none maybe_biases ← sib.biases
     let td.DirectoryEntry ∪ none maybe_global ← sib.global_scale
@@ -673,6 +770,55 @@ fn to_dual_scaled_fp4_spec(LinearWeight lw) → fp4.DualScaledFp4Spec ⇥ Linear
             throw variant UnsupportedFormat { message = "LinearWeight is not DualScaledFp4" }
         }
     }
+}
+
+@ public
+fn to_exl3_spec(LinearWeight lw, int k_parts coalesce 16) → exl3.Exl3Spec ⇥ LinearWeightError {
+    match lw.kind {
+        case LinearWeightKind.Exl3TileTrellis {
+            return exl3.validate_spec(lw.out_features, lw.in_features, lw.bits, exl3.CODEBOOK_MUL1, variant exl3.Exl3Layout.TileTrellis, k_parts)
+        }
+        case LinearWeightKind.Exl3RowSlab {
+            return exl3.validate_spec(lw.out_features, lw.in_features, lw.bits, exl3.CODEBOOK_MUL1, variant exl3.Exl3Layout.RowTrellisSlab, k_parts)
+        }
+        default {
+            throw variant UnsupportedFormat { message = "LinearWeight is not EXL3" }
+        }
+    }
+}
+
+# Full Hadamard-wrapped EXL3 RowTrellisSlab projection:
+#   y = svh * H_128(scale * (W_slab * H_128(x * suh)))
+@ public
+fn dispatch_exl3_row_slab<size In, size Out, size WFlat, size B>(LinearWeight lw, tensor<u32, [WFlat]> w_slab, tensor<f32, [In]> suh, tensor<f32, [Out]> svh, f32 scale, tensor<f32, [In]> x, mut tensor<f32, [In]> tmp_in, mut tensor<f32, [In]> x_had, mut tensor<f32, [B]> partials, mut tensor<f32, [Out]> y_raw, mut tensor<f32, [Out]> tmp_out, mut tensor<f32, [Out]> y, i32 k_parts) → void ⇥ LinearWeightError {
+    match lw.kind {
+        case LinearWeightKind.Exl3RowSlab {}
+        default {
+            throw variant BadBinding { message = "expected Exl3RowSlab LinearWeight" }
+        }
+    }
+
+    require lw.out_features ≡ (Out ↦ int) and lw.in_features ≡ (In ↦ int) throw variant BadShape { message = "shape mismatch in dispatch_exl3_row_slab" }
+
+    exl3.fwht128_pass1_pre(x, suh, mut tmp_in)
+    exl3.fwht128_pass2_norm(tmp_in, mut x_had)
+
+    if lw.bits ≡ 4 {
+        exl3.owned_slab_k4_mul1_part(w_slab, x_had, mut partials, k_parts)
+    }
+    elif lw.bits ≡ 3 {
+        exl3.owned_slab_k3_mul1_part(w_slab, x_had, mut partials, k_parts)
+    }
+    elif lw.bits ≡ 2 {
+        exl3.owned_slab_k2_mul1_part(w_slab, x_had, mut partials, k_parts)
+    }
+    else {
+        throw variant UnsupportedFormat { message = "unsupported EXL3 bit width: §"(lw.bits ↦ string) }
+    }
+
+    exl3.owned_slab_combine_scaled(partials, scale, mut y_raw, k_parts)
+    exl3.fwht128_pass1_raw(y_raw, mut tmp_out)
+    exl3.fwht128_pass2_post(tmp_out, svh, mut y)
 }
 
 # -------------------------------------------------------------------------
