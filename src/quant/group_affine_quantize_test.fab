@@ -1,0 +1,168 @@
++++ toml
+locale = "en"
+
++++ faber test
+# Co-located package tests for on-device f16 -> GroupAffine 4-bit quantizers
+# and specialized group-32 f16-scale GEMV / fused-RMSNorm kernels.
+
+import from "gradus:quant/group_affine" let ga
+
+fn close(f32 a, f32 b, f32 tol) → bool {
+    return (a - b).abs() ≼ tol
+}
+
+test "quantize_f16_4bit_u32_f16 and u8 match host decode and preserve constant groups" {
+    # 2 rows x 64 cols (group_size = 32 -> 2 groups per row, 8 u32 words or 32 u8 bytes).
+    # Row 0 group 0: exact linear ramp -1.5 .. +1.5 (step 0.1 -> exact 16-level grid).
+    # Row 0 group 1: constant 0.75 (lo == hi -> zero scale, bias == 0.75).
+    # Row 1 group 0: asymmetric negative range [-3.25, -0.25].
+    # Row 1 group 1: mixed range with zero crossings.
+    mut tensor<f16, [2, 64]> src ← tf16[2, 64] {}
+
+    for exclusive 32 let k {
+        let f32 level ← ((k % 16) ↦ f32) * (0.2 ∷ f32) - (1.5 ∷ f32)
+        src[[0, k]] ← level ↦ f16
+        src[[0, 32 + k]] ← (0.75 ∷ f32) ↦ f16
+        let f32 neg_v ← (-3.25 ∷ f32) + ((k ↦ f32) / (31.0 ∷ f32)) * (3.0 ∷ f32)
+        src[[1, k]] ← neg_v ↦ f16
+        let f32 mix_v ← (((k * 7 + 3) % 19 - 9) ↦ f32) * (0.125 ∷ f32)
+        src[[1, 32 + k]] ← mix_v ↦ f16
+    }
+
+    mut tensor<f16, [2, 2]> s_f16 ← tf16[2, 2] {}
+    mut tensor<f16, [2, 2]> b_f16 ← tf16[2, 2] {}
+    ga.quantize_f16_4bit_scales(src, mut s_f16, mut b_f16, 32 ∷ i32)
+
+    mut tensor<u32, [2, 8]> w_u32 ← tu32[2, 8] {}
+    ga.quantize_f16_4bit_pack_u32(src, s_f16, b_f16, mut w_u32, 32 ∷ i32)
+
+    mut tensor<u8, [2, 32]> w_u8 ← tu8[2, 32] {}
+    ga.quantize_f16_4bit_pack_u8(src, s_f16, b_f16, mut w_u8, 32 ∷ i32)
+
+    # Constant group (row 0, group 1) must yield zero scale and exact bias 0.75.
+    assert (s_f16[[0, 1]] ↦ f32) ≡ 0.0 ∷ f32
+    assert (b_f16[[0, 1]] ↦ f32) ≡ 0.75 ∷ f32
+
+    # Pack outputs into host lists and verify u32 vs u8 decode agreement and quantization bound.
+    mut list<u32> lw_u32 ← empty
+    mut list<u8> lw_u8 ← empty
+    mut list<f16> ls_f16 ← empty
+    mut list<f16> lb_f16 ← empty
+
+    for exclusive 2 let r {
+        for exclusive 8 let c {
+            lw_u32.append(w_u32[[r, c]])
+        }
+        for exclusive 32 let c {
+            lw_u8.append(w_u8[[r, c]])
+        }
+        for exclusive 2 let g {
+            ls_f16.append(s_f16[[r, g]])
+            lb_f16.append(b_f16[[r, g]])
+        }
+    }
+
+    do {
+        let ga.GroupAffineSpec spec_u32 ← ga.admit_spec_with_scale(2, 64, 4, 32, variant ga.PackKind.PackU32, variant ga.ScaleDtype.ScaleF16)
+        let ga.GroupAffineSpec spec_u8 ← ga.admit_spec_with_scale(2, 64, 4, 32, variant ga.PackKind.PackU8, variant ga.ScaleDtype.ScaleF16)
+        let list<f32> dec_u32 ← ga.ref_dequantize_u32_f16(spec_u32, lw_u32, ls_f16, lb_f16)
+        let list<f32> dec_u8 ← ga.ref_dequantize_u8_f16(spec_u8, lw_u8, ls_f16, lb_f16)
+
+        assert dec_u32.length() ≡ 128
+        assert dec_u8.length() ≡ 128
+
+        for exclusive 2 let r {
+            for exclusive 64 let c {
+                let int idx ← r * 64 + c
+                assert dec_u32[idx] ≡ dec_u8[idx]
+                let f32 orig ← src[[r, c]] ↦ f32
+                let f32 step ← (s_f16[[r, c / 32]] ↦ f32)
+                # Rounding error cannot exceed half a quantization step plus tiny f16 rounding slack.
+                let f32 bound ← step * (0.55 ∷ f32) + (1.0e-3 ∷ f32)
+                assert close(dec_u32[idx], orig, bound)
+            }
+        }
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "specialized group-32 f16 GEMV (Split-K, slab, fused RMSNorm) matches host ref_matvec" {
+    # 3 rows x 64 cols (group_size = 32 -> 2 groups, KParts = 2).
+    mut tensor<f16, [3, 64]> src ← tf16[3, 64] {}
+    mut tensor<f32, [64]> x ← tf32[64] {}
+    mut tensor<f32, [64]> norm_w ← tf32[64] {}
+
+    for exclusive 3 let r {
+        for exclusive 64 let c {
+            let f32 v ← ((((r * 29 + c * 11 + 5) % 31) - 15) ↦ f32) * (0.0625 ∷ f32)
+            src[[r, c]] ← v ↦ f16
+        }
+    }
+
+    mut list<f32> lx ← empty
+    mut f32 ss ← 0.0 ∷ f32
+    for exclusive 64 let c {
+        let f32 xv ← ((((c * 13 + 7) % 23) - 11) ↦ f32) * (0.125 ∷ f32)
+        let f32 nw ← (0.5 ∷ f32) + ((c % 9) ↦ f32) * (0.125 ∷ f32)
+        x[[c]] ← xv
+        norm_w[[c]] ← nw
+        lx.append(xv)
+        ss ← ss + xv * xv
+    }
+
+    let f32 eps ← 1.0e-5 ∷ f32
+    let f32 inv_rms ← (ss / (64.0 ∷ f32) + eps).rsqrt()
+    mut list<f32> lx_norm ← empty
+    for exclusive 64 let c {
+        lx_norm.append(x[[c]] * inv_rms * norm_w[[c]])
+    }
+
+    mut tensor<u32, [3, 8]> w_u32 ← tu32[3, 8] {}
+    mut tensor<f16, [3, 2]> s_f16 ← tf16[3, 2] {}
+    mut tensor<f16, [3, 2]> b_f16 ← tf16[3, 2] {}
+    ga.quantize_f16_4bit_scales(src, mut s_f16, mut b_f16, 32 ∷ i32)
+    ga.quantize_f16_4bit_pack_u32(src, s_f16, b_f16, mut w_u32, 32 ∷ i32)
+
+    mut list<u32> lw ← empty
+    mut list<f16> ls ← empty
+    mut list<f16> lb ← empty
+    for exclusive 3 let r {
+        for exclusive 8 let c {
+            lw.append(w_u32[[r, c]])
+        }
+        for exclusive 2 let g {
+            ls.append(s_f16[[r, g]])
+            lb.append(b_f16[[r, g]])
+        }
+    }
+
+    do {
+        let ga.GroupAffineSpec spec ← ga.admit_spec_with_scale(3, 64, 4, 32, variant ga.PackKind.PackU32, variant ga.ScaleDtype.ScaleF16)
+        let list<f32> w_dense ← ga.ref_dequantize_u32_f16(spec, lw, ls, lb)
+        let list<f32> ref_y ← ga.ref_matvec(3, 64, w_dense, lx)
+        let list<f32> ref_y_norm ← ga.ref_matvec(3, 64, w_dense, lx_norm)
+
+        mut tensor<f32, [3, 2]> partials ← tf32[3, 2] {}
+        mut tensor<f32, [3]> y_split ← tf32[3] {}
+        mut tensor<f32, [3]> y_slab ← tf32[3] {}
+        mut tensor<f32, [3]> y_norm ← tf32[3] {}
+
+        ga.linear_matvec_4bit_u32_f16_g32_part(w_u32, s_f16, b_f16, x, mut partials)
+        ga.linear_matvec_u32_combine(partials, mut y_split)
+        ga.linear_matvec_4bit_u32_f16_g32_slab(w_u32, s_f16, b_f16, x, mut y_slab)
+        ga.linear_matvec_rmsnorm_4bit_u32_f16_g32(w_u32, s_f16, b_f16, x, norm_w, mut y_norm, eps)
+
+        for exclusive 3 let r {
+            let f32 tol ← (1.0e-4 ∷ f32) + (1.0e-4 ∷ f32) * ref_y[r].abs()
+            let f32 tol_n ← (1.0e-4 ∷ f32) + (1.0e-4 ∷ f32) * ref_y_norm[r].abs()
+            assert close(y_split[[r]], ref_y[r], tol)
+            assert close(y_slab[[r]], ref_y[r], tol)
+            assert close(y_norm[[r]], ref_y_norm[r], tol_n)
+        }
+    }
+    catch err {
+        assert false
+    }
+}
