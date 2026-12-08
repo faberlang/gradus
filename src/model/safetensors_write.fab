@@ -1,0 +1,576 @@
++++ toml
+locale = "en"
+
++++ faber
+# Pathless Safetensors header planning and serialization.
+
+@ public
+union SafetensorWriteError {
+    @ shared
+    string message
+    DuplicateName,
+    InvalidShape,
+    UnsupportedDtype,
+    Overflow,
+    InvalidName,
+    InvalidMetadata,
+    Bounds
+}
+
+# byte_length is the payload size; plan never reads or allocates payloads.
+@ public
+class TensorEntry {
+    let string name
+    let string dtype
+    let list<int> shape
+    let int byte_length
+}
+
+@ public
+class MetadataField {
+    let string key
+    let string value
+}
+
+# Offsets are relative to the data region, in payload emission order.
+@ public
+class TensorPlacement {
+    let TensorEntry entry
+    let int start
+    let int end
+}
+
+@ public
+class HeaderPlan {
+    # Prefix and padded JSON, ready to write before the payloads.
+    let list<b8> header
+    let list<TensorPlacement> placements
+    # Payload bytes only, excluding the prefix and JSON.
+    let int total_size
+}
+
+const int MAX_NUMBER = 9223372036854775807
+
+fn hex_digit_byte(int n) → b8 {
+    if n ≺ 10 then return ((48 + n) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8
+    return ((87 + n) ↦ u8 ⊥ (0 ∷ u8)) ↦ b8
+}
+
+fn json_escape_bytes(string s) → list<b8> {
+    let list<b8> raw ↤ s
+    mut list<b8> out ← empty
+
+    for from raw let b {
+        let int c ← (b ↦ u8) ↦ int
+
+        if c ≡ 34 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((34 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 92 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((92 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 8 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((98 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 12 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((102 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 10 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((110 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 13 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((114 ∷ u8) ↦ b8)
+        }
+        elif c ≡ 9 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((116 ∷ u8) ↦ b8)
+        }
+        elif c ≺ 32 {
+            out.append((92 ∷ u8) ↦ b8)
+            out.append((117 ∷ u8) ↦ b8)
+            out.append((48 ∷ u8) ↦ b8)
+            out.append((48 ∷ u8) ↦ b8)
+            out.append(hex_digit_byte(c ⇒ 4))
+            out.append(hex_digit_byte(c ∧ 15))
+        }
+        else {
+            out.append(b)
+        }
+    }
+
+    return out
+}
+
+fn json_quote(string s) → string {
+    let list<b8> esc ← json_escape_bytes(s)
+    let string body ← esc ↦ string ⊥ ""
+    return "\"§\""(body)
+}
+
+fn append_u64_le_bytes(mut list<b8> dst, int v) → void {
+    mut int cur ← v
+
+    for exclusive 8 {
+        let int lo ← cur ∧ 255
+        dst.append((lo ↦ u8 ⊥ (0 ∷ u8)) ↦ b8)
+        cur ← cur ⇒ 8
+    }
+}
+
+fn format_shape_json(list<int> shape) → string {
+    mut string out ← "["
+
+    for exclusive shape.length() let i {
+        if i ≻ 0 {
+            out ← out + ","
+        }
+
+        out ← out + (shape[i] ↦ string)
+    }
+
+    return out + "]"
+}
+
+fn width(string tag) → int {
+    if tag ≡ "BOOL" or tag ≡ "U8" or tag ≡ "I8" or tag ≡ "F8_E4M3" or tag ≡ "F8_E5M2" then return 1
+    if tag ≡ "U16" or tag ≡ "I16" or tag ≡ "F16" or tag ≡ "BF16" then return 2
+    if tag ≡ "U32" or tag ≡ "I32" or tag ≡ "F32" then return 4
+    if tag ≡ "U64" or tag ≡ "I64" or tag ≡ "F64" then return 8
+    return 0
+}
+
+# Entries are emitted in name order. Alignment 1 disables padding; larger
+# values align the data-region start including the 8-byte prefix. Empty
+# metadata can be emitted explicitly with include_metadata. At least one
+# tensor is required by the capsule admission contract.
+@ public
+fn plan(list<TensorEntry> entries, list<MetadataField> metadata, bool include_metadata, int alignment) → HeaderPlan ⇥ SafetensorWriteError {
+    require entries.length() ≻ 0 and entries.length() ≼ 65536 throw variant Bounds { message = "tensor count out of bounds" }
+    require metadata.length() ≼ 65536 throw variant Bounds { message = "metadata count out of bounds" }
+    require alignment ≻ 0 throw variant InvalidShape { message = "alignment must be positive" }
+    mut list<string> names ← empty
+    for from entries let entry {
+        require entry.name.length() ≻ 0 and entry.name ≢ "__metadata__" throw variant InvalidName { message = "invalid tensor name" }
+        require entry.name.length() ≼ 4096 throw variant Bounds { message = "tensor name too long" }
+        require entry.shape.length() ≼ 1024 throw variant Bounds { message = "shape rank too large" }
+        names.append(entry.name)
+    }
+    let list<string> sorted ← names.sorted()
+    if sorted.length() ≻ 1 {
+        for range 1 ‥ sorted.length() let i {
+            reject sorted[i] ≡ sorted[i - 1] throw variant DuplicateName { message = "duplicate tensor name" }
+        }
+    }
+    mut list<string> keys ← empty
+    for from metadata let field {
+        keys.append(field.key)
+    }
+    let list<string> sorted_keys ← keys.sorted()
+    let list<MetadataField> sorted_metadata ← sort via asc from metadata let field { return field.key }
+    let list<TensorEntry> sorted_entries ← sort via asc from entries let entry { return entry.name }
+    if sorted_keys.length() ≻ 1 {
+        for range 1 ‥ sorted_keys.length() let i {
+            reject sorted_keys[i] ≡ sorted_keys[i - 1] throw variant InvalidMetadata { message = "duplicate metadata key" }
+        }
+    }
+    reject ¬include_metadata and metadata.length() ≻ 0 throw variant InvalidMetadata { message = "metadata omitted" }
+    mut string hdr ← "{"
+    mut bool comma ← false
+    # Sort all top-level keys, including the reserved metadata key.
+    mut list<string> all_names ← names
+    if include_metadata { all_names.append("__metadata__") }
+    let list<string> ordered ← all_names.sorted()
+    mut list<TensorPlacement> placements ← empty
+    mut int offset ← 0
+    mut int entry_index ← 0
+    mut int total_elements ← 0
+    mut int tokens ← 2
+    if include_metadata { tokens ← tokens + 3 + metadata.length() * 4 }
+    for from ordered let name {
+        if comma { hdr ← hdr + "," }
+        comma ← true
+        if name ≡ "__metadata__" {
+            hdr ← hdr + "\"__metadata__\":{"
+            for exclusive sorted_keys.length() let i {
+                if i ≻ 0 { hdr ← hdr + "," }
+                let MetadataField field ← sorted_metadata[i]
+                hdr ← hdr + "§:§"(json_quote(field.key), json_quote(field.value))
+            }
+            hdr ← hdr + "}"
+        } else {
+            let TensorEntry entry ← sorted_entries[entry_index]
+            entry_index ← entry_index + 1
+            let int w ← width(entry.dtype)
+            require w ≻ 0 throw variant UnsupportedDtype { message = "unsupported dtype" }
+            mut int elements ← 1
+            # Check all extents before multiplication, including zero-sized shapes.
+            mut bool zero ← false
+            for from entry.shape let dim {
+                require dim ≽ 0 throw variant InvalidShape { message = "negative extent" }
+                if dim ≡ 0 { zero ← true }
+            }
+            if zero { elements ← 0 } else {
+                for from entry.shape let dim {
+                    require elements ≼ MAX_NUMBER / dim throw variant Overflow { message = "shape overflow" }
+                    elements ← elements * dim
+                }
+            }
+            require total_elements ≼ MAX_NUMBER - elements throw variant Overflow { message = "element count overflow" }
+            total_elements ← total_elements + elements
+            tokens ← tokens + 21 + entry.shape.length() * 2
+            require tokens ≼ 1048576 throw variant Bounds { message = "header token count too large" }
+            require elements ≼ MAX_NUMBER / w throw variant Overflow { message = "byte length overflow" }
+            let int bytes ← elements * w
+            require entry.byte_length ≡ bytes throw variant InvalidShape { message = "payload length mismatch" }
+            require offset ≼ MAX_NUMBER - bytes throw variant Overflow { message = "offset overflow" }
+            let int end ← offset + bytes
+            hdr ← hdr + «§:{"data_offsets":[§,§],"dtype":§,"shape":§}»(json_quote(name), offset ↦ string, end ↦ string, json_quote(entry.dtype), format_shape_json(entry.shape))
+            placements.append(TensorPlacement { entry = entry, start = offset, end = end })
+            offset ← end
+        }
+    }
+    hdr ← hdr + "}"
+    let list<b8> bytes ↤ hdr
+    require bytes.length() ≼ 104857600 throw variant Bounds { message = "header too large" }
+    let int rem ← (bytes.length() + 8) % alignment
+    let int padding ← rem ≡ 0 ✓ 0 ✗ alignment - rem
+    require padding ≼ 104857600 - bytes.length() throw variant Bounds { message = "header too large" }
+    require offset ≼ MAX_NUMBER - bytes.length() - padding - 8 throw variant Overflow { message = "container size overflow" }
+    mut list<b8> output ← empty
+    append_u64_le_bytes(mut output, bytes.length() + padding)
+    output.extend(bytes)
+    for exclusive padding { output.append((32 ∷ u8) ↦ b8) }
+    return HeaderPlan { header = output, placements = placements, total_size = offset }
+}
+
+@ public
+class TensorData {
+    let TensorEntry entry
+    let list<b8> payload
+}
+
+# Convenience whole-container encoder; large callers can instead stream plan.header
+# followed by payloads in plan.placements order.
+@ public
+fn encode(list<TensorData> data, list<MetadataField> metadata, bool include_metadata, int alignment) → list<b8> ⇥ SafetensorWriteError {
+    mut list<TensorEntry> entries ← empty
+    for from data let item {
+        require item.payload.length() ≡ item.entry.byte_length throw variant InvalidShape { message = "payload length mismatch" }
+        entries.append(item.entry)
+    }
+    let HeaderPlan p ← plan(entries, metadata, include_metadata, alignment)
+    mut list<b8> output ← empty
+    output.extend(p.header)
+    let list<TensorData> sorted_data ← sort via asc from data let item { return item.entry.name }
+    for from sorted_data let item { output.extend(item.payload) }
+    return output
+}
+
+@ public
+class ShardAssignment {
+    let TensorEntry entry
+    let string shard
+}
+
+# The index size is the sum of tensor payload bytes, not shard file sizes.
+@ public
+fn shard_index(list<ShardAssignment> assignments) → string ⇥ SafetensorWriteError {
+    mut list<TensorEntry> entries ← empty
+    for from assignments let assignment {
+        require assignment.shard.length() ≻ 0 throw variant InvalidName { message = "empty shard name" }
+        entries.append(assignment.entry)
+    }
+    let HeaderPlan p ← plan(entries, [], false, 1)
+    mut string result ← «{"metadata":{"total_size":§},"weight_map":{»(p.total_size ↦ string)
+    let list<ShardAssignment> sorted_assignments ← sort via asc from assignments let assignment { return assignment.entry.name }
+    for exclusive sorted_assignments.length() let i {
+        if i ≻ 0 { result ← result + "," }
+        let ShardAssignment assignment ← sorted_assignments[i]
+        result ← result + "§:§"(json_quote(assignment.entry.name), json_quote(assignment.shard))
+    }
+    return result + "}}"
+}
+
++++ faber test
+import from "gradus:model/safetensors_write" sw
+import from "gradus:model/safetensors" safetensors
+import from "gradus:model/capsule" capsule
+import from "gradus:model/artifact" artifact
+import from "gradus:model/bundle" bundle
+
+const string DIGEST = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn entry(string name, string dtype, list<int> shape, int size) → sw.TensorEntry {
+    return sw.TensorEntry { name = name, dtype = dtype, shape = shape, byte_length = size }
+}
+
+fn error_for(list<sw.TensorEntry> entries) → string {
+    do {
+        let sw.HeaderPlan ? ← sw.plan(entries, [], false, 8)
+        return "ok"
+    } catch err { return err.message }
+}
+
+test "single tensor and metadata round trip" {
+    do {
+        let sw.TensorEntry e ← entry("w\"x", "F32", [1], 4)
+        let list<b8> raw ← sw.encode([sw.TensorData { entry = e, payload = [0 ∷ b8, 0 ∷ b8, 128 ∷ b8, 63 ∷ b8] }], [sw.MetadataField { key = "k", value = "v\nq" }], true, 8)
+        do {
+            let safetensors.DecodedSafetensors dec ← safetensors.parse_container(raw)
+            assert dec.tensors.length() ≡ 1
+            assert dec.tensors[0].name ≡ "w\"x"
+            assert dec.metadata[0].payload ≡ "v\nq"
+            let capsule.Capsule c ← safetensors.admit(raw ↦ list<u8>, DIGEST)
+            assert c.tensor_count() ≡ 1
+            assert dec.data_start % 8 ≡ 0
+            assert (raw[dec.data_start + 2] ↦ u8) ≡ 128 ∷ u8
+            assert (raw[dec.data_start + 3] ↦ u8) ≡ 63 ∷ u8
+        } catch err { assert false }
+    } catch err { assert false }
+}
+
+test "planning orders tensors and supports streaming" {
+    do {
+        let sw.TensorEntry a ← entry("a", "U8", [2], 2)
+        let sw.TensorEntry z ← entry("z", "F16", [1], 2)
+        let sw.HeaderPlan p ← sw.plan([z, a], [], false, 8)
+        assert p.placements[0].entry.name ≡ "a"
+        assert p.total_size ≡ 4
+        assert p.placements[0].start ≡ 0
+        assert p.placements[0].end ≡ 2
+        assert p.placements[1].start ≡ 2
+        assert p.placements[1].end ≡ 4
+        mut list<b8> raw ← empty
+        raw.extend(p.header)
+        raw.extend([1 ∷ b8, 2 ∷ b8, 3 ∷ b8, 4 ∷ b8])
+        do {
+            let safetensors.DecodedSafetensors dec ← safetensors.parse_container(raw)
+            assert dec.tensors.length() ≡ 2
+            assert dec.tensors[0].dtype ≡ "U8"
+            assert dec.tensors[1].dtype ≡ "F16"
+            assert dec.tensors[1].start ≡ 2
+            let capsule.Capsule c ← safetensors.admit(raw ↦ list<u8>, DIGEST)
+            assert c.tensor_count() ≡ 2
+        } catch err { assert false }
+    } catch err { assert false }
+}
+
+test "shard index sorts and escapes names" {
+    do {
+        let string index ← sw.shard_index([sw.ShardAssignment { entry = entry("z", "F32", [1], 4), shard = "two.safetensors" }, sw.ShardAssignment { entry = entry("a", "U8", [2], 2), shard = "one.safetensors" }])
+        assert index ≡ «{"metadata":{"total_size":6},"weight_map":{"a":"one.safetensors","z":"two.safetensors"}}»
+    } catch err { assert false }
+}
+
+test "invalid entries fail closed" {
+    assert error_for([entry("a", "U8", [1], 1), entry("a", "U8", [1], 1)]) ≡ "duplicate tensor name"
+    assert error_for([entry("", "U8", [1], 1)]) ≡ "invalid tensor name"
+    assert error_for([entry("__metadata__", "U8", [1], 1)]) ≡ "invalid tensor name"
+    assert error_for([entry("a", "bad", [1], 1)]) ≡ "unsupported dtype"
+    assert error_for([entry("a", "U8", [-1], 1)]) ≡ "negative extent"
+    assert error_for([entry("a", "U8", [0, -1], 0)]) ≡ "negative extent"
+    assert error_for([entry("a", "F32", [2], 4)]) ≡ "payload length mismatch"
+    assert error_for([entry("a", "F32", [9223372036854775807], 0)]) ≡ "byte length overflow"
+}
+
+test "all supported dtypes and zero extents admit" {
+    let list<string> tags ← ["BOOL", "U8", "I8", "U16", "I16", "F16", "BF16", "U32", "I32", "F32", "U64", "I64", "F64", "F8_E4M3", "F8_E5M2"]
+    do {
+        mut list<sw.TensorData> data ← empty
+        for from tags let tag {
+            data.append(sw.TensorData { entry = entry(tag, tag, [0, 4], 0), payload = [] })
+        }
+        let list<b8> raw ← sw.encode(data, [], false, 8)
+        do {
+            let capsule.Capsule c ← safetensors.admit(raw ↦ list<u8>, DIGEST)
+            assert c.tensor_count() ≡ 15
+        } catch err { assert false }
+    } catch err { assert false }
+}
+
+test "planner detects metadata, overflow and actual payload errors" {
+    do {
+        let sw.HeaderPlan ? ← sw.plan([entry("x", "U8", [1], 1)], [sw.MetadataField { key = "k", value = "1" }, sw.MetadataField { key = "k", value = "2" }], true, 8)
+        assert false
+    } catch err { assert err.message ≡ "duplicate metadata key" }
+    do {
+        let sw.HeaderPlan ? ← sw.plan([entry("x", "U8", [1], 1)], [sw.MetadataField { key = "k", value = "v" }], false, 8)
+        assert false
+    } catch err { assert err.message ≡ "metadata omitted" }
+    assert error_for([entry("a", "U8", [9223372036854775807, 2], 0)]) ≡ "shape overflow"
+    assert error_for([entry("a", "U8", [9223372036854775807], 9223372036854775807), entry("b", "U8", [1], 1)]) ≡ "element count overflow"
+    assert error_for([entry("a", "U64", [1152921504606846975], 9223372036854775800), entry("b", "U64", [1], 8)]) ≡ "offset overflow"
+    assert error_for([entry("a", "U8", [9223372036854775807], 9223372036854775807)]) ≡ "container size overflow"
+    do {
+        let sw.HeaderPlan ? ← sw.plan([entry("x", "U8", [1], 1)], [], false, 0)
+        assert false
+    } catch err { assert err.message ≡ "alignment must be positive" }
+    do {
+        let list<b8> ? ← sw.encode([sw.TensorData { entry = entry("x", "U8", [1], 1), payload = [] }], [], false, 8)
+        assert false
+    } catch err { assert err.message ≡ "payload length mismatch" }
+}
+
+test "empty tensors coexist with data and large zero-product shapes" {
+    do {
+        let list<sw.TensorData> data ← [
+            sw.TensorData { entry = entry("0", "U8", [0], 0), payload = [] },
+            sw.TensorData { entry = entry("a", "U8", [1], 1), payload = [42 ∷ b8] },
+            sw.TensorData { entry = entry("b", "F64", [9223372036854775807, 0], 0), payload = [] },
+            sw.TensorData { entry = entry("c", "U8", [0], 0), payload = [] }
+        ]
+        let list<b8> raw ← sw.encode(data, [], true, 1)
+        do {
+            let capsule.Capsule c ← safetensors.admit(raw ↦ list<u8>, DIGEST)
+            assert c.tensor_count() ≡ 4
+        } catch err { assert false }
+    } catch err { assert false }
+}
+
+test "canonical header sorts every object and escapes strings" {
+    do {
+        let sw.HeaderPlan p ← sw.plan([entry("z", "U8", [1], 1), entry("A", "U8", [], 1)], [sw.MetadataField { key = "z", value = "tab\t" }, sw.MetadataField { key = "a", value = "quote\"" }], true, 1)
+        let list<b8> json ← p.header[8 ‥ p.header.length()]
+        let string text ← json ↦ string ⊥ ""
+        assert text ≡ «{"A":{"data_offsets":[0,1],"dtype":"U8","shape":[]},"__metadata__":{"a":"quote\\"","z":"tab\\t"},"z":{"data_offsets":[1,2],"dtype":"U8","shape":[1]}}»
+    } catch err { assert false }
+}
+
+test "multi-gigabyte header plan admits without payload allocation" {
+    do {
+        let sw.HeaderPlan p ← sw.plan([entry("huge", "F32", [1073741824], 4294967296)], [], false, 8)
+        assert p.total_size ≡ 4294967296
+        assert p.placements[0].start ≡ 0
+        assert p.placements[0].end ≡ 4294967296
+        assert p.header.length() ≺ 256
+        let int length ← p.header.length() + p.total_size
+        let artifact.ContentIdentity identity ← artifact.ContentIdentity { algorithm = "sha-256", digest = DIGEST, length = length }
+        do {
+            let capsule.Capsule c ← safetensors.admit_header(p.header ↦ list<u8>, length, identity)
+            assert c.tensor_count() ≡ 1
+        } catch err { assert false }
+    } catch err { assert false }
+}
+
+test "all dtype widths describe real payloads" {
+    let list<string> tags ← ["BOOL", "U8", "I8", "U16", "I16", "F16", "BF16", "U32", "I32", "F32", "U64", "I64", "F64", "F8_E4M3", "F8_E5M2"]
+    let list<int> widths ← [1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 8, 8, 8, 1, 1]
+    do {
+        mut list<sw.TensorData> data ← empty
+        for exclusive tags.length() let i {
+            mut list<b8> payload ← empty
+            for exclusive widths[i] { payload.append(42 ∷ b8) }
+            data.append(sw.TensorData { entry = entry(tags[i], tags[i], [1], widths[i]), payload = payload })
+        }
+        let list<b8> raw ← sw.encode(data, [], false, 8)
+        do {
+            let safetensors.DecodedSafetensors dec ← safetensors.parse_container(raw)
+            assert dec.tensors.length() ≡ tags.length()
+            for from dec.tensors let desc {
+                for exclusive tags.length() let i {
+                    if desc.dtype ≡ tags[i] { assert desc.end - desc.start ≡ widths[i] }
+                }
+            }
+            let capsule.Capsule c ← safetensors.admit(raw ↦ list<u8>, DIGEST)
+            assert c.tensor_count() ≡ 15
+        } catch err { assert false }
+    } catch err { assert false }
+}
+
+test "metadata and shard names preserve JSON escaping" {
+    do {
+        let sw.TensorEntry e ← entry("w\"\\x", "U8", [1], 1)
+        let string index ← sw.shard_index([sw.ShardAssignment { entry = e, shard = "a\"b.safetensors" }])
+        assert index ≡ «{"metadata":{"total_size":1},"weight_map":{"w\\"\\\\x":"a\\"b.safetensors"}}»
+        let list<b8> raw ← sw.encode([sw.TensorData { entry = e, payload = [42 ∷ b8] }], [sw.MetadataField { key = "", value = "\u{01}é" }], true, 8)
+        do {
+            let capsule.Capsule c ← safetensors.admit(raw ↦ list<u8>, DIGEST)
+            let capsule.SafetensorsManifest m ← c.safetensors_manifest() coalesce capsule.SafetensorsManifest { format = "", version = "", artifact_length = 0, data_length = 0, metadata = [], tensors = [] }
+            assert m.metadata[0].key ≡ ""
+            assert m.metadata[0].payload ≡ "\u{01}é"
+            assert m.tensors[0].name ≡ "w\"\\x"
+        } catch err { assert false }
+    } catch err { assert false }
+}
+
+fn error_kind(list<sw.TensorEntry> entries) → string {
+    do {
+        let sw.HeaderPlan ? ← sw.plan(entries, [], false, 8)
+        return "ok"
+    } catch err {
+        match err {
+            case sw.DuplicateName let message { return "duplicate" }
+            case sw.InvalidShape let message { return "shape" }
+            case sw.UnsupportedDtype let message { return "dtype" }
+            case sw.SafetensorWriteError.Overflow let message { return "overflow" }
+            case _ { return "other" }
+        }
+    }
+}
+
+test "errors classify duplicate, shape, dtype and overflow" {
+    assert error_kind([entry("a", "U8", [1], 1), entry("a", "U8", [1], 1)]) ≡ "duplicate"
+    assert error_kind([entry("a", "U8", [-1], 0)]) ≡ "shape"
+    assert error_kind([entry("a", "bad", [1], 1)]) ≡ "dtype"
+    assert error_kind([entry("a", "F64", [9223372036854775807], 0)]) ≡ "overflow"
+}
+
+test "two emitted shards admit and resolve through a bundle" {
+    do {
+        let sw.TensorEntry a ← entry("a", "U8", [1], 1)
+        let sw.TensorEntry b ← entry("b", "U8", [2], 2)
+        let list<b8> first ← sw.encode([sw.TensorData { entry = a, payload = [1 ∷ b8] }], [], false, 8)
+        let list<b8> second ← sw.encode([sw.TensorData { entry = b, payload = [2 ∷ b8, 3 ∷ b8] }], [], false, 8)
+        let string index ← sw.shard_index([sw.ShardAssignment { entry = a, shard = "one.safetensors" }, sw.ShardAssignment { entry = b, shard = "two.safetensors" }])
+        assert index ≡ «{"metadata":{"total_size":3},"weight_map":{"a":"one.safetensors","b":"two.safetensors"}}»
+        let artifact.ContentIdentity first_id ← artifact.ContentIdentity { algorithm = "sha-256", digest = DIGEST, length = first.length() }
+        let artifact.ContentIdentity second_id ← artifact.ContentIdentity { algorithm = "sha-256", digest = DIGEST, length = second.length() }
+        let artifact.ContentIdentity index_id ← artifact.ContentIdentity { algorithm = "sha-256", digest = DIGEST, length = index.length() }
+        do {
+            let capsule.Capsule ac ← safetensors.admit(first ↦ list<u8>, DIGEST)
+            let capsule.Capsule bc ← safetensors.admit(second ↦ list<u8>, DIGEST)
+            assert ac.tensor_count() ≡ 1
+            assert bc.tensor_count() ≡ 1
+        } catch err { assert false }
+        do {
+            let bundle.ModelBundle model ← bundle.safetensors_indexed([first_id, second_id], index_id, [bundle.ShardEntry { tensor_name = "a", shard_index = 0 }, bundle.ShardEntry { tensor_name = "b", shard_index = 1 }], null, null, null, null, null)
+            assert bundle.resolve_tensor_shard(model, "a") ≡ 0
+            assert bundle.resolve_tensor_shard(model, "b") ≡ 1
+        } catch err { assert false }
+    } catch err { assert false }
+}
+
+test "serialization is deterministic across input ordering" {
+    do {
+        let sw.TensorData a ← sw.TensorData { entry = entry("a", "U8", [1], 1), payload = [7 ∷ b8] }
+        let sw.TensorData b ← sw.TensorData { entry = entry("b", "U8", [1], 1), payload = [8 ∷ b8] }
+        let sw.MetadataField x ← sw.MetadataField { key = "x", value = "one" }
+        let sw.MetadataField y ← sw.MetadataField { key = "y", value = "two" }
+        let list<b8> first ← sw.encode([b, a], [y, x], true, 8)
+        let list<b8> second ← sw.encode([a, b], [x, y], true, 8)
+        assert first ≡ second
+        let int header_length ← (first[0 ‥ 8] ↦ u64 via le) ↦ int ⊥ 0
+        assert (header_length + 8) % 8 ≡ 0
+        assert header_length + 8 + 2 ≡ first.length()
+        assert (first[header_length + 8] ↦ u8) ≡ 7 ∷ u8
+        assert (first[header_length + 9] ↦ u8) ≡ 8 ∷ u8
+    } catch err { assert false }
+}
+
+test "shard assignments reject duplicates and empty shard names" {
+    let sw.TensorEntry e ← entry("x", "U8", [1], 1)
+    do {
+        let string ? ← sw.shard_index([sw.ShardAssignment { entry = e, shard = "one" }, sw.ShardAssignment { entry = e, shard = "two" }])
+        assert false
+    } catch err { assert err.message ≡ "duplicate tensor name" }
+    do {
+        let string ? ← sw.shard_index([sw.ShardAssignment { entry = e, shard = "" }])
+        assert false
+    } catch err { assert err.message ≡ "empty shard name" }
+}
