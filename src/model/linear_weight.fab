@@ -35,6 +35,7 @@ import from "gradus:model/bundle" let bundle
 import from "gradus:model/dequant" let dequant
 import from "gradus:model/tensor_directory" let td
 import from "gradus:storage" let storage
+import from "gradus:quant/block_fp4" let bf4
 import from "gradus:quant/block_fp8" let bf8
 import from "gradus:quant/dual_scaled_fp4" let fp4
 import from "gradus:quant/exl3" let exl3
@@ -54,6 +55,9 @@ union LinearWeightError {
     },
     GroupAffineFailure {
         ga.GroupAffineError inner
+    },
+    BlockFp4Failure {
+        bf4.BlockFp4Error inner
     },
     BlockFp8Failure {
         bf8.BlockFp8Error inner
@@ -77,6 +81,11 @@ fn from_directory_error(td.DirectoryError err) → LinearWeightError {
 @ conversion
 fn from_group_affine_error(ga.GroupAffineError err) → LinearWeightError {
     return variant GroupAffineFailure { message = err.message, inner = err }
+}
+
+@ conversion
+fn from_block_fp4_error(bf4.BlockFp4Error err) → LinearWeightError {
+    return variant BlockFp4Failure { message = err.message, inner = err }
 }
 
 @ conversion
@@ -113,6 +122,8 @@ union LinearWeightKind {
     GgmlBlockQ6_K,
     GroupAffineU32,
     GroupAffineU8,
+    BlockFp4U8,
+    BlockFp4U32,
     BlockFp8U8,
     BlockFp8U32,
     DualScaledFp4U8,
@@ -511,6 +522,45 @@ fn bind_dual_scaled_fp4(td.DirectoryEntry weight, td.DirectoryEntry scales, td.D
     return LinearWeight { kind = kind, out_features = spec.out_features, in_features = spec.in_features, bits = 4, group_size = spec.group_size, packed_cols = spec.packed_cols, group_cols = spec.group_cols, has_bias = has_bias, scales_dtype = scales.raw_dtype, is_modelopt = is_modelopt }
 }
 
+fn bind_block_fp4(td.DirectoryEntry weight, td.DirectoryEntry scales, bool has_bias, QuantConfigHint hint) → LinearWeight ⇥ LinearWeightError {
+    let int raw_out ← weight.shape.get(0) coalesce 0
+    let int out_features ← apply_row_prefix_view(raw_out, weight.view)
+    let int packed_cols ← weight.shape.get(1) coalesce 0
+    require scales.shape.length() ≡ 2 throw variant BadShape { message = "BlockFp4 scales must be rank-2" }
+    require scales.raw_dtype ≡ "U8" throw variant UnsupportedFormat { message = "BlockFp4 scales dtype must be U8, got §"(scales.raw_dtype) }
+
+    let int s_rows ← scales.shape.get(0) coalesce 0
+    let int scale_cols ← scales.shape.get(1) coalesce 0
+    require (s_rows ≡ raw_out or s_rows ≡ out_features) and scale_cols ≽ 1 throw variant BadShape { message = "BlockFp4 scales shape mismatch against weight" }
+
+    mut bf4.PackKind pack ← variant bf4.PackKind.PackU8
+    mut LinearWeightKind kind ← variant LinearWeightKind.BlockFp4U8
+    mut int in_features ← packed_cols * 2
+
+    if weight.raw_dtype ≡ "U8" {
+        pack ← variant bf4.PackKind.PackU8
+        kind ← variant LinearWeightKind.BlockFp4U8
+        in_features ← packed_cols * 2
+    }
+    elif weight.raw_dtype ≡ "U32" {
+        pack ← variant bf4.PackKind.PackU32
+        kind ← variant LinearWeightKind.BlockFp4U32
+        in_features ← packed_cols * 8
+    }
+    else {
+        throw variant UnsupportedFormat { message = "BlockFp4 weight dtype must be U8 or U32, got §"(weight.raw_dtype) }
+    }
+
+    require in_features % scale_cols ≡ 0 throw variant BadShape { message = "BlockFp4 in_features not divisible by scale_cols" }
+    let int group_size ← in_features / scale_cols
+    if hint.group_size ⊨ int {
+        let int hint_gs ← hint.group_size coalesce 0
+        require hint_gs ≡ group_size throw variant BadConfig { message = "BlockFp4 config group_size mismatch" }
+    }
+    let bf4.BlockFp4Spec spec ← bf4.admit_group_spec(out_features, in_features, group_size, pack)
+    return LinearWeight { kind = kind, out_features = spec.out_features, in_features = spec.in_features, bits = 4, group_size = spec.block_cols, packed_cols = spec.packed_cols, group_cols = spec.scale_cols, has_bias = has_bias, block_rows = spec.block_rows, block_cols = spec.block_cols, scales_dtype = scales.raw_dtype }
+}
+
 fn is_fp8_weight_dtype(string raw_dtype) → bool {
     return raw_dtype ≡ "F8_E4M3" or raw_dtype ≡ "FP8_E4M3" or raw_dtype ≡ "E4M3"
 }
@@ -690,6 +740,14 @@ fn bind_with_config(td.TensorDirectory dir, bundle.MemberRole role, string modul
         return bind_group_affine(weight, maybe_scales, maybe_biases, has_bias, hint)
     }
 
+    # 2b. BlockFp4 (MXFP4): U8/U32 .weight + U8 .scales when config hint identifies MXFP4
+    let string hint_mode ← hint.mode coalesce ""
+    let int hint_bits ← hint.bits coalesce 0
+    let bool is_mxfp4_hint ← (hint_mode ≡ "mxfp4") or (hint_bits ≡ 4 and hint_mode ≢ "affine" and hint_mode ≢ "nvfp4")
+    if is_mxfp4_hint and (weight.raw_dtype ≡ "U8" or weight.raw_dtype ≡ "U32") and maybe_scales ⊨ td.DirectoryEntry {
+        return bind_block_fp4(weight, maybe_scales, has_bias, hint)
+    }
+
     # 3. BlockFp8: F8_E4M3 / FP8_E4M3 / E4M3 or U8 / U32 with scales-only sibling
     if is_fp8_weight_dtype(weight.raw_dtype) or ((weight.raw_dtype ≡ "U8" or weight.raw_dtype ≡ "U32") and maybe_scales ⊨ td.DirectoryEntry) {
         return bind_block_fp8(weight, maybe_scales, has_bias)
@@ -738,6 +796,21 @@ fn to_group_affine_spec(LinearWeight lw) → ga.GroupAffineSpec ⇥ LinearWeight
         }
         default {
             throw variant UnsupportedFormat { message = "LinearWeight is not GroupAffine" }
+        }
+    }
+}
+
+@ public
+fn to_block_fp4_spec(LinearWeight lw) → bf4.BlockFp4Spec ⇥ LinearWeightError {
+    match lw.kind {
+        case LinearWeightKind.BlockFp4U8 {
+            return bf4.admit_group_spec(lw.out_features, lw.in_features, lw.group_size, variant bf4.PackKind.PackU8)
+        }
+        case LinearWeightKind.BlockFp4U32 {
+            return bf4.admit_group_spec(lw.out_features, lw.in_features, lw.group_size, variant bf4.PackKind.PackU32)
+        }
+        default {
+            throw variant UnsupportedFormat { message = "LinearWeight is not BlockFp4" }
         }
     }
 }

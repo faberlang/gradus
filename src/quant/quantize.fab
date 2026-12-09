@@ -18,6 +18,8 @@ locale = "en"
 #   - GPU reconstruction & error-stat kernels producing exact per-tensor
 #     MSE, RMSE, max abs error, SNR (dB), and effective bpw receipts.
 
+import from "gradus:quant/exl3" let exl3
+
 @ public
 const i32 SCALE_MODE_F32 = 0
 
@@ -166,10 +168,17 @@ fn validate_target(QuantTarget target) → QuantTarget ⇥ QuantizeError {
 
             return target
         }
-        case Exl3 let bits, ?, k_parts {
+        case Exl3 let bits, layout, k_parts {
             require bits ∈ 2 … 4 throw variant BadConfig { message = "EXL3 bits must be 2, 3, or 4" }
 
             require k_parts ≽ 1 and k_parts ≼ 64 and k_parts ∧ k_parts - 1 ≡ 0 throw variant BadConfig { message = "EXL3 k_parts must be a power of two in 1..64" }
+
+            do {
+                let exl3.Exl3Layout ? ← exl3.layout_from_name(layout)
+            }
+            catch err {
+                throw variant BadConfig { message = err.message }
+            }
 
             return target
         }
@@ -209,6 +218,27 @@ fn contains_substr(string s, string needle) → bool {
 }
 
 @ public
+fn nvfp4_global_scale_for_absmax(f32 tensor_absmax) → f32 {
+    if tensor_absmax ≼ 0.0 ∷ f32 then return 1.0 ∷ f32
+
+    let f32 gs ← tensor_absmax ÷ 1536.0 ∷ f32
+    return when gs ≻ 1.0e-30 ∷ f32 then gs else 1.0e-30 ∷ f32
+}
+
+@ public
+fn is_supported_source_dtype(string dtype) → bool {
+    return dtype ≡ "BF16" or dtype ≡ "F16" or dtype ≡ "F32"
+}
+
+fn is_embedding_tensor_name(string name) → bool {
+    return contains_substr(name, "embed_tokens") or contains_substr(name, "tok_embeddings") or contains_substr(name, "word_embeddings") or contains_substr(name, ".wte.") or contains_substr(name, ".wpe.") or name ≡ "wte.weight" or name ≡ "wpe.weight" or name ≡ "shared.weight"
+}
+
+fn is_lm_head_tensor_name(string name) → bool {
+    return contains_substr(name, "lm_head") or name ≡ "output.weight"
+}
+
+@ public
 fn should_quantize_tensor(string name, list<int> shape, QuantTarget target, QuantPolicy policy) → bool {
     if shape.length() ≢ 2 then return false
     if ¬ ends_with(name, ".weight") then return false
@@ -219,8 +249,8 @@ fn should_quantize_tensor(string name, list<int> shape, QuantTarget target, Quan
     if rows ≺ 1 or cols ≺ 1 then return false
     if rows * cols ≺ policy.min_elements then return false
     if contains_substr(name, "norm") then return false
-    if ¬ policy.quantize_embeddings and contains_substr(name, "embed_tokens") then return false
-    if ¬ policy.quantize_lm_head and contains_substr(name, "lm_head") then return false
+    if ¬ policy.quantize_embeddings and is_embedding_tensor_name(name) then return false
+    if ¬ policy.quantize_lm_head and is_lm_head_tensor_name(name) then return false
 
     match target {
         case GroupAffine let bits, group_size, ? {
@@ -232,11 +262,24 @@ fn should_quantize_tensor(string name, list<int> shape, QuantTarget target, Quan
         case NvFp4 let group_size {
             return cols % group_size ≡ 0 and cols % 8 ≡ 0
         }
-        case Exl3 let bits, ?, k_parts {
-            let int unit ← when bits ≡ 3 then 32 else 16
-            return rows % 32 ≡ 0 and cols % 128 ≡ 0 and cols % (k_parts * unit) ≡ 0
+        case Exl3 let bits, layout, k_parts {
+            do {
+                let exl3.Exl3Layout exl_layout ← exl3.layout_from_name(layout)
+                let exl3.Exl3Spec ? ← exl3.validate_spec(rows, cols, bits, exl3.CODEBOOK_MUL1, exl_layout, k_parts)
+                return cols % 128 ≡ 0
+            }
+            catch err {
+                return false
+            }
         }
     }
+}
+
+@ public
+fn should_quantize_tensor_with_dtype(string name, string dtype, list<int> shape, QuantTarget target, QuantPolicy policy) → bool {
+    if ¬ is_supported_source_dtype(dtype) then return false
+
+    return should_quantize_tensor(name, shape, target, policy)
 }
 
 @ public
@@ -289,15 +332,52 @@ fn plan_quantized_tensors(string module_prefix, int out_features, int in_feature
 
             return [
                 QuantizedTensorSpec { name = "§.weight"(module_prefix), dtype = "U32", shape = [out_features, in_features / 8] },
-                QuantizedTensorSpec { name = "§.scales"(module_prefix), dtype = "U8", shape = [out_features, in_features / group_size] }
+                QuantizedTensorSpec { name = "§.scales"(module_prefix), dtype = "U8", shape = [out_features, in_features / group_size] },
+                QuantizedTensorSpec { name = "§.global_scale"(module_prefix), dtype = "F32", shape = [1] }
             ]
         }
-        case Exl3 let bits, ?, ? {
-            require out_features % 32 ≡ 0 and in_features % 128 ≡ 0 throw variant BadShape { message = "EXL3 requires out_features % 32 == 0 and in_features % 128 == 0" }
+        case Exl3 let bits, layout, k_parts {
+            mut exl3.Exl3Layout exl_layout ← variant exl3.Exl3Layout.RowTrellisSlab
+
+            do {
+                exl_layout ← exl3.layout_from_name(layout)
+                let exl3.Exl3Spec ? ← exl3.validate_spec(out_features, in_features, bits, exl3.CODEBOOK_MUL1, exl_layout, k_parts)
+            }
+            catch err {
+                throw variant BadShape { message = err.message }
+            }
+
+            require in_features % 128 ≡ 0 throw variant BadShape { message = "EXL3 requires in_features divisible by 128" }
 
             let int w_flat ← out_features * in_features * bits / 32
+            mut QuantizedTensorSpec primary ← QuantizedTensorSpec { name = "§.w_slab"(module_prefix), dtype = "U32", shape = [w_flat] }
+
+            match exl_layout {
+                case exl3.Exl3Layout.TileTrellis {
+                    primary ← QuantizedTensorSpec { name = "§.trellis"(module_prefix), dtype = "U32", shape = [in_features / 16, out_features / 16, bits * 8] }
+                }
+                case exl3.Exl3Layout.TileTrellisSlab {
+                    primary ← QuantizedTensorSpec { name = "§.trellis_slab"(module_prefix), dtype = "U32", shape = [w_flat] }
+                }
+                case exl3.Exl3Layout.RowTrellis {
+                    mut list<int> row_shape ← [out_features, in_features / 16, 2]
+
+                    if bits ≡ 2 {
+                        row_shape ← [out_features, in_features / 16]
+                    }
+                    elif bits ≡ 3 {
+                        row_shape ← [out_features, in_features / 32, 3]
+                    }
+
+                    primary ← QuantizedTensorSpec { name = "§.row_trellis"(module_prefix), dtype = "U32", shape = row_shape }
+                }
+                case exl3.Exl3Layout.RowTrellisSlab {
+                    primary ← QuantizedTensorSpec { name = "§.w_slab"(module_prefix), dtype = "U32", shape = [w_flat] }
+                }
+            }
+
             return [
-                QuantizedTensorSpec { name = "§.w_slab"(module_prefix), dtype = "U32", shape = [w_flat] },
+                primary,
                 QuantizedTensorSpec { name = "§.suh"(module_prefix), dtype = "F32", shape = [in_features] },
                 QuantizedTensorSpec { name = "§.svh"(module_prefix), dtype = "F32", shape = [out_features] },
                 QuantizedTensorSpec { name = "§.scale"(module_prefix), dtype = "F32", shape = [1] }
@@ -519,7 +599,7 @@ kernel quantize_group_affine_pack_u32<size Out, size In, size PackedCols, size G
     i32 bits,
     i32 group_size
 ) → void {
-    assert Out ∈ 1 … 2097152 and In ∈ 16 … 131072 and PackedCols ∈ 2 … 32768 and Groups ∈ 1 … 8192 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and group_size ∈ 16 … 256 panic "quantize_group_affine_pack_u32: bounds"
+    assert Out ∈ 1 … 2097152 and In ∈ 32 … 131072 and PackedCols ∈ 4 … 32768 and Groups ∈ 1 … 4096 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and (group_size ≡ 32 or group_size ≡ 64 or group_size ≡ 128) panic "quantize_group_affine_pack_u32: bounds"
     assert (In ↦ i32) ≡ (Groups ↦ i32) * group_size and (PackedCols ↦ i32) * 32 ≡ (In ↦ i32) * bits panic "quantize_group_affine_pack_u32: invalid geometry"
 
     for from packed at [r, w_idx] thread lane {
@@ -592,7 +672,7 @@ kernel dequantize_group_affine_u32<size Out, size In, size PackedCols, size Grou
     i32 bits,
     i32 group_size
 ) → void {
-    assert Out ∈ 1 … 2097152 and In ∈ 16 … 131072 and PackedCols ∈ 2 … 32768 and Groups ∈ 1 … 8192 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and group_size ∈ 16 … 256 panic "dequantize_group_affine_u32: bounds"
+    assert Out ∈ 1 … 2097152 and In ∈ 32 … 131072 and PackedCols ∈ 4 … 32768 and Groups ∈ 1 … 4096 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and (group_size ≡ 32 or group_size ≡ 64 or group_size ≡ 128) panic "dequantize_group_affine_u32: bounds"
     assert (In ↦ i32) ≡ (Groups ↦ i32) * group_size and (PackedCols ↦ i32) * 32 ≡ (In ↦ i32) * bits panic "dequantize_group_affine_u32: invalid geometry"
     mut u32 mask ← 255 ∷ u32
 
@@ -1025,6 +1105,13 @@ fn collect_receipt<size Out>(
 }
 
 +++ faber test
+import from "gradus:model/artifact" let artifact
+import from "gradus:model/bundle" let bundle
+import from "gradus:model/capsule" let capsule
+import from "gradus:model/linear_weight" let lw
+import from "gradus:model/safetensors" let st
+import from "gradus:model/safetensors_write" let stw
+import from "gradus:model/tensor_directory" let td
 import from "./block_fp4" let mxfp4
 import from "./dual_scaled_fp4" let nvfp4
 import from "./group_affine" let ga
@@ -1063,6 +1150,10 @@ test "quantize target parsing, policy, planning, and config JSON" {
         assert q.should_quantize_tensor("model.layers.0.self_attn.q_proj.weight", [2048, 2048], t4, pol)
         assert ¬ q.should_quantize_tensor("model.layers.0.input_layernorm.weight", [2048], t4, pol)
         assert ¬ q.should_quantize_tensor("model.embed_tokens.weight", [49152, 2048], t4, pol)
+        assert ¬ q.should_quantize_tensor("transformer.wte.weight", [49152, 2048], t4, pol)
+        assert ¬ q.should_quantize_tensor("tok_embeddings.weight", [32000, 2048], t4, pol)
+        assert ¬ q.should_quantize_tensor_with_dtype("model.layers.0.self_attn.q_proj.weight", "U32", [2048, 2048], t4, pol)
+        assert q.should_quantize_tensor_with_dtype("model.layers.0.self_attn.q_proj.weight", "BF16", [2048, 2048], t4, pol)
 
         let list<q.QuantizedTensorSpec> p4 ← q.plan_quantized_tensors("layers.0.q_proj", 2048, 2048, t4)
         assert p4.length() ≡ 3
@@ -1072,13 +1163,37 @@ test "quantize target parsing, policy, planning, and config JSON" {
         assert p4[1].shape[1] ≡ 32
 
         let list<q.QuantizedTensorSpec> pn ← q.plan_quantized_tensors("layers.0.q_proj", 2048, 2048, tn)
-        assert pn.length() ≡ 2
+        assert pn.length() ≡ 3
         assert pn[1].dtype ≡ "U8"
         assert pn[1].shape[1] ≡ 128
+        assert pn[2].name ≡ "layers.0.q_proj.global_scale"
+        assert pn[2].dtype ≡ "F32"
+        assert pn[2].shape[0] ≡ 1
+
+        # EXL3 seam honors layout & k_parts validation
+        let q.QuantTarget te_tile ← variant q.QuantTarget.Exl3 { bits = 4, layout = "tile_trellis", k_parts = 4 }
+        let list<q.QuantizedTensorSpec> pt ← q.plan_quantized_tensors("layers.0.q_proj", 128, 256, te_tile)
+        assert pt[0].name ≡ "layers.0.q_proj.trellis"
+        assert pt[0].shape.length() ≡ 3
+        assert pt[0].shape[0] ≡ 16
+        assert pt[0].shape[1] ≡ 8
+        assert pt[0].shape[2] ≡ 32
+        assert ¬ q.should_quantize_tensor("layers.0.q_proj.weight", [64, 128], variant q.QuantTarget.Exl3 { bits = 3, layout = "row_trellis_slab", k_parts = 16 }, pol)
     }
     catch err {
         assert false
     }
+
+    mut bool caught_bad_exl3 ← false
+
+    do {
+        let list<q.QuantizedTensorSpec> ? ← q.plan_quantized_tensors("layers.0.q_proj", 64, 128, variant q.QuantTarget.Exl3 { bits = 3, layout = "row_trellis_slab", k_parts = 16 })
+    }
+    catch err {
+        caught_bad_exl3 ← true
+    }
+
+    assert caught_bad_exl3
 }
 
 test "GroupAffine 4-bit, 6-bit, and 8-bit GPU encoders match group_affine decoder and SNR bounds" {
@@ -1320,5 +1435,207 @@ test "packed-u32-scale MXFP4 and NVFP4 kernels match byte-scale kernels" {
         for exclusive 128 let c {
             assert (nv_h8[[r, c]] - nv_h32[[r, c]]).abs() ≺ 1.0e-6 ∷ f32
         }
+    }
+}
+
+fn slice_blob_range(list<b8> blob, int off, int len) → list<b8> ⇥ st.SafetensorError {
+    if off ≺ 0 or len ≺ 0 or off + len ≻ blob.length() {
+        throw variant st.SafetensorError.BadBounds { message = "range out of bounds" }
+    }
+
+    mut list<b8> out ← empty
+
+    for exclusive len let i {
+        out.append(blob[off + i])
+    }
+
+    return out
+}
+
+fn build_roundtrip_dir(list<b8> blob) → td.TensorDirectory ∪ none {
+    let artifact.ContentIdentity id ← artifact.ContentIdentity { algorithm = "sha-256", digest = "2222222222222222222222222222222222222222222222222222222222222222", length = blob.length() }
+    mut capsule.Capsule ∪ none cap_opt ← null
+
+    do {
+        cap_opt ← st.inspect((int off, int len) capture → list<b8> ⇥ st.SafetensorError ∴ slice_blob_range(blob, off, len), blob.length(), id)
+    }
+    catch err {
+        return null
+    }
+
+    if cap_opt ≡ null then return null
+
+    mut bundle.ModelBundle ∪ none mb_opt ← null
+
+    do {
+        mb_opt ← bundle.safetensors_unindexed([id], null, null, null, null, null)
+    }
+    catch err {
+        return null
+    }
+
+    if mb_opt ≡ null then return null
+
+    let capsule.Capsule cap ← cap_opt
+    let bundle.ModelBundle mb ← mb_opt
+
+    match cap.manifest {
+        case capsule.Manifest.Safetensors let saf_m {
+            do {
+                return td.build(mb, [variant td.ShardSource.SafetensorsSource { role = variant bundle.MemberRole.Backbone, shard_index = 0, manifest = saf_m }], [], [])
+            }
+            catch err {
+                return null
+            }
+        }
+        default {
+            return null
+        }
+    }
+}
+
+test "NVFP4 tensor-wide global_scale preserves small-peak tensors and round-trips through Safetensors and LinearWeight" {
+    # Small-peak weights (~0.001) that would underflow to zero under fixed global_scale=1.0
+    mut tensor<f32, [4, 128]> w_small ← tf32[4, 128] {}
+
+    for exclusive 4 let r {
+        for exclusive 128 let c {
+            let int seed ← (r * 97 + c * 31 + 13) % 211 - 105
+            w_small[[r, c]] ← (seed ↦ f32) * 0.00001 ∷ f32
+        }
+    }
+
+    mut tensor<f32, [4]> ramax ← tf32[4] {}
+    qparams.row_absmax(w_small, mut ramax)
+    mut f32 amax ← 0.0 ∷ f32
+
+    for exclusive 4 let r {
+        if ramax[[r]] ≻ amax then amax ← ramax[[r]]
+    }
+
+    let f32 gs ← q.nvfp4_global_scale_for_absmax(amax)
+    assert gs ≻ 0.0 ∷ f32 and gs ≺ 0.001 ∷ f32 panic "bad gs"
+
+    mut tensor<u32, [4, 2]> nv_s32 ← tu32[4, 2] {}
+    mut tensor<u32, [4, 16]> nv_p32 ← tu32[4, 16] {}
+    mut tensor<f32, [4, 128]> nv_h ← tf32[4, 128] {}
+    mut tensor<f32, [4]> se ← tf32[4] {}
+    mut tensor<f32, [4]> sr ← tf32[4] {}
+    mut tensor<f32, [4]> me ← tf32[4] {}
+    qparams.quantize_nvfp4_scales_u32(w_small, mut nv_s32, gs, 16 ∷ i32)
+    q.quantize_nvfp4_pack_u32_s32(w_small, nv_s32, mut nv_p32, gs, 16 ∷ i32)
+    q.dequantize_nvfp4_u32_s32(nv_p32, nv_s32, mut nv_h, gs, 16 ∷ i32)
+    q.row_error_stats(w_small, nv_h, mut se, mut sr, mut me)
+    let q.QuantReceipt r_small ← q.collect_receipt("small_nv", variant q.QuantTarget.NvFp4 { group_size = 16 }, 128, se, sr, me)
+    assert r_small.snr_db ≻ 18.0 panic "bad small snr"
+
+    # Round-trip MXFP4 and NVFP4 converter outputs through safetensors_write -> TensorDirectory -> LinearWeight -> Gradus GEMV
+    mut tensor<f32, [4, 128]> w_ref ← tf32[4, 128] {}
+    fill_synth_weights(mut w_ref)
+    mut tensor<u32, [4, 1]> mx_s32 ← tu32[4, 1] {}
+    mut tensor<u32, [4, 16]> mx_p32 ← tu32[4, 16] {}
+    qparams.quantize_mxfp4_scales_u32(w_ref, mut mx_s32, 32 ∷ i32)
+    q.quantize_mxfp4_pack_u32_s32(w_ref, mx_s32, mut mx_p32, 32 ∷ i32)
+
+    let list<b8> mx_w_bytes ← mx_p32 ↦ list<b8> via le
+    let list<b8> mx_s_bytes ← mx_s32 ↦ list<b8> via le
+    let list<b8> nv_w_bytes ← nv_p32 ↦ list<b8> via le
+    let list<b8> nv_s_bytes ← nv_s32 ↦ list<b8> via le
+    let list<b8> nv_gs_bytes ← stw.pack_f32_le([gs])
+
+    mut list<b8> blob ← empty
+
+    do {
+        blob ← stw.encode_raw_tensors(
+            [stw.MetadataEntry { key = "format", payload = "pt" }],
+            [
+                stw.RawTensorEntry { name = "layers.0.mx.weight", dtype = "U32", shape = [4, 16], payload = mx_w_bytes },
+                stw.RawTensorEntry { name = "layers.0.mx.scales", dtype = "U8", shape = [4, 4], payload = mx_s_bytes },
+                stw.RawTensorEntry { name = "layers.0.nv.weight", dtype = "U32", shape = [4, 16], payload = nv_w_bytes },
+                stw.RawTensorEntry { name = "layers.0.nv.scales", dtype = "U8", shape = [4, 8], payload = nv_s_bytes },
+                stw.RawTensorEntry { name = "layers.0.nv.global_scale", dtype = "F32", shape = [1], payload = nv_gs_bytes }
+            ]
+        )
+    }
+    catch err {
+        assert false panic "encode_raw_tensors failed"
+    }
+
+    let td.TensorDirectory ∪ none dir_opt ← build_roundtrip_dir(blob)
+    assert dir_opt ≢ null panic "build_roundtrip_dir null"
+
+    if dir_opt ≢ null {
+        do {
+            let lw.QuantConfigHint mx_hint ← lw.QuantConfigHint { mode = "mxfp4", bits = 4, group_size = 32 }
+            let lw.LinearWeight w_mx ← lw.bind_with_config(dir_opt, variant bundle.MemberRole.Backbone, "layers.0.mx", mx_hint)
+            assert w_mx.kind ≡ variant lw.LinearWeightKind.BlockFp4U32 panic "mx kind"
+            assert w_mx.out_features ≡ 4 panic "mx out"
+            assert w_mx.in_features ≡ 128 panic "mx in"
+            assert w_mx.group_size ≡ 32 panic "mx gs"
+            let mxfp4.BlockFp4Spec sp_mx ← lw.to_block_fp4_spec(w_mx)
+            assert sp_mx.in_features ≡ 128 panic "mx spec"
+
+            let lw.LinearWeight w_nv ← lw.bind(dir_opt, variant bundle.MemberRole.Backbone, "layers.0.nv")
+            assert w_nv.kind ≡ variant lw.LinearWeightKind.DualScaledFp4U32 panic "nv kind"
+            assert w_nv.out_features ≡ 4 panic "nv out"
+            assert w_nv.in_features ≡ 128 panic "nv in"
+            assert w_nv.group_size ≡ 16 panic "nv gs"
+            let nvfp4.DualScaledFp4Spec sp_nv ← lw.to_dual_scaled_fp4_spec(w_nv)
+            assert sp_nv.in_features ≡ 128 panic "nv spec"
+        }
+        catch err {
+            assert false panic "bind failed: §"(err.message)
+        }
+    }
+
+    # Verify Gradus MXFP4 and NVFP4 GEMV logit agreement against dequantized exact & dense f64 references
+    mut tensor<f32, [4, 128]> mx_h ← tf32[4, 128] {}
+    q.dequantize_mxfp4_u32_s32(mx_p32, mx_s32, mut mx_h, 32 ∷ i32)
+
+    mut tensor<f32, [128]> x ← tf32[128] {}
+
+    for exclusive 128 let i {
+        x[[i]] ← ((i * 19 + 5) % 67 - 33 ↦ f32) * 0.02 ∷ f32
+    }
+
+    mut tensor<u8, [4, 4]> mx_s_u8 ← tu8[4, 4] {}
+
+    for exclusive 4 let r {
+        for exclusive 4 let g {
+            mx_s_u8[[r, g]] ← mx_s_bytes[r * 4 + g] ↦ u8
+        }
+    }
+
+    mut tensor<f32, [4]> y_mx ← tf32[4] {}
+    mxfp4.linear_matvec_u32(mx_p32, mx_s_u8, x, mut y_mx, 1 ∷ i32, 32 ∷ i32)
+
+    mut tensor<u8, [4, 8]> nv_s_u8 ← tu8[4, 8] {}
+
+    for exclusive 4 let r {
+        for exclusive 8 let g {
+            nv_s_u8[[r, g]] ← nv_s_bytes[r * 8 + g] ↦ u8
+        }
+    }
+
+    mut tensor<f32, [4]> y_nv ← tf32[4] {}
+    nvfp4.linear_matvec_u32(nv_p32, nv_s_u8, x, mut y_nv, gs, 16 ∷ i32)
+
+    for exclusive 4 let r {
+        mut f64 want_mx_exact ← 0.0
+        mut f64 want_mx_dense ← 0.0
+        mut f64 want_nv_exact ← 0.0
+        mut f64 want_nv_dense ← 0.0
+
+        for exclusive 128 let c {
+            want_mx_exact ← want_mx_exact + (mx_h[[r, c]] ↦ f64) * (x[[c]] ↦ f64)
+            want_mx_dense ← want_mx_dense + (w_ref[[r, c]] ↦ f64) * (x[[c]] ↦ f64)
+            want_nv_exact ← want_nv_exact + (nv_h[[r, c]] ↦ f64) * (x[[c]] ↦ f64)
+            want_nv_dense ← want_nv_dense + (w_small[[r, c]] ↦ f64) * (x[[c]] ↦ f64)
+        }
+
+        assert ((y_mx[[r]] ↦ f64) - want_mx_exact).abs() ≺ 1.0e-4 panic "mx exact gemv mismatch"
+        assert ((y_mx[[r]] ↦ f64) - want_mx_dense).abs() ≺ 1.0 + 0.25 * want_mx_dense.abs() panic "mx dense logit err"
+        assert ((y_nv[[r]] ↦ f64) - want_nv_exact).abs() ≺ 1.0e-5 panic "nv exact gemv mismatch"
+        assert ((y_nv[[r]] ↦ f64) - want_nv_dense).abs() ≺ 0.002 panic "nv dense logit err"
     }
 }
