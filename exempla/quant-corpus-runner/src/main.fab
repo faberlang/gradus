@@ -7,6 +7,7 @@ locale = "en"
 # Supports 8 resident device formats with zero F32 weight matrix expansion:
 #   f32, f16, bf16, affine-8bit, affine-6bit, affine-4bit, mxfp8, nvfp4.
 
+import from "./exl3_runner" let exl3_runner
 import from "./widened_admission" let widened_admission
 import from "gradus:decode_step" let ds
 import from "gradus:model/artifact" let artifact
@@ -42,6 +43,18 @@ const size PD_6 = 384
 const size PF_6 = 1536
 const size PD_4 = 256
 const size PF_4 = 1024
+
+const size SLAB_DD_4 = 524288
+const size SLAB_FD_4 = 2097152
+const size SLAB_DF_4 = 2097152
+const size SLAB_DD_3 = 393216
+const size SLAB_FD_3 = 1572864
+const size SLAB_DF_3 = 1572864
+const size SLAB_DD_2 = 262144
+const size SLAB_FD_2 = 1048576
+const size SLAB_DF_2 = 1048576
+const size PART_EXL3_D = 32768
+const size PART_EXL3_F = 131072
 
 # Split-K part counts for the projection / tied-head matvecs (tuning knobs).
 const size KP_PROJ = 16
@@ -1686,6 +1699,172 @@ fn run_nvfp4(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig m
     report_result("nvfp4", load_ms, t0, total_steps, first_top1, first_logit, gen_ids, tok, verify)
 }
 
+fn run_exl3<size WDD, size WFD, size WDF>(string fmt_name, i32 bits, list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig mc, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0, bool verify) → void ⇥ string {
+    let tensor<bf16, [V, D]> emb ← load_bf16_2d_dev<size V, size HALF_D, size D>(shard_paths, dir, "model.embed_tokens.weight")
+    let tensor<f32, [D]> onorm ← load_norm_1d(shard_paths, dir, "model.norm.weight")
+    mut list<exl3_runner.Exl3Layer<size D, size QD, size KVD, size F, size WDD, size WFD, size WDF>> layers ← empty
+
+    for exclusive mc.num_hidden_layers let l {
+        let string base ← "model.layers.§"(l ↦ string)
+        layers.append(exl3_runner.Exl3Layer<size D, size QD, size KVD, size F, size WDD, size WFD, size WDF> {
+            anorm = load_norm_1d(shard_paths, dir, "§.input_layernorm.weight"(base)),
+            wq = exl3_runner.load_proj<size WDD, size D, size HALF_D, size QD, size HALF_D>(shard_paths, dir, "§.self_attn.q_proj"(base)),
+            wk = exl3_runner.load_proj<size WDD, size D, size HALF_D, size KVD, size HALF_D>(shard_paths, dir, "§.self_attn.k_proj"(base)),
+            wv = exl3_runner.load_proj<size WDD, size D, size HALF_D, size KVD, size HALF_D>(shard_paths, dir, "§.self_attn.v_proj"(base)),
+            wo = exl3_runner.load_proj<size WDD, size QD, size HALF_D, size D, size HALF_D>(shard_paths, dir, "§.self_attn.o_proj"(base)),
+            fnorm = load_norm_1d(shard_paths, dir, "§.post_attention_layernorm.weight"(base)),
+            wg = exl3_runner.load_proj<size WFD, size D, size HALF_D, size F, size HALF_F>(shard_paths, dir, "§.mlp.gate_proj"(base)),
+            wu = exl3_runner.load_proj<size WFD, size D, size HALF_D, size F, size HALF_F>(shard_paths, dir, "§.mlp.up_proj"(base)),
+            wd = exl3_runner.load_proj<size WDF, size F, size HALF_F, size D, size HALF_D>(shard_paths, dir, "§.mlp.down_proj"(base))
+        })
+    }
+
+    mut tensor<f32, [1]> sink ← tf32[1] {}
+    mut tensor<f32, [PART_EXL3_D]> part_d ← prime1<size PART_EXL3_D>(mut sink)
+    mut tensor<f32, [PART_EXL3_F]> part_f ← prime1<size PART_EXL3_F>(mut sink)
+    mut tensor<f32, [D]> tmp_d0 ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> tmp_d1 ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> tmp_d2 ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> tmp_d3 ← prime1<size D>(mut sink)
+    mut tensor<f32, [F]> tmp_f0 ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> tmp_f1 ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> tmp_f2 ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> tmp_f3 ← prime1<size F>(mut sink)
+    let WorkDom dom ← make_dom(mut sink)
+    mut list<tensor<f32, [C, KVD]>> kcaches ← make_kv_caches(mc.num_hidden_layers, mut sink)
+    mut list<tensor<f32, [C, KVD]>> vcaches ← make_kv_caches(mc.num_hidden_layers, mut sink)
+    mut tensor<i32, [1]> ids_buf ← ti32[1] {}
+    mut tensor<f32, [D]> xn ← prime1<size D>(mut sink)
+    mut tensor<f32, [QD]> q ← prime1<size QD>(mut sink)
+    mut tensor<f32, [KVD]> k ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [KVD]> v ← prime1<size KVD>(mut sink)
+    mut tensor<f32, [QD]> qr ← prime1<size QD>(mut sink)
+    mut tensor<f32, [H, C]> sc ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [H, C]> pr ← prime2<size H, size C>(mut sink)
+    mut tensor<f32, [P, QD]> cp ← prime2<size P, size QD>(mut sink)
+    mut tensor<f32, [QD]> ctx ← prime1<size QD>(mut sink)
+    mut tensor<f32, [D]> h1 ← prime1<size D>(mut sink)
+    mut tensor<f32, [F]> gate ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> up ← prime1<size F>(mut sink)
+    mut tensor<f32, [F]> act ← prime1<size F>(mut sink)
+    mut tensor<f32, [D]> h_cur ← prime1<size D>(mut sink)
+    mut tensor<f32, [D]> h_next ← prime1<size D>(mut sink)
+    mut tensor<f32, [V]> logits ← prime1<size V>(mut sink)
+    mut tensor<f32, [SPAN]> rtcos ← prime1<size SPAN>(mut sink)
+    mut tensor<f32, [SPAN]> rtsin ← prime1<size SPAN>(mut sink)
+
+    let f32 peps ← mc.rms_norm_eps
+    let i32 pgroup ← (mc.num_attention_heads / mc.num_key_value_heads) ↦ i32 ⊥ 1
+    let i32 pdh ← mc.head_dim ↦ i32 ⊥ 64
+    let f32 pscale ← 1.0 ∷ f32 / √ (mc.head_dim ↦ f32)
+    let f32 plntheta ← ln (mc.rope_theta)
+    let i32 kp ← KP_PROJ ↦ i32 ⊥ 16
+    let int load_ms ← (time.monotonic() - t_load0) / 1000000
+    let int total_steps ← prompt_ids.length() + MAX_GEN - 1
+    let tensor<i32, [PROMPT_LEN]> prompt_t ← make_prompt_tensor(prompt_ids)
+    mut tensor<i32, [MAX_GEN_SZ]> gen_buf ← ti32[MAX_GEN_SZ] {}
+    mut tensor<f32, [1]> first_logit_buf ← tf32[1] {}
+
+    let int t0 ← time.monotonic()
+
+    for exclusive total_steps let step {
+        let i32 tpos ← step ↦ i32 ⊥ 0
+
+        if step ≺ prompt_ids.length() {
+            do device {
+                load_prompt_token(prompt_t, mut ids_buf, tpos)
+            }
+        }
+
+        ds.gather_wide_bf16(emb, ids_buf, mut h_cur)
+        ds.rope_table(mut rtcos, mut rtsin, tpos, plntheta)
+
+        for exclusive mc.num_hidden_layers let l {
+            let exl3_runner.Exl3Layer<size D, size QD, size KVD, size F, size WDD, size WFD, size WDF> ly ← layers[l]
+
+            if l % 2 ≡ 0 {
+                do device {
+                    ds.rmsnorm(h_cur, ly.anorm, mut xn, peps)
+                }
+
+                exl3_runner.project_slab(bits, kp, ly.wq, xn, mut tmp_d0, mut tmp_d1, mut part_d, mut tmp_d2, mut tmp_d3, mut q)
+                exl3_runner.project_slab(bits, kp, ly.wk, xn, mut tmp_d0, mut tmp_d1, mut part_d, mut tmp_d2, mut tmp_d3, mut k)
+                exl3_runner.project_slab(bits, kp, ly.wv, xn, mut tmp_d0, mut tmp_d1, mut part_d, mut tmp_d2, mut tmp_d3, mut v)
+                attn_kv_step(dom, q, k, v, rtcos, rtsin, tpos, pgroup, pdh, pscale, mut qr, mut kcaches[l], mut vcaches[l], mut sc, mut pr, mut cp, mut ctx)
+                exl3_runner.project_slab(bits, kp, ly.wo, ctx, mut tmp_d0, mut tmp_d1, mut part_d, mut tmp_d2, mut tmp_d3, mut xn)
+
+                do device {
+                    ds.residual_add(h_cur, xn, mut h1)
+                    ds.rmsnorm(h1, ly.fnorm, mut xn, peps)
+                }
+
+                exl3_runner.project_slab(bits, kp, ly.wg, xn, mut tmp_d0, mut tmp_d1, mut part_f, mut tmp_f2, mut tmp_f3, mut gate)
+                exl3_runner.project_slab(bits, kp, ly.wu, xn, mut tmp_d0, mut tmp_d1, mut part_f, mut tmp_f2, mut tmp_f3, mut up)
+
+                do device {
+                    ds.swiglu(gate, up, mut act)
+                }
+
+                exl3_runner.project_slab(bits, kp, ly.wd, act, mut tmp_f0, mut tmp_f1, mut part_d, mut tmp_d2, mut tmp_d3, mut xn)
+
+                do device {
+                    ds.residual_add(h1, xn, mut h_next)
+                }
+            }
+            else {
+                do device {
+                    ds.rmsnorm(h_next, ly.anorm, mut xn, peps)
+                }
+
+                exl3_runner.project_slab(bits, kp, ly.wq, xn, mut tmp_d0, mut tmp_d1, mut part_d, mut tmp_d2, mut tmp_d3, mut q)
+                exl3_runner.project_slab(bits, kp, ly.wk, xn, mut tmp_d0, mut tmp_d1, mut part_d, mut tmp_d2, mut tmp_d3, mut k)
+                exl3_runner.project_slab(bits, kp, ly.wv, xn, mut tmp_d0, mut tmp_d1, mut part_d, mut tmp_d2, mut tmp_d3, mut v)
+                attn_kv_step(dom, q, k, v, rtcos, rtsin, tpos, pgroup, pdh, pscale, mut qr, mut kcaches[l], mut vcaches[l], mut sc, mut pr, mut cp, mut ctx)
+                exl3_runner.project_slab(bits, kp, ly.wo, ctx, mut tmp_d0, mut tmp_d1, mut part_d, mut tmp_d2, mut tmp_d3, mut xn)
+
+                do device {
+                    ds.residual_add(h_next, xn, mut h1)
+                    ds.rmsnorm(h1, ly.fnorm, mut xn, peps)
+                }
+
+                exl3_runner.project_slab(bits, kp, ly.wg, xn, mut tmp_d0, mut tmp_d1, mut part_f, mut tmp_f2, mut tmp_f3, mut gate)
+                exl3_runner.project_slab(bits, kp, ly.wu, xn, mut tmp_d0, mut tmp_d1, mut part_f, mut tmp_f2, mut tmp_f3, mut up)
+
+                do device {
+                    ds.swiglu(gate, up, mut act)
+                }
+
+                exl3_runner.project_slab(bits, kp, ly.wd, act, mut tmp_f0, mut tmp_f1, mut part_d, mut tmp_d2, mut tmp_d3, mut xn)
+
+                do device {
+                    ds.residual_add(h1, xn, mut h_cur)
+                }
+            }
+        }
+
+        if step ≽ prompt_ids.length() - 1 {
+            let tensor<f32, [D]> h_out ← (mc.num_hidden_layers % 2 ≡ 0) ✓ h_cur ✗ h_next
+            let i32 gen_idx ← (step - (prompt_ids.length() - 1)) ↦ i32 ⊥ 0
+
+            do device {
+                ds.rmsnorm(h_out, onorm, mut xn, peps)
+                ds.gemv_bf16(emb, xn, mut logits)
+                ds.argmax_token(logits, mut ids_buf)
+                record_gen_token(ids_buf, mut gen_buf, gen_idx)
+
+                if gen_idx ≡ 0 {
+                    capture_first_logit(ids_buf, logits, mut first_logit_buf)
+                }
+            }
+        }
+    }
+
+    let list<int> gen_ids ← read_gen_ids(gen_buf)
+    let int first_top1 ← gen_ids[0]
+    let f32 first_logit ← first_logit_buf[[0]]
+    report_result(fmt_name, load_ms, t0, total_steps, first_top1, first_logit, gen_ids, tok, verify)
+}
+
 # -------------------------------------------------------------------------
 # Bundle admission + dispatch
 # -------------------------------------------------------------------------
@@ -1778,7 +1957,14 @@ fn detect_format(cfg.ModelConfig mc, td.TensorDirectory dir, string override_fmt
         }
         if mode ≡ "mxfp8" then return "mxfp8"
         if mode ≡ "nvfp4" then return "nvfp4"
+        if mode ≡ "exl3" or mode ≡ "exl3_row_slab" {
+            if bits ≡ 4 then return "exl3-4bit"
+            if bits ≡ 3 then return "exl3-3bit"
+            if bits ≡ 2 then return "exl3-2bit"
+        }
     }
+    let string ∪ none exl3_fmt ← exl3_runner.detect_exl3_format(dir, D ↦ int, QD ↦ int)
+    if exl3_fmt ≢ null then return exl3_fmt
     mut td.DirectoryEntry ∪ none maybe_q ← null
     do {
         maybe_q ← td.lookup_backbone(dir, "model.layers.0.self_attn.q_proj.weight")
@@ -1891,6 +2077,15 @@ fn run_corpus(string model_dir, string tok_dir_arg, string fmt_override, bool ve
     }
     elif fmt_name ≡ "nvfp4" {
         run_nvfp4(shard_paths, dir, mc, tok, prompt_ids, t_load0, verify)
+    }
+    elif fmt_name ≡ "exl3-4bit" {
+        run_exl3<size SLAB_DD_4, size SLAB_FD_4, size SLAB_DF_4>("exl3-4bit", 4 ∷ i32, shard_paths, dir, mc, tok, prompt_ids, t_load0, verify)
+    }
+    elif fmt_name ≡ "exl3-3bit" {
+        run_exl3<size SLAB_DD_3, size SLAB_FD_3, size SLAB_DF_3>("exl3-3bit", 3 ∷ i32, shard_paths, dir, mc, tok, prompt_ids, t_load0, verify)
+    }
+    elif fmt_name ≡ "exl3-2bit" {
+        run_exl3<size SLAB_DD_2, size SLAB_FD_2, size SLAB_DF_2>("exl3-2bit", 2 ∷ i32, shard_paths, dir, mc, tok, prompt_ids, t_load0, verify)
     }
     else {
         throw "quant_corpus: unknown format §"(fmt_name)
