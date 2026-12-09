@@ -170,6 +170,10 @@ mir-swarm rungs, not grow workarounds.
 ./scripta/check-compile
 ```
 
+Quantization tests are tiered (dev smoke / spot / nightly full) with size
+and memory budgets — see [`docs/quant-testing.md`](docs/quant-testing.md)
+before running whole files or full-model-dimension tests locally.
+
 `faber test` runs the co-located `+++ faber test` cases on the CPU device
 route (the package manifest pins `[device] device = "cpu"`: kernel cases
 refuse the default `auto` device). Cases the JIT declines are **blocked by
