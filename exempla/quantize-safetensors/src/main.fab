@@ -47,6 +47,7 @@ const size STRIP_G32_HALF = 4
 const size STRIP_G32_W = 2
 const size STRIP_G16_W = 4
 const size CHUNK_ELEMS = 1048576
+const int NVFP4_MAX_CACHE_CHUNKS = 8
 
 const int ROLE_VERBATIM = 0
 const int ROLE_WEIGHT = 1
@@ -78,6 +79,12 @@ class InputTensorRef {
     let string shard_path
     let int data_base
     let capsule.SafetensorsTensorDescriptor desc
+}
+
+class InputSource {
+    let list<string> shard_names
+    let bool indexed
+    let map<string, string> weight_map
 }
 
 class PlannedOutputEntry {
@@ -193,7 +200,27 @@ fn parse_json_object(string raw, string context) → map<string, value> ⇥ stri
     return obj
 }
 
-fn parse_index_shards(string input_dir, string index_path) → list<string> ⇥ string {
+fn validate_shard_filename(string fname, string context) → void ⇥ string {
+    reject fname.length() ≺ 1 throw "quantize-safetensors: empty shard filename in §"(context)
+
+    reject fname ≡ "." or fname ≡ ".." throw "quantize-safetensors: invalid shard filename § in §"(fname, context)
+
+    reject fname.starts_with("/") or fname.starts_with("\\") or fname.contains("/") or fname.contains("\\") or fname.contains("..") throw "quantize-safetensors: shard filename § must stay inside input directory (§)"(fname, context)
+
+    reject ¬ fname.ends_with(".safetensors") throw "quantize-safetensors: shard filename § must end with .safetensors (§)"(fname, context)
+}
+
+fn format_zero_padded(int n, int width) → string {
+    mut string s ← n ↦ string
+
+    for ∞ while s.length() ≺ width {
+        s ← "0§"(s)
+    }
+
+    return s
+}
+
+fn parse_index_source(string input_dir, string index_path) → InputSource ⇥ string {
     mut string raw ← ""
 
     do {
@@ -213,10 +240,13 @@ fn parse_index_shards(string input_dir, string index_path) → list<string> ⇥ 
     reject wm_val ⊭ map<string, value> throw "quantize-safetensors: index weight_map is not an object in §"(index_path)
 
     let map<string, value> wm ↤ wm_val ⊥ empty
+    mut map<string, string> weight_map ← empty
     mut set<string> seen ← empty
     mut list<string> sorted_names ← empty
 
     for from wm.keys() let k {
+        reject k.length() ≺ 1 throw "quantize-safetensors: empty tensor name in §"(index_path)
+
         mut string fname ← ""
 
         do {
@@ -225,6 +255,9 @@ fn parse_index_shards(string input_dir, string index_path) → list<string> ⇥ 
         catch err {
             throw "quantize-safetensors: non-string shard name in §"(index_path)
         }
+
+        validate_shard_filename(fname, index_path)
+        weight_map[k] ← fname
 
         if ¬ (fname ∈ seen) {
             seen.add(fname)
@@ -236,33 +269,128 @@ fn parse_index_shards(string input_dir, string index_path) → list<string> ⇥ 
 
     reject sorted_names.length() ≺ 1 throw "quantize-safetensors: empty weight_map in §"(index_path)
 
-    mut list<string> paths ← empty
-
     for from sorted_names let fname {
         let string p ← "§/§"(input_dir, fname)
 
         reject ¬ fs.exists(p) throw "quantize-safetensors: indexed shard missing: §"(p)
-
-        paths.append(p)
     }
 
-    return paths
+    return InputSource { shard_names = sorted_names, indexed = true, weight_map = weight_map }
 }
 
-fn discover_input_shards(string input_dir) → list<string> ⇥ string {
+fn discover_numbered_shards(string input_dir) → list<string> ⇥ string {
+    mut list<string> entries ← empty
+
+    do {
+        entries ← fs.list_dir(input_dir)
+    }
+    catch err {
+        throw "quantize-safetensors: cannot list input directory §"(input_dir)
+    }
+
+    mut list<string> firsts ← empty
+
+    for from entries let entry {
+        if entry.starts_with("model-00001-of-") and entry.ends_with(".safetensors") {
+            firsts.append(entry)
+        }
+    }
+
+    if firsts.length() ≡ 0 then return empty
+
+    reject firsts.length() ≻ 1 throw "quantize-safetensors: ambiguous numbered shard sets in §"(input_dir)
+
+    let string first ← firsts[0]
+    let string total_str ← first.slice(15, first.length() - 12) ⊥ ""
+
+    reject total_str.length() ≺ 5 throw "quantize-safetensors: invalid numbered shard filename §"(first)
+
+    let int total ← total_str ↦ int ⊥ 0
+
+    reject total ≺ 1 or format_zero_padded(total, total_str.length()) ≢ total_str throw "quantize-safetensors: invalid numbered shard count in §"(first)
+
+    let int width ← total_str.length()
+    mut list<string> names ← empty
+
+    for exclusive total let idx {
+        let string fname ← "model-§-of-§.safetensors"(format_zero_padded(idx + 1, width), total_str)
+        let string p ← "§/§"(input_dir, fname)
+
+        reject ¬ fs.exists(p) throw "quantize-safetensors: incomplete numbered shard set; missing §"(p)
+
+        names.append(fname)
+    }
+
+    return names
+}
+
+fn discover_input_source(string input_dir) → InputSource ⇥ string {
     let string index_path ← "§/model.safetensors.index.json"(input_dir)
 
     if fs.exists(index_path) {
-        return parse_index_shards(input_dir, index_path)
+        return parse_index_source(input_dir, index_path)
     }
 
     let string single ← "§/model.safetensors"(input_dir)
 
     if fs.exists(single) {
-        return [single]
+        return InputSource { shard_names = ["model.safetensors"], indexed = false, weight_map = empty }
     }
 
-    throw "quantize-safetensors: no model.safetensors or model.safetensors.index.json found in §"(input_dir)
+    let list<string> numbered ← discover_numbered_shards(input_dir)
+
+    if numbered.length() ≻ 0 {
+        return InputSource { shard_names = numbered, indexed = false, weight_map = empty }
+    }
+
+    throw "quantize-safetensors: no model.safetensors, model.safetensors.index.json, or numbered shards found in §"(input_dir)
+}
+
+fn load_input_tensors(string input_dir, InputSource src) → list<InputTensorRef> ⇥ string {
+    if src.indexed {
+        mut map<string, InputTensorRef> by_shard_and_name ← empty
+
+        for from src.shard_names let fname {
+            let string sp ← "§/§"(input_dir, fname)
+            let list<InputTensorRef> refs ← inspect_input_shard(sp)
+
+            for from refs let r {
+                by_shard_and_name["§\t§"(fname, r.desc.name)] ← r
+            }
+        }
+
+        mut list<string> tensor_names ← copy src.weight_map.keys()
+        tensor_names.sort()
+        mut list<InputTensorRef> ordered ← empty
+
+        for from tensor_names let tname {
+            let string assigned ← src.weight_map.get(tname) coalesce ""
+            let InputTensorRef ∪ none found ← by_shard_and_name.get("§\t§"(assigned, tname))
+
+            if found ≡ null then throw "quantize-safetensors: indexed tensor § missing from assigned shard §"(tname, assigned)
+
+            ordered.append(found)
+        }
+
+        return ordered
+    }
+
+    mut set<string> seen_names ← empty
+    mut list<InputTensorRef> all_refs ← empty
+
+    for from src.shard_names let fname {
+        let string sp ← "§/§"(input_dir, fname)
+        let list<InputTensorRef> refs ← inspect_input_shard(sp)
+
+        for from refs let r {
+            reject r.desc.name ∈ seen_names throw "quantize-safetensors: duplicate tensor § across input shards"(r.desc.name)
+
+            seen_names.add(r.desc.name)
+            all_refs.append(r)
+        }
+    }
+
+    return all_refs
 }
 
 fn validate_output_directory(string input_dir, string output_dir) → void ⇥ string {
@@ -283,12 +411,7 @@ fn validate_output_directory(string input_dir, string output_dir) → void ⇥ s
             throw "quantize-safetensors: cannot inspect output directory §"(output_dir)
         }
 
-        for from entries let entry {
-            let bool is_index ← entry ≡ "model.safetensors.index.json"
-            let bool is_shard ← entry.ends_with(".safetensors")
-
-            reject is_index or is_shard throw "quantize-safetensors: output directory already contains checkpoint file §; use a clean output directory"(entry)
-        }
+        reject entries.length() ≻ 0 throw "quantize-safetensors: output directory § must be empty"(output_dir)
     }
     else {
         do {
@@ -614,10 +737,57 @@ fn quantize_chunk_fp4_f32<size ScaleWordsC>(
     append_bytes(mut s_bytes, chunk_s, want_s_bytes)
 }
 
+fn read_tensor_chunk_f32(InputTensorRef tref, int done_elems, int take, int elem_bytes) → tensor<f32, [STRIPS, STRIP_W]> ⇥ string {
+    let int file_off ← tref.data_base + tref.desc.start + done_elems * elem_bytes
+    mut list<b8> raw ← empty
+
+    do {
+        raw ← fs.read_range(tref.shard_path, file_off, take * elem_bytes)
+    }
+    catch err {
+        throw "quantize-safetensors: read_range failed for §"(tref.desc.name)
+    }
+
+    return decode_chunk_to_f32(raw, tref.desc.dtype)
+}
+
+fn scan_nvfp4_absmax(
+    InputTensorRef tref,
+    int total_elems,
+    int elem_bytes,
+    int chunk_cap,
+    bool cache_chunks,
+    mut tensor<f32, [STRIPS]> row_amax,
+    mut list<tensor<f32, [STRIPS, STRIP_W]>> cached_f32,
+    mut list<int> cached_takes
+) → f32 ⇥ string {
+    mut int scan_done ← 0
+    mut f32 amax ← 0.0 ∷ f32
+
+    for ∞ while scan_done ≺ total_elems {
+        let int rem ← total_elems - scan_done
+        let int take ← when rem ≺ chunk_cap then rem else chunk_cap
+        let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← read_tensor_chunk_f32(tref, scan_done, take, elem_bytes)
+        let f32 cmax ← chunk_absmax_f32(w_f32, take, mut row_amax)
+
+        if cmax ≻ amax then amax ← cmax
+
+        if cache_chunks {
+            cached_f32.append(w_f32)
+            cached_takes.append(take)
+        }
+
+        scan_done ← scan_done + take
+    }
+
+    return amax
+}
+
 fn quantize_tensor_fp4<size ScaleWordsC>(InputTensorRef tref, bool is_nvfp4, i32 group_size) → QuantizedChunkResult ⇥ string {
     let int total_elems ← tref.desc.shape[0] * tref.desc.shape[1]
     let int elem_bytes ← when tref.desc.dtype ≡ "F32" then 4 else 2
     let int chunk_cap ← CHUNK_ELEMS ↦ int
+    let bool cache_chunks ← is_nvfp4 and total_elems ≼ NVFP4_MAX_CACHE_CHUNKS * chunk_cap
     mut f32 global_scale ← 1.0 ∷ f32
 
     mut tensor<u32, [STRIPS, ScaleWordsC]> scale_words ← tu32[STRIPS, ScaleWordsC] {}
@@ -639,32 +809,7 @@ fn quantize_tensor_fp4<size ScaleWordsC>(InputTensorRef tref, bool is_nvfp4, i32
     mut list<int> cached_takes ← empty
 
     if is_nvfp4 {
-        mut int scan_done ← 0
-        mut f32 amax ← 0.0 ∷ f32
-
-        for ∞ while scan_done ≺ total_elems {
-            let int rem ← total_elems - scan_done
-            let int take ← when rem ≺ chunk_cap then rem else chunk_cap
-            let int file_off ← tref.data_base + tref.desc.start + scan_done * elem_bytes
-            mut list<b8> raw ← empty
-
-            do {
-                raw ← fs.read_range(tref.shard_path, file_off, take * elem_bytes)
-            }
-            catch err {
-                throw "quantize-safetensors: read_range failed for §"(tref.desc.name)
-            }
-
-            let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_chunk_to_f32(raw, tref.desc.dtype)
-            let f32 cmax ← chunk_absmax_f32(w_f32, take, mut row_amax)
-
-            if cmax ≻ amax then amax ← cmax
-
-            cached_f32.append(w_f32)
-            cached_takes.append(take)
-            scan_done ← scan_done + take
-        }
-
+        let f32 amax ← scan_nvfp4_absmax(tref, total_elems, elem_bytes, chunk_cap, cache_chunks, mut row_amax, mut cached_f32, mut cached_takes)
         global_scale ← quant.nvfp4_global_scale_for_absmax(amax)
     }
 
@@ -674,7 +819,7 @@ fn quantize_tensor_fp4<size ScaleWordsC>(InputTensorRef tref, bool is_nvfp4, i32
     mut f64 sum_sr ← 0.0
     mut f64 max_e ← 0.0
 
-    if is_nvfp4 {
+    if cache_chunks {
         for exclusive cached_f32.length() let ci {
             quantize_chunk_fp4_f32<size ScaleWordsC>(
                 cached_f32[ci],
@@ -702,21 +847,11 @@ fn quantize_tensor_fp4<size ScaleWordsC>(InputTensorRef tref, bool is_nvfp4, i32
         for ∞ while done ≺ total_elems {
             let int rem ← total_elems - done
             let int take ← when rem ≺ chunk_cap then rem else chunk_cap
-            let int file_off ← tref.data_base + tref.desc.start + done * elem_bytes
-            mut list<b8> raw ← empty
-
-            do {
-                raw ← fs.read_range(tref.shard_path, file_off, take * elem_bytes)
-            }
-            catch err {
-                throw "quantize-safetensors: read_range failed for §"(tref.desc.name)
-            }
-
-            let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_chunk_to_f32(raw, tref.desc.dtype)
+            let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← read_tensor_chunk_f32(tref, done, take, elem_bytes)
             quantize_chunk_fp4_f32<size ScaleWordsC>(
                 w_f32,
                 take,
-                false,
+                is_nvfp4,
                 global_scale,
                 group_size,
                 mut scale_words,
@@ -1063,18 +1198,10 @@ fn run_convert(CliArgs cli) → void ⇥ string {
     }
 
     let quant.QuantPolicy policy ← quant.QuantPolicy { quantize_embeddings = cli.quantize_embeddings, quantize_lm_head = cli.quantize_lm_head, min_elements = 1024 }
-    let list<string> shard_paths ← discover_input_shards(cli.input_dir)
+    let InputSource input_src ← discover_input_source(cli.input_dir)
     validate_output_directory(cli.input_dir, cli.output_dir)
 
-    mut list<InputTensorRef> all_refs ← empty
-
-    for from shard_paths let sp {
-        let list<InputTensorRef> refs ← inspect_input_shard(sp)
-
-        for from refs let r {
-            all_refs.append(r)
-        }
-    }
+    let list<InputTensorRef> all_refs ← load_input_tensors(cli.input_dir, input_src)
 
     mut list<stw.TensorPlanSpec> all_specs ← empty
     mut list<PlannedOutputEntry> planned_entries ← empty

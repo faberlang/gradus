@@ -709,6 +709,38 @@ fn bind_exl3_row_slab(td.TensorDirectory dir, bundle.MemberRole role, string mod
     return LinearWeight { kind = variant LinearWeightKind.Exl3RowSlab, out_features = spec.out_features, in_features = spec.in_features, bits = spec.bits, group_size = bits ≡ 3 ✓ 32 ✗ 16, packed_cols = w_flat, group_cols = 0, has_bias = has_bias, has_suh = true, has_svh = true, has_scale = has_scale }
 }
 
+fn is_mxfp4_candidate(td.DirectoryEntry weight, td.DirectoryEntry scales, QuantConfigHint hint) → bool ⇥ LinearWeightError {
+    if weight.raw_dtype ≢ "U8" and weight.raw_dtype ≢ "U32" {
+        return false
+    }
+    if scales.raw_dtype ≢ "U8" or scales.shape.length() ≢ 2 {
+        return false
+    }
+    let int raw_out ← weight.shape.get(0) coalesce 0
+    let int out_features ← apply_row_prefix_view(raw_out, weight.view)
+    let int packed_cols ← weight.shape.get(1) coalesce 0
+    let int s_rows ← scales.shape.get(0) coalesce 0
+    let int scale_cols ← scales.shape.get(1) coalesce 0
+    if (s_rows ≢ raw_out and s_rows ≢ out_features) or scale_cols ≺ 1 {
+        return false
+    }
+    let int fp4_in ← when weight.raw_dtype ≡ "U8" then packed_cols * 2 else packed_cols * 8
+    if fp4_in % scale_cols ≢ 0 or fp4_in / scale_cols ≢ 32 {
+        return false
+    }
+    let string hint_mode ← hint.mode coalesce ""
+    if hint_mode ≡ "mxfp4" {
+        return true
+    }
+    if hint.mode ≡ null {
+        let int hint_bits ← hint.bits coalesce 0
+        if hint_bits ≡ 4 and (hint.group_size ≡ null or (hint.group_size coalesce 0) ≡ 32) {
+            return true
+        }
+    }
+    return false
+}
+
 @ public
 fn bind_with_config(td.TensorDirectory dir, bundle.MemberRole role, string module_prefix, QuantConfigHint hint) → LinearWeight ⇥ LinearWeightError {
     let bool has_bias ← td.has_tensor(dir, role, "§.bias"(module_prefix))
@@ -745,11 +777,8 @@ fn bind_with_config(td.TensorDirectory dir, bundle.MemberRole role, string modul
         return bind_group_affine(weight, maybe_scales, maybe_biases, has_bias, hint)
     }
 
-    # 2b. BlockFp4 (MXFP4): U8/U32 .weight + U8 .scales when config hint identifies MXFP4
-    let string hint_mode ← hint.mode coalesce ""
-    let int hint_bits ← hint.bits coalesce 0
-    let bool is_mxfp4_hint ← (hint_mode ≡ "mxfp4") or (hint_bits ≡ 4 and hint_mode ≢ "affine" and hint_mode ≢ "nvfp4")
-    if is_mxfp4_hint and (weight.raw_dtype ≡ "U8" or weight.raw_dtype ≡ "U32") and maybe_scales ⊨ td.DirectoryEntry {
+    # 2b. BlockFp4 (MXFP4): U8/U32 .weight + rank-2 U8 .scales with 32-group geometry and MXFP4 hint
+    if maybe_scales ⊨ td.DirectoryEntry and is_mxfp4_candidate(weight, maybe_scales, hint) {
         return bind_block_fp4(weight, maybe_scales, has_bias, hint)
     }
 
@@ -868,13 +897,40 @@ fn to_exl3_spec(LinearWeight lw, int k_parts coalesce 0) → exl3.Exl3Spec ⇥ L
 fn validate_exl3_dispatch_geometry(int out_features, int in_features, int bits, exl3.Exl3Layout layout, int w_flat, int part_b, int k_parts) → void ⇥ LinearWeightError {
     let exl3.Exl3Spec spec ← exl3.validate_spec(out_features, in_features, bits, exl3.CODEBOOK_MUL1, layout, k_parts)
     let int kp ← spec.k_parts
+    mut bool is_row_slab ← false
+
+    match layout {
+        case exl3.Exl3Layout.RowTrellisSlab {
+            is_row_slab ← true
+        }
+        default {}
+    }
+
+    let int min_in ← when is_row_slab and bits ≡ 3 then 32 else 16
+    let int min_out ← when is_row_slab then 32 else 16
+
+    require in_features ∈ min_in … 131072 throw variant BadShape { message = "EXL3 dispatch in_features § out of kernel bounds"(in_features ↦ string) }
+
+    require out_features ∈ min_out … 2097152 throw variant BadShape { message = "EXL3 dispatch out_features § out of kernel bounds"(out_features ↦ string) }
+
+    require part_b ∈ 32 … 67108864 throw variant BadShape { message = "EXL3 dispatch partials length § out of kernel bounds"(part_b ↦ string) }
+
+    require w_flat ∈ 16 … 2147483647 throw variant BadShape { message = "EXL3 dispatch slab word count § out of kernel bounds"(w_flat ↦ string) }
+
     let int want_w ← exl3.slab_word_count(out_features, in_features, bits)
 
     require w_flat ≡ want_w throw variant BadShape { message = "EXL3 slab word count mismatch: got §, expected §"(w_flat ↦ string, want_w ↦ string) }
 
-    let int min_b ← (out_features + 31) / 32 * kp * 32
+    if is_row_slab {
+        let int want_b ← out_features * kp
 
-    require part_b ≽ min_b and part_b % (kp * 32) ≡ 0 throw variant BadShape { message = "EXL3 partials length § invalid for Out=§ k_parts=§"(part_b ↦ string, out_features ↦ string, kp ↦ string) }
+        require part_b ≡ want_b throw variant BadShape { message = "EXL3 row-slab partials length § must equal Out*k_parts (§)"(part_b ↦ string, want_b ↦ string) }
+    }
+    else {
+        let int min_b ← (out_features + 31) / 32 * kp * 32
+
+        require part_b ≽ min_b and part_b % (kp * 32) ≡ 0 throw variant BadShape { message = "EXL3 partials length § invalid for Out=§ k_parts=§"(part_b ↦ string, out_features ↦ string, kp ↦ string) }
+    }
 }
 
 fn apply_exl3_fwht_pre<size N>(bool has_suh, tensor<f32, [N]> x, tensor<f32, [N]> suh, mut tensor<f32, [N]> tmp, mut tensor<f32, [N]> out) → void ⇥ LinearWeightError {
@@ -4128,12 +4184,21 @@ test "LinearWeight honors RowPrefix, overrides stale config hints, and binds nat
         assert l_fp8_u32.block_cols ≡ 32
         assert l_fp8_u32.scales_dtype ≡ "U8"
 
+        # Stale bits-only 4-bit hint must not divert BlockFp8 U32+U8 (block_cols=32 -> fp4_in/scale_cols=64) or U8+F32 into BlockFp4
+        let lw.QuantConfigHint bits4_only ← lw.QuantConfigHint { mode = null, bits = 4, group_size = null }
+        let lw.LinearWeight l_fp8_u32_stale ← lw.bind_with_config(maybe_dir, variant bundle.MemberRole.Backbone, "model.layers.0.self_attn.v_proj", bits4_only)
+        assert l_fp8_u32_stale.kind ≡ variant lw.LinearWeightKind.BlockFp8U32
+
         # 2D F8_E4M3 with F32 block scales [9, 9] -> (64, 64)
         let lw.LinearWeight l_fp8_f32 ← lw.bind(maybe_dir, variant bundle.MemberRole.Backbone, "model.layers.0.self_attn.o_proj")
         assert l_fp8_f32.kind ≡ variant lw.LinearWeightKind.BlockFp8U8
         assert l_fp8_f32.block_rows ≡ 64
         assert l_fp8_f32.block_cols ≡ 64
         assert l_fp8_f32.scales_dtype ≡ "F32"
+
+        # Also verify packed U8 weight + F32 scales stays BlockFp8 under a bits-only 4-bit hint
+        let lw.LinearWeight l_fp8_f32_stale ← lw.bind_with_config(maybe_dir, variant bundle.MemberRole.Backbone, "model.layers.0.self_attn.o_proj", bits4_only)
+        assert l_fp8_f32_stale.kind ≡ variant lw.LinearWeightKind.BlockFp8U8
 
         # Unscaled F8_E4M3
         let lw.LinearWeight l_fp8_unscaled ← lw.bind(maybe_dir, variant bundle.MemberRole.Backbone, "model.layers.1.self_attn.q_proj")
@@ -4391,6 +4456,53 @@ test "LinearWeight full-batch Dense F32 matmul holds at the measured 16x512 by 3
                 expect ← 256.0
             }
             assert close(ty[[b, o]], expect)
+        }
+    }
+}
+
+test "LinearWeight MXFP4 routing requires U8 scales and 32-group geometry without diverting BlockFp8" {
+    let artifact.ContentIdentity bb_id ← id_with("f", 16384)
+    let bundle.ModelBundle b ← mk_unindexed([bb_id])
+    let capsule.SafetensorsManifest m ← st_manifest(16384, 8192, [
+        st_desc("layers.0.fp8_u8_f32.weight", "U8", [64, 128], 0, 8192, 8192),
+        st_desc("layers.0.fp8_u8_f32.scales", "F32", [4, 4], 0, 64, 16),
+        st_desc("layers.0.fp8_u32_f32.weight", "U32", [64, 32], 0, 8192, 2048),
+        st_desc("layers.0.fp8_u32_f32.scales", "F32", [64, 4], 0, 1024, 256),
+        st_desc("layers.0.mxfp4_u32.weight", "U32", [64, 16], 0, 4096, 1024),
+        st_desc("layers.0.mxfp4_u32.scales", "U8", [64, 4], 0, 256, 256),
+        st_desc("layers.0.mxfp4_u8.weight", "U8", [64, 64], 0, 4096, 4096),
+        st_desc("layers.0.mxfp4_u8.scales", "U8", [64, 4], 0, 256, 256)
+    ])
+    let td.TensorDirectory ∪ none maybe_dir ← build_dir_with_views(b, m, [])
+    assert maybe_dir ⊨ td.TensorDirectory
+    if maybe_dir ⊨ td.TensorDirectory {
+        do {
+            let lw.QuantConfigHint bits4_hint ← lw.QuantConfigHint { mode = null, bits = 4, group_size = null }
+            let lw.QuantConfigHint mxfp4_hint ← lw.QuantConfigHint { mode = "mxfp4", bits = 4, group_size = 32 }
+
+            # BlockFp8 with F32 scales must stay BlockFp8 even under stale 4-bit or mxfp4 hints
+            let lw.LinearWeight a ← lw.bind_with_config(maybe_dir, variant bundle.MemberRole.Backbone, "layers.0.fp8_u8_f32", bits4_hint)
+            assert a.kind ≡ variant lw.LinearWeightKind.BlockFp8U8
+            assert a.scales_dtype ≡ "F32"
+
+            let lw.LinearWeight c ← lw.bind_with_config(maybe_dir, variant bundle.MemberRole.Backbone, "layers.0.fp8_u32_f32", bits4_hint)
+            assert c.kind ≡ variant lw.LinearWeightKind.BlockFp8U32
+            assert c.scales_dtype ≡ "F32"
+
+            let lw.LinearWeight d ← lw.bind_with_config(maybe_dir, variant bundle.MemberRole.Backbone, "layers.0.fp8_u32_f32", mxfp4_hint)
+            assert d.kind ≡ variant lw.LinearWeightKind.BlockFp8U32
+
+            # Valid MXFP4 U32 and U8 weights bind as BlockFp4 under explicit mxfp4 or bits=4+null mode hint
+            let lw.LinearWeight mx32 ← lw.bind_with_config(maybe_dir, variant bundle.MemberRole.Backbone, "layers.0.mxfp4_u32", mxfp4_hint)
+            assert mx32.kind ≡ variant lw.LinearWeightKind.BlockFp4U32
+            assert mx32.in_features ≡ 128 and mx32.group_size ≡ 32
+
+            let lw.LinearWeight mx8 ← lw.bind_with_config(maybe_dir, variant bundle.MemberRole.Backbone, "layers.0.mxfp4_u8", bits4_hint)
+            assert mx8.kind ≡ variant lw.LinearWeightKind.BlockFp4U8
+            assert mx8.in_features ≡ 128 and mx8.group_size ≡ 32
+        }
+        catch err {
+            assert false
         }
     }
 }
