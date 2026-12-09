@@ -170,7 +170,7 @@ mir-swarm rungs, not grow workarounds.
 ./scripta/check-compile                       # parallel by default (-j N to override)
 ./scripta/check-tests-spot
 ./scripta/test src/model/dequant.fab          # file-scoped, parallel by default (-j N / --threads N)
-./scripta/test src/quant/exl3.fab "fwht32"    # file + filter
+./scripta/test src/quant/exl3.fab "FWHT128"   # file + filter
 ./scripta/test --changed                      # all changed src/**/*.fab files
 ```
 
