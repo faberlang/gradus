@@ -3,23 +3,99 @@ set -euo pipefail
 # Fast PR/push spot-check runner for Gradus package tests.
 # Full `faber test .` runs on the nightly schedule (and workflow_dispatch full=true);
 # PRs and pushes run a curated cross-subsystem smoke set plus up to 2 tests per
-# modified `src/**/*.fab` file so CI completes in ~1 minute instead of ~15 minutes.
+# modified `src/**/*.fab` file under strict timeouts (<60s per test, <180s suite).
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-LIBRARY_HOME="${LIBRARY_HOME:-$(cd "$ROOT/.." && pwd)}"
-FABER_BIN="${FABER_BIN:-$(cd "$ROOT/.." && pwd)/radix/target/debug/faber}"
 
+resolve_faber() {
+    if [[ -n "${FABER_BIN:-}" ]]; then
+        printf '%s\n' "$FABER_BIN"
+        return 0
+    fi
+    local candidate
+    for candidate in \
+        "${HOME:-}/.faber/bin/faber" \
+        "$(command -v faber 2>/dev/null || true)" \
+        "$(cd "$ROOT/.." && pwd)/radix/target/release/faber" \
+        "$(cd "$ROOT/.." && pwd)/radix/target/debug/faber"
+    do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    echo "check-tests-spot: faber binary not found (set FABER_BIN)" >&2
+    exit 1
+}
+
+FABER_BIN="$(resolve_faber)"
 if [[ ! -x "$FABER_BIN" ]]; then
     echo "check-tests-spot: faber binary not found: $FABER_BIN (set FABER_BIN)" >&2
     exit 1
 fi
 
-python3 - "$FABER_BIN" "$LIBRARY_HOME" "$ROOT" "${SPOT_BASE_REF:-origin/main}" <<'PY'
+STUB_HOME=""
+cleanup() {
+    if [[ -n "$STUB_HOME" && -d "$STUB_HOME" ]]; then
+        rm -rf "$STUB_HOME"
+    fi
+}
+trap cleanup EXIT
+
+if [[ -n "${LIBRARY_HOME:-}" ]]; then
+    RESOLVED_HOME="$LIBRARY_HOME"
+elif [[ -d "$ROOT/../gradus" && "$(cd "$ROOT/../gradus" && pwd -P)" == "$(pwd -P)" ]]; then
+    RESOLVED_HOME="$(cd "$ROOT/.." && pwd)"
+else
+    STUB_HOME="$(mktemp -d "${TMPDIR:-/tmp}/gradus-spot-libhome.XXXXXX")"
+    ln -s "$ROOT" "$STUB_HOME/gradus"
+    RESOLVED_HOME="$STUB_HOME"
+fi
+
+python3 -u - "$FABER_BIN" "$RESOLVED_HOME" "$ROOT" "${SPOT_BASE_REF:-origin/main}" "${SPOT_TEST_TIMEOUT:-45}" "${SPOT_SUITE_TIMEOUT:-165}" <<'PY'
+import os
 import re
+import signal
 import subprocess
 import sys
+import time
 
 faber, library_home, root, base_ref = sys.argv[1:5]
+test_timeout = int(sys.argv[5])
+suite_timeout = int(sys.argv[6])
+
+if not (1 <= test_timeout <= 59):
+    print(f"ERROR: SPOT_TEST_TIMEOUT must be 1..59s (<60s limit), got {test_timeout}", file=sys.stderr)
+    sys.exit(2)
+if not (1 <= suite_timeout <= 179):
+    print(f"ERROR: SPOT_SUITE_TIMEOUT must be 1..179s (<180s limit), got {suite_timeout}", file=sys.stderr)
+    sys.exit(2)
+
+
+def run_bounded(cmd: list[str], timeout_s: float) -> tuple[int, float, str, str, bool]:
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=max(1.0, timeout_s))
+        return proc.returncode, time.monotonic() - t0, out, err, False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        return 124, time.monotonic() - t0, out, err, True
+
+
+suite_t0 = time.monotonic()
+suite_deadline = suite_t0 + suite_timeout
 
 # Curated core spot checks across Gradus subsystems (must stay fast and unblocked).
 CORE_SPOT_FILTERS = [
@@ -35,20 +111,21 @@ CORE_SPOT_FILTERS = [
     "DSpark fuse_weight softmax mix and dflare_norm",
 ]
 
-list_proc = subprocess.run(
+list_rc, list_dt, list_out, list_err, list_to = run_bounded(
     [faber, "test", "--list", "--library-home", library_home, "."],
-    cwd=root,
-    capture_output=True,
-    text=True,
+    min(30.0, suite_deadline - time.monotonic()),
 )
-if list_proc.returncode != 0:
-    sys.stderr.write(list_proc.stdout)
-    sys.stderr.write(list_proc.stderr)
-    sys.exit(list_proc.returncode)
+if list_to:
+    print(f"ERROR: `faber test --list` timed out after {list_dt:.1f}s", file=sys.stderr)
+    sys.exit(124)
+if list_rc != 0:
+    sys.stderr.write(list_out)
+    sys.stderr.write(list_err)
+    sys.exit(list_rc)
 
 by_file: dict[str, list[str]] = {}
 all_titles: set[str] = set()
-for line in list_proc.stdout.splitlines():
+for line in list_out.splitlines():
     if "::test::" not in line:
         continue
     left, title = line.strip().split("::test::", 1)
@@ -96,8 +173,8 @@ for candidate in (base_ref, "origin/main", "HEAD~1"):
 
 extra = 0
 skipped_full_scale = 0
-# Full-model-dimension parity tests are nightly-scale work (docs/quant-testing.md):
-# never spend the per-change spot budget on them, even when their file changed.
+# Guard against full-model-dimension parity tests re-entering src/ tests
+# (docs/quant-testing.md: full-scale parity belongs in exempla drivers).
 FULL_SCALE_TITLE_MARKERS = ("2048x2048", "8192x2048", "2048x8192", "49152x2048")
 for rel in diff_files:
     if not (rel.startswith("src/") and rel.endswith(".fab")):
@@ -117,40 +194,67 @@ for rel in diff_files:
     if extra >= 16:
         break
 
-print(f"check-tests-spot: running {len(filters)} spot-check filters ({len(CORE_SPOT_FILTERS)} core + {extra} changed-file, {skipped_full_scale} full-scale skipped)")
-cmd = [faber, "test", "--library-home", library_home]
+remaining = suite_deadline - time.monotonic()
+print(
+    f"check-tests-spot: running {len(filters)} spot-check filters "
+    f"({len(CORE_SPOT_FILTERS)} core + {extra} changed-file, {skipped_full_scale} full-scale skipped; "
+    f"per-test<={test_timeout}s, suite<={suite_timeout}s)",
+    flush=True,
+)
+cmd = [
+    faber,
+    "test",
+    "--library-home",
+    library_home,
+    "--exact",
+    "--test-timeout",
+    str(test_timeout),
+]
 for f in filters:
     cmd += ["--filter", f]
 cmd.append(".")
 
-proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-sys.stdout.write(proc.stdout)
-sys.stderr.write(proc.stderr)
+rc, dt, out, err, timed_out = run_bounded(cmd, remaining)
+sys.stdout.write(out)
+sys.stderr.write(err)
+sys.stdout.flush()
+sys.stderr.flush()
 
-combined = proc.stdout + "\n" + proc.stderr
+if timed_out:
+    print(
+        f"ERROR: check-tests-spot exceeded suite budget ({suite_timeout}s; killed after {dt:.1f}s)",
+        file=sys.stderr,
+    )
+    sys.exit(124)
+
+combined = out + "\n" + err
 matches = re.findall(
     r"^test result:\s+\S+\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) blocked;\s+(\d+) skipped",
     combined,
     re.MULTILINE,
 )
 if not matches:
-    print(f"ERROR: no test result summary found (faber exit {proc.returncode})", file=sys.stderr)
-    sys.exit(proc.returncode or 1)
+    print(f"ERROR: no test result summary found (faber exit {rc})", file=sys.stderr)
+    sys.exit(rc or 1)
 
 passed, failed, blocked, skipped = map(int, matches[-1])
-print(f"Spot summary: {passed} passed, {failed} failed, {blocked} blocked, {skipped} skipped")
+total_wall = time.monotonic() - suite_t0
+print(
+    f"Spot summary ({total_wall:.1f}s): {passed} passed, {failed} failed, {blocked} blocked, {skipped} skipped",
+    flush=True,
+)
 
 # Slow-test ratchet (docs/quant-testing.md): report, never fail, so a test that
-# creeps past the dev budget gets shrunk or moved to the nightly tier on purpose.
+# creeps past the dev budget gets shrunk on purpose.
 slow_tests: list[tuple[int, str]] = []
 for line in combined.splitlines():
     m = re.match(r"^ok\s+.*?::test::(.+?)\s+\((\d+)\s+ms\)\s*$", line)
     if m and int(m.group(2)) > 10000:
         slow_tests.append((int(m.group(2)), m.group(1)))
 if slow_tests:
-    print("Slow spot tests (>10s; shrink or move to nightly tier):")
+    print("Slow spot tests (>10s; refactor to stay under budget):", flush=True)
     for ms, title in sorted(slow_tests, reverse=True):
-        print(f"  {ms} ms  {title}")
+        print(f"  {ms} ms  {title}", flush=True)
 if failed > 0 or blocked > 0 or passed == 0:
     sys.exit(1)
 
