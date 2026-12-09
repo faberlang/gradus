@@ -168,11 +168,25 @@ mir-swarm rungs, not grow workarounds.
 ```bash
 ./scripta/check-source
 ./scripta/check-compile
+./scripta/check-tests-spot
+./scripta/test src/model/dequant.fab          # file-scoped, bounded (<45s/test, <165s/suite)
+./scripta/test src/quant/exl3.fab "fwht32"    # file + filter
+./scripta/test --changed                      # all changed src/**/*.fab files
 ```
 
-Quantization tests are tiered (dev smoke / spot / nightly full) with size
-and memory budgets — see [`docs/quant-testing.md`](docs/quant-testing.md)
-before running whole files or full-model-dimension tests locally.
+- **Tight timeout law (mandatory):** Never run unbounded test or verification
+  commands. Individual tests must finish in `< 60s` (`--test-timeout 45`
+  default) and any suite/verification pass in `< 180s` (`165s` default). If a
+  test cannot finish in that budget without swapping, refactor the test so it
+  can.
+- **Do not run bare `faber test src/foo.fab`:** inside a package with
+  `faber.toml`, passing a `.fab` path ignores the file filter and runs all
+  1,600+ tests silently until completion. Use `./scripta/test <file>` (which
+  scopes via `faber test --list` + `--exact`, streams batch progress, and
+  enforces process-group timeouts), or pass explicit `--exact --filter` plus
+  `--test-timeout 45`.
+- Quantization and model-state tests are tiered with size, timeout, and memory
+  budgets — see [`docs/quant-testing.md`](docs/quant-testing.md).
 
 `faber test` runs the co-located `+++ faber test` cases on the CPU device
 route (the package manifest pins `[device] device = "cpu"`: kernel cases

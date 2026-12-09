@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Bounded, file-scoped Gradus test runner with live progress and hard timeouts.
+
+Why this exists:
+  `faber test src/foo.fab` inside a package resolves `faber.toml` and runs EVERY
+  test in the package silently until completion. This runner resolves exact test
+  titles via `faber test --list`, executes in bounded batches with live progress,
+  and enforces strict timeouts:
+    - per-test timeout:  < 60s  (default 45s)
+    - suite pass budget: < 180s (default 165s)
+
+Examples:
+  ./scripta/test src/model/dequant.fab
+  ./scripta/test src/quant/exl3.fab "fwht32"
+  ./scripta/test src/quant/
+  ./scripta/test --changed
+  ./scripta/test --spot
+  ./scripta/test --filter "UE8M0"
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MAX_TEST_TIMEOUT_S = 59
+DEFAULT_TEST_TIMEOUT_S = 45
+MAX_SUITE_TIMEOUT_S = 179
+DEFAULT_SUITE_TIMEOUT_S = 165
+LIST_TIMEOUT_S = 30
+SLOW_TEST_MS = 10_000
+DEFAULT_BATCH_SIZE = 40
+
+RESULT_SUMMARY_RE = re.compile(
+    r"^test result:\s+\S+\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) blocked;\s+(\d+) skipped",
+    re.MULTILINE,
+)
+CASE_LINE_RE = re.compile(
+    r"^(ok|FAIL|BLOCKED|TIMEOUT|SKIP)\s+.*?/(src/[^:]+)::test::(.+?)(?:\s+\((\d+)\s+ms\))?\s*$"
+)
+
+
+def resolve_faber() -> str:
+    env_bin = os.environ.get("FABER_BIN", "").strip()
+    if env_bin:
+        if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+            return env_bin
+        sys.exit(f"scripta/test: FABER_BIN is not executable: {env_bin}")
+
+    home = Path.home()
+    candidates = [
+        home / ".faber" / "bin" / "faber",
+        ROOT.parent / "radix" / "target" / "release" / "faber",
+        ROOT.parent / "faber" / "target" / "release" / "faber",
+        ROOT.parent / "radix" / "target" / "debug" / "faber",
+        ROOT.parent / "faber" / "target" / "debug" / "faber",
+    ]
+    which_faber = shutil.which("faber")
+    if which_faber:
+        candidates.insert(1, Path(which_faber))
+
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+
+    sys.exit("scripta/test: no executable faber binary found (set FABER_BIN)")
+
+
+def resolve_library_home() -> tuple[str, tempfile.TemporaryDirectory[str] | None]:
+    env_home = os.environ.get("LIBRARY_HOME", "").strip()
+    if env_home:
+        return env_home, None
+
+    sibling = ROOT.parent / "gradus"
+    try:
+        if sibling.exists() and sibling.resolve() == ROOT.resolve():
+            return str(ROOT.parent), None
+    except OSError:
+        pass
+
+    stub = tempfile.TemporaryDirectory(prefix="gradus-libhome-")
+    os.symlink(str(ROOT), os.path.join(stub.name, "gradus"))
+    return stub.name, stub
+
+
+def run_bounded(
+    cmd: list[str],
+    cwd: Path,
+    timeout_s: float,
+    env: dict[str, str] | None = None,
+) -> tuple[int, float, str, str, bool]:
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=max(1.0, timeout_s))
+        return proc.returncode, time.monotonic() - t0, out, err, False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        return 124, time.monotonic() - t0, out, err, True
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise
+
+
+def list_all_tests(faber: str, library_home: str) -> list[tuple[str, str]]:
+    rc, dt, out, err, timed_out = run_bounded(
+        [faber, "test", "--list", "--library-home", library_home, "."],
+        ROOT,
+        LIST_TIMEOUT_S,
+    )
+    if timed_out:
+        sys.exit(f"scripta/test: `faber test --list` timed out after {dt:.1f}s")
+    if rc != 0:
+        combined = out + ("\n" + err if err else "")
+        err_blocks = re.findall(r"(?ms)^error(?:\[[^\]]+\])?:?.*?(?=\n(?:warning|error|$)|\Z)", combined)
+        if err_blocks:
+            sys.stderr.write("\n\n".join(err_blocks[:20]) + "\n")
+        else:
+            sys.stderr.write(combined[-4000:])
+        sys.exit(rc)
+
+    entries: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        if "::test::" not in line:
+            continue
+        left, title = line.strip().split("::test::", 1)
+        idx = left.find("/src/")
+        rel = left[idx + 1 :] if idx != -1 else left
+        entries.append((rel, title))
+    return entries
+
+
+def changed_src_files(base_ref: str) -> list[str]:
+    files: set[str] = set()
+    for candidate in (base_ref, "origin/main", "HEAD~1"):
+        if not candidate:
+            continue
+        rev = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{candidate}^{{commit}}"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        if rev.returncode != 0:
+            continue
+        diff = subprocess.run(
+            ["git", "diff", "--name-only", f"{candidate}...HEAD"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        if diff.returncode == 0:
+            for line in diff.stdout.splitlines():
+                rel = line.strip()
+                if rel.startswith("src/") and rel.endswith(".fab"):
+                    files.add(rel)
+            break
+
+    # Include unstaged and staged working-tree edits as well.
+    wt = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if wt.returncode == 0:
+        for line in wt.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].strip()
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1].strip()
+            if rel.startswith("src/") and rel.endswith(".fab"):
+                files.add(rel)
+    return sorted(files)
+
+
+def normalize_target_path(raw: str) -> str | None:
+    p = Path(raw)
+    if p.is_absolute():
+        try:
+            p = p.resolve().relative_to(ROOT.resolve())
+        except ValueError:
+            return None
+    rel = p.as_posix().lstrip("./")
+    if (ROOT / rel).exists():
+        return rel
+    return None
+
+
+def select_entries(
+    all_entries: list[tuple[str, str]],
+    path_targets: list[str],
+    filters: list[str],
+    exact: bool,
+) -> list[tuple[str, str]]:
+    selected = all_entries
+    if path_targets:
+        filtered: list[tuple[str, str]] = []
+        for rel, title in selected:
+            for target in path_targets:
+                t_norm = target.rstrip("/")
+                if rel == t_norm or rel.startswith(t_norm + "/"):
+                    filtered.append((rel, title))
+                    break
+        selected = filtered
+
+    if filters:
+        filtered = []
+        for rel, title in selected:
+            if exact:
+                if any(title == f for f in filters):
+                    filtered.append((rel, title))
+            else:
+                if any(f in title for f in filters):
+                    filtered.append((rel, title))
+        selected = filtered
+
+    return selected
+
+
+def build_batches(
+    entries: list[tuple[str, str]], batch_size: int
+) -> list[list[tuple[str, str]]]:
+    by_file: dict[str, list[tuple[str, str]]] = {}
+    for rel, title in entries:
+        by_file.setdefault(rel, []).append((rel, title))
+
+    batches: list[list[tuple[str, str]]] = []
+    cur: list[tuple[str, str]] = []
+    for rel in sorted(by_file):
+        items = by_file[rel]
+        if len(items) > batch_size:
+            if cur:
+                batches.append(cur)
+                cur = []
+            for i in range(0, len(items), batch_size):
+                batches.append(items[i : i + batch_size])
+            continue
+        if cur and len(cur) + len(items) > batch_size:
+            batches.append(cur)
+            cur = []
+        cur.extend(items)
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Bounded, file-scoped Gradus test runner (<60s/test, <180s/suite)."
+    )
+    ap.add_argument(
+        "targets",
+        nargs="*",
+        help="File/directory paths under src/ and/or substring title filters",
+    )
+    ap.add_argument(
+        "-f",
+        "--filter",
+        dest="filters",
+        action="append",
+        default=[],
+        help="Repeatable title filter (OR-combined)",
+    )
+    ap.add_argument(
+        "--exact",
+        action="store_true",
+        help="Match title filters exactly instead of by substring",
+    )
+    ap.add_argument(
+        "--changed",
+        action="store_true",
+        help="Run tests in src/**/*.fab files changed vs base ref or working tree",
+    )
+    ap.add_argument(
+        "--base-ref",
+        default=os.environ.get("SPOT_BASE_REF", "origin/main"),
+        help="Base git ref for --changed (default: origin/main)",
+    )
+    ap.add_argument(
+        "--spot",
+        action="store_true",
+        help="Run the PR spot check gate (./scripta/check-tests-spot)",
+    )
+    ap.add_argument(
+        "--list",
+        action="store_true",
+        help="List matched tests without executing them",
+    )
+    ap.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Stop on first failed, blocked, or timed-out batch",
+    )
+    ap.add_argument(
+        "--test-timeout",
+        type=int,
+        default=DEFAULT_TEST_TIMEOUT_S,
+        help=f"Per-test wall timeout in seconds (1..{MAX_TEST_TIMEOUT_S}, default {DEFAULT_TEST_TIMEOUT_S})",
+    )
+    ap.add_argument(
+        "--suite-timeout",
+        type=int,
+        default=DEFAULT_SUITE_TIMEOUT_S,
+        help=f"Total suite wall budget in seconds (1..{MAX_SUITE_TIMEOUT_S}, default {DEFAULT_SUITE_TIMEOUT_S})",
+    )
+    ap.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help=f"Max tests per live-progress batch (default {DEFAULT_BATCH_SIZE})",
+    )
+    ap.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print every passing test line, not just batch summaries and slow/failing cases",
+    )
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+
+    if not (1 <= args.test_timeout <= MAX_TEST_TIMEOUT_S):
+        print(
+            f"scripta/test: --test-timeout must be 1..{MAX_TEST_TIMEOUT_S}s (<60s limit), got {args.test_timeout}",
+            file=sys.stderr,
+        )
+        return 2
+    if not (1 <= args.suite_timeout <= MAX_SUITE_TIMEOUT_S):
+        print(
+            f"scripta/test: --suite-timeout must be 1..{MAX_SUITE_TIMEOUT_S}s (<180s limit), got {args.suite_timeout}",
+            file=sys.stderr,
+        )
+        return 2
+    if args.batch_size < 1:
+        print("scripta/test: --batch-size must be >= 1", file=sys.stderr)
+        return 2
+
+    if args.spot:
+        env = os.environ.copy()
+        env.setdefault("SPOT_TEST_TIMEOUT", str(args.test_timeout))
+        env.setdefault("SPOT_SUITE_TIMEOUT", str(args.suite_timeout))
+        return subprocess.call([str(ROOT / "scripta" / "check-tests-spot")], cwd=str(ROOT), env=env)
+
+    faber = resolve_faber()
+    library_home, stub_dir = resolve_library_home()
+    try:
+        suite_t0 = time.monotonic()
+        suite_deadline = suite_t0 + args.suite_timeout
+
+        path_targets: list[str] = []
+        filters = list(args.filters)
+        if args.changed:
+            changed = changed_src_files(args.base_ref)
+            if not changed:
+                print("scripta/test: no changed src/**/*.fab files found; nothing to run.", flush=True)
+                return 0
+            path_targets.extend(changed)
+
+        for raw in args.targets:
+            norm = normalize_target_path(raw)
+            if norm is not None:
+                path_targets.append(norm)
+            else:
+                filters.append(raw)
+
+        if not path_targets and not filters and not args.list:
+            print(
+                "scripta/test: specify a file/dir under src/, a --filter, --changed, or --spot.\n"
+                "  (Refusing an unscoped whole-package run without explicit target; use `src/` to batch all files within the <180s budget.)",
+                file=sys.stderr,
+            )
+            return 2
+
+        all_entries = list_all_tests(faber, library_home)
+        selected = select_entries(all_entries, path_targets, filters, args.exact)
+
+        if not selected:
+            print(
+                f"scripta/test: 0 tests matched (paths={path_targets or ['<any>']}, filters={filters or ['<any>']})",
+                file=sys.stderr,
+            )
+            return 1
+
+        if args.list:
+            for rel, title in selected:
+                print(f"{rel}::test::{title}")
+            print(f"# {len(selected)} test(s)", file=sys.stderr)
+            return 0
+
+        batches = build_batches(selected, args.batch_size)
+        print(
+            f"scripta/test: {len(selected)} test(s) across {len(batches)} batch(es) "
+            f"(per-test<={args.test_timeout}s, suite<={args.suite_timeout}s, faber={Path(faber).name})",
+            flush=True,
+        )
+
+        total_passed = 0
+        total_failed = 0
+        total_blocked = 0
+        total_skipped = 0
+        timed_out_batches = 0
+        slow_tests: list[tuple[int, str, str]] = []
+        had_error = False
+
+        for idx, batch in enumerate(batches, start=1):
+            remaining = suite_deadline - time.monotonic()
+            if remaining <= 2.0:
+                print(
+                    f"scripta/test: SUITE TIMEOUT ({args.suite_timeout}s budget exhausted before batch {idx}/{len(batches)})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 124
+
+            files_in_batch = sorted({rel for rel, _ in batch})
+            label = (
+                files_in_batch[0]
+                if len(files_in_batch) == 1
+                else f"{files_in_batch[0]}..{files_in_batch[-1]} ({len(files_in_batch)} files)"
+            )
+
+            # Cap each batch tightly so a silent hang aborts promptly within the suite budget.
+            batch_cap = min(remaining, max(args.test_timeout + 20.0, len(batch) * 15.0 + 20.0))
+
+            cmd = [
+                faber,
+                "test",
+                "--library-home",
+                library_home,
+                "--exact",
+                "--test-timeout",
+                str(args.test_timeout),
+            ]
+            if args.fail_fast:
+                cmd.append("--fail-fast")
+            for title in dict.fromkeys(t for _, t in batch):
+                cmd += ["--filter", title]
+            cmd.append(".")
+
+            rc, dt, out, err, timed_out = run_bounded(cmd, ROOT, batch_cap)
+            elapsed_total = time.monotonic() - suite_t0
+
+            if timed_out:
+                timed_out_batches += 1
+                had_error = True
+                print(
+                    f"[{idx}/{len(batches)}] TIMEOUT after {dt:.1f}s (total {elapsed_total:.1f}s) | {len(batch)} tests | {label}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                for rel, title in batch[:5]:
+                    print(f"  in batch: {rel} :: {title}", file=sys.stderr, flush=True)
+                if len(batch) > 5:
+                    print(f"  ... and {len(batch) - 5} more", file=sys.stderr, flush=True)
+                if args.fail_fast or (suite_deadline - time.monotonic()) <= 2.0:
+                    return 124
+                continue
+
+            combined = out + ("\n" + err if err else "")
+            matches = RESULT_SUMMARY_RE.findall(combined)
+            if not matches:
+                had_error = True
+                print(
+                    f"[{idx}/{len(batches)}] ERROR rc={rc} ({dt:.1f}s, total {elapsed_total:.1f}s) | {label}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sys.stderr.write(combined)
+                if args.fail_fast:
+                    return rc or 1
+                continue
+
+            p, f, b, s = map(int, matches[-1])
+            total_passed += p
+            total_failed += f
+            total_blocked += b
+            total_skipped += s
+
+            status_tag = "OK" if (rc == 0 and f == 0 and b == 0) else "FAIL"
+            print(
+                f"[{idx}/{len(batches)}] {status_tag:4s} {dt:5.1f}s (total {elapsed_total:5.1f}s) | "
+                f"{p} passed, {f} failed, {b} blocked, {s} skipped | {label}",
+                flush=True,
+            )
+
+            for line in combined.splitlines():
+                m = CASE_LINE_RE.match(line)
+                if m:
+                    st, rel, title, ms_str = m.groups()
+                    ms = int(ms_str) if ms_str else 0
+                    if ms > SLOW_TEST_MS:
+                        slow_tests.append((ms, rel, title))
+                    if args.verbose or st not in ("ok",):
+                        print(f"  {st:7s} {ms:6d} ms  {rel} :: {title}", flush=True)
+                elif f > 0 and (
+                    line.startswith("  ") or "assertion" in line.lower() or "panic" in line.lower() or "timed out" in line.lower()
+                ):
+                    print(f"  {line}", flush=True)
+
+            if rc != 0 or f > 0 or b > 0:
+                had_error = True
+                if args.fail_fast:
+                    return 1
+
+        total_wall = time.monotonic() - suite_t0
+        print(
+            f"Summary ({total_wall:.1f}s): {total_passed} passed; {total_failed} failed; "
+            f"{total_blocked} blocked; {total_skipped} skipped"
+            + (f"; {timed_out_batches} timed-out batch(es)" if timed_out_batches else ""),
+            flush=True,
+        )
+        if slow_tests:
+            print(f"Slow tests (>{SLOW_TEST_MS // 1000}s; refactor to stay fast):", flush=True)
+            for ms, rel, title in sorted(slow_tests, reverse=True):
+                print(f"  {ms:6d} ms  {rel} :: {title}", flush=True)
+
+        if timed_out_batches > 0:
+            return 124
+        if had_error or total_failed > 0 or total_blocked > 0 or total_passed == 0:
+            return 1
+        return 0
+    finally:
+        if stub_dir is not None:
+            stub_dir.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

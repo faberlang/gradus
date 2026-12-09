@@ -4,134 +4,205 @@ set -euo pipefail
 # Keep this launcher on the package-aware `faber check` route. The native-Faber
 # script migration is not a supported execution surface for current Radix:
 # kernel imports in a staged single-file script are rejected with PKG001.
-# FABER_BIN overrides the lane-local binary; the PATH `faber` is not used.
+# Enforces tight timeouts (<60s per step, <180s total) with live step timings.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-# The directory holding the gradus checkout (`<home>/gradus/src`); Norma is
-# embedded in the binary. A stale `norma/` checkout beside `gradus/` shadows the
-# embedded Norma, so point LIBRARY_HOME at a directory holding only a gradus
-# link while such a checkout exists.
-LIBRARY_HOME="${LIBRARY_HOME:-$(cd "$ROOT/.." && pwd)}"
-FABER_BIN="${FABER_BIN:-$(cd "$ROOT/.." && pwd)/radix/target/debug/faber}"
+
+resolve_faber() {
+    if [[ -n "${FABER_BIN:-}" ]]; then
+        printf '%s\n' "$FABER_BIN"
+        return 0
+    fi
+    local candidate
+    for candidate in \
+        "${HOME:-}/.faber/bin/faber" \
+        "$(command -v faber 2>/dev/null || true)" \
+        "$(cd "$ROOT/.." && pwd)/radix/target/release/faber" \
+        "$(cd "$ROOT/.." && pwd)/radix/target/debug/faber"
+    do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    echo "check-compile: faber binary not found (set FABER_BIN)" >&2
+    exit 1
+}
+
+FABER_BIN="$(resolve_faber)"
 export FABER_BIN
 if [[ ! -x "$FABER_BIN" ]]; then
     echo "check-compile: faber binary not found: $FABER_BIN (set FABER_BIN)" >&2
     exit 1
 fi
 
-echo "check-compile: LIBRARY_HOME=$LIBRARY_HOME"
-echo "check-compile: checking gradus library source..."
-if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$ROOT" 2>&1; then
-    echo "check-compile: FAILED — faber check on gradus library source" >&2
-    exit 1
-fi
-
-if [[ -d "$ROOT/exempla/gradient-seam" ]]; then
-    echo "check-compile: checking gradient-seam consumer fixture..."
-    if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$ROOT/exempla/gradient-seam" 2>&1; then
-        echo "check-compile: FAILED — faber check on gradient-seam consumer" >&2
-        exit 1
+STUB_HOME=""
+cleanup() {
+    if [[ -n "$STUB_HOME" && -d "$STUB_HOME" ]]; then
+        rm -rf "$STUB_HOME"
     fi
+}
+trap cleanup EXIT
+
+# The directory holding the gradus checkout (`<home>/gradus/src`); Norma is
+# embedded in the binary. A stale `norma/` checkout beside `gradus/` shadows the
+# embedded Norma, so point LIBRARY_HOME at a directory holding only a gradus
+# link while such a checkout exists.
+if [[ -n "${LIBRARY_HOME:-}" ]]; then
+    RESOLVED_HOME="$LIBRARY_HOME"
+elif [[ -d "$ROOT/../gradus" && "$(cd "$ROOT/../gradus" && pwd -P)" == "$(pwd -P)" ]]; then
+    RESOLVED_HOME="$(cd "$ROOT/.." && pwd)"
+else
+    STUB_HOME="$(mktemp -d "${TMPDIR:-/tmp}/gradus-compile-libhome.XXXXXX")"
+    ln -s "$ROOT" "$STUB_HOME/gradus"
+    RESOLVED_HOME="$STUB_HOME"
 fi
 
-if [[ -d "$ROOT/exempla/training-loop-mlp" ]]; then
-    echo "check-compile: checking training-loop-mlp composed-loop exemplum..."
-    if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$ROOT/exempla/training-loop-mlp" 2>&1; then
-        echo "check-compile: FAILED — faber check on training-loop-mlp exemplum" >&2
-        exit 1
-    fi
-fi
+python3 -u - "$FABER_BIN" "$RESOLVED_HOME" "$ROOT" "${COMPILE_STEP_TIMEOUT:-45}" "${COMPILE_SUITE_TIMEOUT:-165}" <<'PY'
+import filecmp
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
 
-if [[ -d "$ROOT/exempla/gguf-manifest" ]]; then
-    echo "check-compile: checking gguf-manifest parser proof exemplum..."
-    if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$ROOT/exempla/gguf-manifest" 2>&1; then
-        echo "check-compile: FAILED — faber check on gguf-manifest exemplum" >&2
-        exit 1
-    fi
-fi
+faber, library_home, root_str = sys.argv[1:4]
+step_timeout = int(sys.argv[4])
+suite_timeout = int(sys.argv[5])
+root = Path(root_str)
 
-if [[ -d "$ROOT/exempla/gguf-inspect" ]]; then
-    echo "check-compile: checking gguf-inspect range-source exemplum..."
-    if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$ROOT/exempla/gguf-inspect" 2>&1; then
-        echo "check-compile: FAILED — faber check on gguf-inspect exemplum" >&2
-        exit 1
-    fi
-fi
+if not (1 <= step_timeout <= 59):
+    print(f"check-compile: COMPILE_STEP_TIMEOUT must be 1..59s (<60s limit), got {step_timeout}", file=sys.stderr)
+    sys.exit(2)
+if not (1 <= suite_timeout <= 179):
+    print(f"check-compile: COMPILE_SUITE_TIMEOUT must be 1..179s (<180s limit), got {suite_timeout}", file=sys.stderr)
+    sys.exit(2)
 
-if [[ -d "$ROOT/exempla/gguf-materialize" ]]; then
-    echo "check-compile: checking gguf-materialize packed-storage exemplum..."
-    if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$ROOT/exempla/gguf-materialize" 2>&1; then
-        echo "check-compile: FAILED — faber check on gguf-materialize exemplum" >&2
-        exit 1
-    fi
-fi
+suite_t0 = time.monotonic()
+suite_deadline = suite_t0 + suite_timeout
 
-if [[ -d "$ROOT/exempla/qwen36-35b-inference" ]]; then
-    echo "check-compile: checking qwen36-35b-inference capstone exemplum..."
+
+def run_step(label: str, cmd: list[str], quiet_on_ok: bool = False) -> None:
+    remaining = suite_deadline - time.monotonic()
+    if remaining <= 1.0:
+        print(f"check-compile: SUITE TIMEOUT ({suite_timeout}s budget exhausted before {label})", file=sys.stderr)
+        sys.exit(124)
+    cap = min(float(step_timeout), remaining)
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=max(1.0, cap))
+        dt = time.monotonic() - t0
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, _ = proc.communicate()
+        dt = time.monotonic() - t0
+        if out:
+            sys.stderr.write(out)
+        print(f"check-compile: TIMEOUT ({dt:.1f}s > {cap:.0f}s) — {label}", file=sys.stderr)
+        sys.exit(124)
+
+    if proc.returncode != 0:
+        if out:
+            sys.stdout.write(out)
+        print(f"check-compile: FAILED ({dt:.1f}s) — {label}", file=sys.stderr)
+        sys.exit(1)
+    if out and not quiet_on_ok:
+        sys.stdout.write(out)
+    print(f"check-compile: ok [{dt:.1f}s] {label}", flush=True)
+
+
+print(
+    f"check-compile: LIBRARY_HOME={library_home} (step<={step_timeout}s, suite<={suite_timeout}s)",
+    flush=True,
+)
+
+# Core library
+run_step("gradus library source", [faber, "check", "--library-home", library_home, str(root)])
+
+# Named exempla checks
+NAMED_CHECKS: list[tuple[str, str, list[str]]] = [
+    ("exempla/gradient-seam", "gradient-seam consumer fixture", []),
+    ("exempla/training-loop-mlp", "training-loop-mlp composed-loop exemplum", []),
+    ("exempla/gguf-manifest", "gguf-manifest parser proof exemplum", []),
+    ("exempla/gguf-inspect", "gguf-inspect range-source exemplum", []),
+    ("exempla/gguf-materialize", "gguf-materialize packed-storage exemplum", []),
     # clif currently declines SizedNumeric->Char conversions used by tokenizer/config;
     # run the package-aware MIR check on the interpreter target instead.
-    if ! "$FABER_BIN" check --lower --target interpreter --library-home "$LIBRARY_HOME" "$ROOT/exempla/qwen36-35b-inference" 2>&1; then
-        echo "check-compile: FAILED — faber check on qwen36-35b-inference exemplum" >&2
-        exit 1
-    fi
-fi
+    ("exempla/qwen36-35b-inference", "qwen36-35b-inference capstone exemplum", ["--lower", "--target", "interpreter"]),
+    ("exempla/gguf-admit-qwen35moe", "gguf-admit-qwen35moe admission exemplum", []),
+    ("exempla/qwen35moe-layer-probe", "qwen35moe-layer-probe state exemplum", []),
+]
 
-if [[ -d "$ROOT/exempla/gguf-admit-qwen35moe" ]]; then
-    echo "check-compile: checking gguf-admit-qwen35moe admission exemplum..."
-    if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$ROOT/exempla/gguf-admit-qwen35moe" 2>&1; then
-        echo "check-compile: FAILED — faber check on gguf-admit-qwen35moe exemplum" >&2
-        exit 1
-    fi
-fi
+for rel, desc, extra_args in NAMED_CHECKS:
+    target = root / rel
+    if target.is_dir():
+        run_step(desc, [faber, "check", *extra_args, "--library-home", library_home, str(target)])
 
-if [[ -d "$ROOT/exempla/qwen35moe-layer-probe" ]]; then
-    echo "check-compile: checking qwen35moe-layer-probe state exemplum..."
-    if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$ROOT/exempla/qwen35moe-layer-probe" 2>&1; then
-        echo "check-compile: FAILED — faber check on qwen35moe-layer-probe exemplum" >&2
-        exit 1
-    fi
-fi
+# Remaining packages
+PACKAGES = [
+    "bench",
+    "exempla/decode-token-bench-metal",
+    "exempla/dense-decode-f32",
+    "exempla/flint-resident",
+    "exempla/gradient-seam-nolib",
+    "exempla/hybrid-stage-bench-metal",
+    "exempla/lora-eval-smollm2",
+    "exempla/lora-sft-smollm2",
+    "exempla/prefill-smollm2-bench-metal",
+    "exempla/quant-corpus-gguf-dense",
+    "exempla/quant-corpus-gguf-iq4",
+    "exempla/quant-corpus-gguf-kquant",
+    "exempla/quant-corpus-runner",
+    "exempla/quant-layer-bench-metal",
+    "exempla/quant-matvec-bench-metal",
+    "exempla/quantize-safetensors",
+    "exempla/qwen36-resident",
+    "exempla/slice-a-smollm2-8bit",
+    "exempla/slice-a-smollm2-8bit-resident",
+    "exempla/training-bench-metal",
+]
 
-for pkg in bench exempla/decode-token-bench-metal exempla/dense-decode-f32 exempla/flint-resident exempla/gradient-seam-nolib exempla/hybrid-stage-bench-metal exempla/lora-eval-smollm2 exempla/lora-sft-smollm2 exempla/prefill-smollm2-bench-metal exempla/quant-corpus-gguf-dense exempla/quant-corpus-gguf-iq4 exempla/quant-corpus-gguf-kquant exempla/quant-corpus-runner exempla/quant-layer-bench-metal exempla/quant-matvec-bench-metal exempla/quantize-safetensors exempla/qwen36-resident exempla/slice-a-smollm2-8bit exempla/slice-a-smollm2-8bit-resident exempla/training-bench-metal; do
-    if [[ -d "$ROOT/$pkg" ]]; then
-        echo "check-compile: checking $pkg..."
-        # Bench declares CLI operands that have no argv during check, and
-        # training-bench-metal uses device shaders + tensor transpose views that
-        # clif declines; use the package-aware MIR route on interpreter instead.
-        if [[ "$pkg" == bench || "$pkg" == exempla/training-bench-metal ]]; then
-            check_args=(--lower --target interpreter)
-        else
-            check_args=()
-        fi
-        if ! "$FABER_BIN" check "${check_args[@]}" --library-home "$LIBRARY_HOME" "$ROOT/$pkg" 2>&1; then
-            echo "check-compile: FAILED — faber check on $pkg" >&2
-            exit 1
-        fi
-    fi
-done
+for pkg in PACKAGES:
+    target = root / pkg
+    if not target.is_dir():
+        continue
+    # Bench declares CLI operands that have no argv during check, and
+    # training-bench-metal uses device shaders + tensor transpose views that
+    # clif declines; use the package-aware MIR route on interpreter instead.
+    extra_args = ["--lower", "--target", "interpreter"] if pkg in ("bench", "exempla/training-bench-metal") else []
+    run_step(pkg, [faber, "check", *extra_args, "--library-home", library_home, str(target)])
 
-for gen in gguf safetensors; do
-    src="$ROOT/fixtures/$gen/gen_fixture.fab"
-    echo "check-compile: checking $gen fixture generator..."
-    if ! "$FABER_BIN" check --library-home "$LIBRARY_HOME" "$src" 2>&1; then
-        echo "check-compile: FAILED — faber check on $gen fixture generator" >&2
-        exit 1
-    fi
-    echo "check-compile: regenerating $gen fixture and comparing to the committed bytes..."
-    gen_out="$(mktemp -d "${TMPDIR:-/tmp}/check-compile-$gen.XXXXXX")"
-    if ! "$FABER_BIN" run --library-home "$LIBRARY_HOME" "$src" -- "$ROOT" "$gen_out" >/dev/null 2>&1; then
-        rm -rf "$gen_out"
-        echo "check-compile: FAILED — fixture generator $gen did not run" >&2
-        exit 1
-    fi
-    for out in "$gen_out"/*; do
-        if ! cmp -s "$out" "$ROOT/fixtures/$gen/$(basename "$out")"; then
-            rm -rf "$gen_out"
-            echo "check-compile: FAILED — regenerated $(basename "$out") differs from the committed fixture" >&2
-            exit 1
-        fi
-    done
-    rm -rf "$gen_out"
-done
+# Fixture generators
+for gen in ("gguf", "safetensors"):
+    src = root / "fixtures" / gen / "gen_fixture.fab"
+    run_step(f"{gen} fixture generator check", [faber, "check", "--library-home", library_home, str(src)])
+    with tempfile.TemporaryDirectory(prefix=f"check-compile-{gen}-") as gen_out:
+        run_step(
+            f"{gen} fixture generator run",
+            [faber, "run", "--library-home", library_home, str(src), "--", str(root), gen_out],
+            quiet_on_ok=True,
+        )
+        for out_file in sorted(Path(gen_out).iterdir()):
+            committed = root / "fixtures" / gen / out_file.name
+            if not committed.is_file() or not filecmp.cmp(out_file, committed, shallow=False):
+                print(
+                    f"check-compile: FAILED — regenerated {out_file.name} differs from the committed fixture",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 
-echo "check-compile: ok"
+print(f"check-compile: ok ({time.monotonic() - suite_t0:.1f}s total)", flush=True)
+PY
