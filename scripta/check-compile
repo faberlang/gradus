@@ -4,7 +4,8 @@ set -euo pipefail
 # Keep this launcher on the package-aware `faber check` route. The native-Faber
 # script migration is not a supported execution surface for current Radix:
 # kernel imports in a staged single-file script are rejected with PKG001.
-# Enforces tight timeouts (<60s per step, <180s total) with live step timings.
+# Enforces tight timeouts (<60s per step, <180s total) with bounded parallelism
+# (-j / --jobs N, default min(4, max(1, cpus // 4))) and live step timings.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
@@ -58,38 +59,98 @@ else
     RESOLVED_HOME="$STUB_HOME"
 fi
 
-python3 -u - "$FABER_BIN" "$RESOLVED_HOME" "$ROOT" "${COMPILE_STEP_TIMEOUT:-45}" "${COMPILE_SUITE_TIMEOUT:-165}" <<'PY'
+python3 -u - "$FABER_BIN" "$RESOLVED_HOME" "$ROOT" "$@" <<'PY'
+import argparse
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import filecmp
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 faber, library_home, root_str = sys.argv[1:4]
-step_timeout = int(sys.argv[4])
-suite_timeout = int(sys.argv[5])
+cli_argv = sys.argv[4:]
 root = Path(root_str)
 
-if not (1 <= step_timeout <= 59):
-    print(f"check-compile: COMPILE_STEP_TIMEOUT must be 1..59s (<60s limit), got {step_timeout}", file=sys.stderr)
+
+def default_jobs() -> int:
+    env_val = os.environ.get("COMPILE_JOBS", "").strip()
+    if env_val:
+        try:
+            return int(env_val)
+        except ValueError:
+            sys.exit(f"check-compile: invalid COMPILE_JOBS={env_val!r}")
+    cpus = os.cpu_count() or 2
+    return max(1, min(4, cpus // 4))
+
+
+ap = argparse.ArgumentParser(
+    prog="check-compile",
+    description="Structural compile gate for Gradus with bounded parallelism and tight timeouts.",
+)
+ap.add_argument(
+    "-j",
+    "--jobs",
+    type=int,
+    default=default_jobs(),
+    help="Parallel package-check workers (default: min(4, max(1, cpus // 4)); override down to 1 or higher)",
+)
+ap.add_argument(
+    "--step-timeout",
+    type=int,
+    default=int(os.environ.get("COMPILE_STEP_TIMEOUT", "45")),
+    help="Per-step wall timeout in seconds (1..59, default 45)",
+)
+ap.add_argument(
+    "--suite-timeout",
+    type=int,
+    default=int(os.environ.get("COMPILE_SUITE_TIMEOUT", "165")),
+    help="Total wall timeout in seconds (1..179, default 165)",
+)
+args = ap.parse_args(cli_argv)
+
+if args.jobs < 1:
+    print(f"check-compile: --jobs must be >= 1, got {args.jobs}", file=sys.stderr)
     sys.exit(2)
-if not (1 <= suite_timeout <= 179):
-    print(f"check-compile: COMPILE_SUITE_TIMEOUT must be 1..179s (<180s limit), got {suite_timeout}", file=sys.stderr)
+if not (1 <= args.step_timeout <= 59):
+    print(f"check-compile: --step-timeout must be 1..59s (<60s limit), got {args.step_timeout}", file=sys.stderr)
+    sys.exit(2)
+if not (1 <= args.suite_timeout <= 179):
+    print(f"check-compile: --suite-timeout must be 1..179s (<180s limit), got {args.suite_timeout}", file=sys.stderr)
     sys.exit(2)
 
 suite_t0 = time.monotonic()
-suite_deadline = suite_t0 + suite_timeout
+suite_deadline = suite_t0 + args.suite_timeout
+
+lock = threading.Lock()
+active_pids: set[int] = set()
+cancelled = False
 
 
-def run_step(label: str, cmd: list[str], quiet_on_ok: bool = False) -> None:
+def cancel_all() -> None:
+    global cancelled
+    with lock:
+        cancelled = True
+        pids = list(active_pids)
+    for pid in pids:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def run_cmd(label: str, cmd: list[str]) -> tuple[int, float, str, bool]:
+    with lock:
+        if cancelled:
+            return 130, 0.0, "", False
     remaining = suite_deadline - time.monotonic()
     if remaining <= 1.0:
-        print(f"check-compile: SUITE TIMEOUT ({suite_timeout}s budget exhausted before {label})", file=sys.stderr)
-        sys.exit(124)
-    cap = min(float(step_timeout), remaining)
+        return 124, 0.0, "", True
+    cap = min(float(args.step_timeout), remaining)
     t0 = time.monotonic()
     proc = subprocess.Popen(
         cmd,
@@ -99,40 +160,85 @@ def run_step(label: str, cmd: list[str], quiet_on_ok: bool = False) -> None:
         text=True,
         start_new_session=True,
     )
+    with lock:
+        if cancelled:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            return 130, time.monotonic() - t0, "", False
+        active_pids.add(proc.pid)
+
     try:
         out, _ = proc.communicate(timeout=max(1.0, cap))
-        dt = time.monotonic() - t0
+        return proc.returncode, time.monotonic() - t0, out, False
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         out, _ = proc.communicate()
-        dt = time.monotonic() - t0
-        if out:
-            sys.stderr.write(out)
-        print(f"check-compile: TIMEOUT ({dt:.1f}s > {cap:.0f}s) — {label}", file=sys.stderr)
-        sys.exit(124)
+        return 124, time.monotonic() - t0, out, True
+    finally:
+        with lock:
+            active_pids.discard(proc.pid)
 
-    if proc.returncode != 0:
-        if out:
-            sys.stdout.write(out)
-        print(f"check-compile: FAILED ({dt:.1f}s) — {label}", file=sys.stderr)
-        sys.exit(1)
-    if out and not quiet_on_ok:
-        sys.stdout.write(out)
-    print(f"check-compile: ok [{dt:.1f}s] {label}", flush=True)
+
+def run_check_task(label: str, cmd: list[str]) -> tuple[str, int, float, str, bool]:
+    rc, dt, out, timed_out = run_cmd(label, cmd)
+    return label, rc, dt, out, timed_out
+
+
+def run_fixture_task(gen: str) -> tuple[str, int, float, str, bool]:
+    src = root / "fixtures" / gen / "gen_fixture.fab"
+    t0 = time.monotonic()
+    rc, dt1, out1, to1 = run_cmd(f"{gen} fixture generator check", [faber, "check", "--library-home", library_home, str(src)])
+    if to1 or rc != 0:
+        return f"{gen} fixture generator check", rc, dt1, out1, to1
+    with tempfile.TemporaryDirectory(prefix=f"check-compile-{gen}-") as gen_out:
+        rc2, dt2, out2, to2 = run_cmd(
+            f"{gen} fixture generator run",
+            [faber, "run", "--library-home", library_home, str(src), "--", str(root), gen_out],
+        )
+        if to2 or rc2 != 0:
+            return f"{gen} fixture generator run", rc2, dt2, out2, to2
+        for out_file in sorted(Path(gen_out).iterdir()):
+            committed = root / "fixtures" / gen / out_file.name
+            if not committed.is_file() or not filecmp.cmp(out_file, committed, shallow=False):
+                return (
+                    f"{gen} fixture parity",
+                    1,
+                    time.monotonic() - t0,
+                    f"regenerated {out_file.name} differs from the committed fixture\n",
+                    False,
+                )
+    return f"{gen} fixture generator (check+run+cmp)", 0, time.monotonic() - t0, "", False
 
 
 print(
-    f"check-compile: LIBRARY_HOME={library_home} (step<={step_timeout}s, suite<={suite_timeout}s)",
+    f"check-compile: LIBRARY_HOME={library_home} "
+    f"(jobs={args.jobs}, step<={args.step_timeout}s, suite<={args.suite_timeout}s)",
     flush=True,
 )
 
-# Core library
-run_step("gradus library source", [faber, "check", "--library-home", library_home, str(root)])
+# 1. Core library first (fast-fail before fanning out consumer exempla).
+label, rc, dt, out, timed_out = run_check_task(
+    "gradus library source", [faber, "check", "--library-home", library_home, str(root)]
+)
+if timed_out:
+    if out:
+        sys.stderr.write(out)
+    print(f"check-compile: TIMEOUT ({dt:.1f}s) — {label}", file=sys.stderr)
+    sys.exit(124)
+if rc != 0:
+    if out:
+        sys.stdout.write(out)
+    print(f"check-compile: FAILED ({dt:.1f}s) — {label}", file=sys.stderr)
+    sys.exit(1)
+print(f"check-compile: ok [{dt:.1f}s] {label}", flush=True)
 
-# Named exempla checks
+# 2. Fan out independent consumer exempla & fixture generator checks.
 NAMED_CHECKS: list[tuple[str, str, list[str]]] = [
     ("exempla/gradient-seam", "gradient-seam consumer fixture", []),
     ("exempla/training-loop-mlp", "training-loop-mlp composed-loop exemplum", []),
@@ -146,12 +252,6 @@ NAMED_CHECKS: list[tuple[str, str, list[str]]] = [
     ("exempla/qwen35moe-layer-probe", "qwen35moe-layer-probe state exemplum", []),
 ]
 
-for rel, desc, extra_args in NAMED_CHECKS:
-    target = root / rel
-    if target.is_dir():
-        run_step(desc, [faber, "check", *extra_args, "--library-home", library_home, str(target)])
-
-# Remaining packages
 PACKAGES = [
     "bench",
     "exempla/decode-token-bench-metal",
@@ -175,34 +275,73 @@ PACKAGES = [
     "exempla/training-bench-metal",
 ]
 
+tasks: list[tuple[str, list[str]]] = []
+for rel, desc, extra_args in NAMED_CHECKS:
+    target = root / rel
+    if target.is_dir():
+        tasks.append((desc, [faber, "check", *extra_args, "--library-home", library_home, str(target)]))
+
 for pkg in PACKAGES:
     target = root / pkg
     if not target.is_dir():
         continue
-    # Bench declares CLI operands that have no argv during check, and
-    # training-bench-metal uses device shaders + tensor transpose views that
-    # clif declines; use the package-aware MIR route on interpreter instead.
     extra_args = ["--lower", "--target", "interpreter"] if pkg in ("bench", "exempla/training-bench-metal") else []
-    run_step(pkg, [faber, "check", *extra_args, "--library-home", library_home, str(target)])
+    tasks.append((pkg, [faber, "check", *extra_args, "--library-home", library_home, str(target)]))
 
-# Fixture generators
-for gen in ("gguf", "safetensors"):
-    src = root / "fixtures" / gen / "gen_fixture.fab"
-    run_step(f"{gen} fixture generator check", [faber, "check", "--library-home", library_home, str(src)])
-    with tempfile.TemporaryDirectory(prefix=f"check-compile-{gen}-") as gen_out:
-        run_step(
-            f"{gen} fixture generator run",
-            [faber, "run", "--library-home", library_home, str(src), "--", str(root), gen_out],
-            quiet_on_ok=True,
-        )
-        for out_file in sorted(Path(gen_out).iterdir()):
-            committed = root / "fixtures" / gen / out_file.name
-            if not committed.is_file() or not filecmp.cmp(out_file, committed, shallow=False):
+exit_code = 0
+try:
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        pending: set[Future[tuple[str, int, float, str, bool]]] = {
+            pool.submit(run_check_task, desc, cmd) for desc, cmd in tasks
+        }
+        for gen in ("gguf", "safetensors"):
+            pending.add(pool.submit(run_fixture_task, gen))
+
+        while pending:
+            remaining = suite_deadline - time.monotonic()
+            if remaining <= 0.0:
+                cancel_all()
+                for fut in pending:
+                    fut.cancel()
                 print(
-                    f"check-compile: FAILED — regenerated {out_file.name} differs from the committed fixture",
+                    f"check-compile: SUITE TIMEOUT ({args.suite_timeout}s budget exhausted)",
                     file=sys.stderr,
                 )
-                sys.exit(1)
+                exit_code = 124
+                break
+
+            done, pending = wait(pending, timeout=min(1.0, remaining), return_when=FIRST_COMPLETED)
+            for fut in done:
+                lbl, rc, dt, out, timed_out = fut.result()
+                if cancelled and rc == 130:
+                    continue
+                if timed_out:
+                    cancel_all()
+                    for pfut in pending:
+                        pfut.cancel()
+                    pending.clear()
+                    if out:
+                        sys.stderr.write(out)
+                    print(f"check-compile: TIMEOUT ({dt:.1f}s) — {lbl}", file=sys.stderr)
+                    exit_code = 124
+                    break
+                if rc != 0:
+                    cancel_all()
+                    for pfut in pending:
+                        pfut.cancel()
+                    pending.clear()
+                    if out:
+                        sys.stdout.write(out)
+                    print(f"check-compile: FAILED ({dt:.1f}s) — {lbl}", file=sys.stderr)
+                    exit_code = 1
+                    break
+                print(f"check-compile: ok [{dt:.1f}s] {lbl}", flush=True)
+except KeyboardInterrupt:
+    cancel_all()
+    sys.exit(130)
+
+if exit_code != 0:
+    sys.exit(exit_code)
 
 print(f"check-compile: ok ({time.monotonic() - suite_t0:.1f}s total)", flush=True)
 PY

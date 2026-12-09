@@ -1,26 +1,36 @@
 #!/usr/bin/env python3
-"""Bounded, file-scoped Gradus test runner with live progress and hard timeouts.
+"""Bounded, file-scoped, parallel Gradus test runner with live progress and hard timeouts.
 
 Why this exists:
   `faber test src/foo.fab` inside a package resolves `faber.toml` and runs EVERY
   test in the package silently until completion. This runner resolves exact test
-  titles via `faber test --list`, executes in bounded batches with live progress,
-  and enforces strict timeouts:
+  titles via `faber test --list`, executes in bounded parallel batches with live
+  progress, and enforces strict timeouts:
     - per-test timeout:  < 60s  (default 45s)
     - suite pass budget: < 180s (default 165s)
 
+Parallelism:
+  - Sensible default: `--jobs` defaults to `min(4, max(1, cpus // 4))` (1..4
+    workers, keeping memory and CPU contention bounded).
+  - Override in either direction: `-j 1` forces strict serial execution;
+    `-j 8` scales up on high-core/high-RAM hosts.
+  - When running >1 worker concurrently, `--threads` auto-scales per worker to
+    `max(1, cpus // (2 * jobs))` unless explicitly overridden with `--threads N`.
+
 Examples:
   ./scripta/test src/model/dequant.fab
+  ./scripta/test -j 1 src/model/dequant.fab
+  ./scripta/test -j 6 src/quant/exl3.fab
   ./scripta/test src/quant/exl3.fab "fwht32"
-  ./scripta/test src/quant/
   ./scripta/test --changed
   ./scripta/test --spot
-  ./scripta/test --filter "UE8M0"
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import math
 import os
 import re
 import shutil
@@ -28,6 +38,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -47,6 +58,24 @@ RESULT_SUMMARY_RE = re.compile(
 CASE_LINE_RE = re.compile(
     r"^(ok|FAIL|BLOCKED|TIMEOUT|SKIP)\s+.*?/(src/[^:]+)::test::(.+?)(?:\s+\((\d+)\s+ms\))?\s*$"
 )
+
+
+def default_jobs() -> int:
+    env_val = os.environ.get("GRADUS_TEST_JOBS", "").strip()
+    if env_val:
+        try:
+            return int(env_val)
+        except ValueError:
+            sys.exit(f"scripta/test: invalid GRADUS_TEST_JOBS={env_val!r}")
+    cpus = os.cpu_count() or 2
+    return max(1, min(4, cpus // 4))
+
+
+def default_worker_threads(jobs: int) -> int | None:
+    if jobs <= 1:
+        return None
+    cpus = os.cpu_count() or 2
+    return max(1, cpus // (2 * jobs))
 
 
 def resolve_faber() -> str:
@@ -92,13 +121,52 @@ def resolve_library_home() -> tuple[str, tempfile.TemporaryDirectory[str] | None
     return stub.name, stub
 
 
+class ProcessTracker:
+    """Tracks live child process groups so cancel/timeout/SIGINT kills every worker cleanly."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pids: set[int] = set()
+        self._cancelled = False
+
+    def register(self, pid: int) -> bool:
+        with self._lock:
+            if self._cancelled:
+                return False
+            self._pids.add(pid)
+            return True
+
+    def unregister(self, pid: int) -> None:
+        with self._lock:
+            self._pids.discard(pid)
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            pids = list(self._pids)
+        for pid in pids:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+
 def run_bounded(
     cmd: list[str],
     cwd: Path,
     timeout_s: float,
+    tracker: ProcessTracker | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[int, float, str, str, bool]:
     t0 = time.monotonic()
+    if tracker is not None and tracker.cancelled:
+        return 130, 0.0, "", "", False
+
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
@@ -108,6 +176,14 @@ def run_bounded(
         text=True,
         start_new_session=True,
     )
+    if tracker is not None and not tracker.register(proc.pid):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        return 130, time.monotonic() - t0, "", "", False
+
     try:
         out, err = proc.communicate(timeout=max(1.0, timeout_s))
         return proc.returncode, time.monotonic() - t0, out, err, False
@@ -125,6 +201,9 @@ def run_bounded(
             pass
         proc.communicate()
         raise
+    finally:
+        if tracker is not None:
+            tracker.unregister(proc.pid)
 
 
 def list_all_tests(faber: str, library_home: str) -> list[tuple[str, str]]:
@@ -181,7 +260,6 @@ def changed_src_files(base_ref: str) -> list[str]:
                     files.add(rel)
             break
 
-    # Include unstaged and staged working-tree edits as well.
     wt = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=str(ROOT),
@@ -245,8 +323,19 @@ def select_entries(
 
 
 def build_batches(
-    entries: list[tuple[str, str]], batch_size: int
+    entries: list[tuple[str, str]],
+    batch_size: int | None,
+    jobs: int,
 ) -> list[list[tuple[str, str]]]:
+    total = len(entries)
+    if batch_size is not None:
+        effective_batch = batch_size
+    elif jobs > 1 and total > 4:
+        # Spread work across parallel workers while keeping per-batch overhead low.
+        effective_batch = min(DEFAULT_BATCH_SIZE, max(2, math.ceil(total / jobs)))
+    else:
+        effective_batch = DEFAULT_BATCH_SIZE
+
     by_file: dict[str, list[tuple[str, str]]] = {}
     for rel, title in entries:
         by_file.setdefault(rel, []).append((rel, title))
@@ -255,14 +344,14 @@ def build_batches(
     cur: list[tuple[str, str]] = []
     for rel in sorted(by_file):
         items = by_file[rel]
-        if len(items) > batch_size:
+        if len(items) > effective_batch:
             if cur:
                 batches.append(cur)
                 cur = []
-            for i in range(0, len(items), batch_size):
-                batches.append(items[i : i + batch_size])
+            for i in range(0, len(items), effective_batch):
+                batches.append(items[i : i + effective_batch])
             continue
-        if cur and len(cur) + len(items) > batch_size:
+        if cur and len(cur) + len(items) > effective_batch:
             batches.append(cur)
             cur = []
         cur.extend(items)
@@ -273,7 +362,7 @@ def build_batches(
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Bounded, file-scoped Gradus test runner (<60s/test, <180s/suite)."
+        description="Bounded, file-scoped, parallel Gradus test runner (<60s/test, <180s/suite)."
     )
     ap.add_argument(
         "targets",
@@ -319,6 +408,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Stop on first failed, blocked, or timed-out batch",
     )
     ap.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=default_jobs(),
+        help="Parallel batch workers (default: min(4, max(1, cpus // 4)); override down to 1 or higher)",
+    )
+    ap.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="CPU-device worker threads passed to `faber test --threads` (default: auto-scaled when jobs > 1)",
+    )
+    ap.add_argument(
         "--test-timeout",
         type=int,
         default=DEFAULT_TEST_TIMEOUT_S,
@@ -333,8 +435,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument(
         "--batch-size",
         type=int,
-        default=DEFAULT_BATCH_SIZE,
-        help=f"Max tests per live-progress batch (default {DEFAULT_BATCH_SIZE})",
+        default=None,
+        help=f"Max tests per batch (default: auto-balanced for --jobs, capped at {DEFAULT_BATCH_SIZE})",
     )
     ap.add_argument(
         "--verbose",
@@ -347,6 +449,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
 
+    if args.jobs < 1:
+        print(f"scripta/test: --jobs must be >= 1, got {args.jobs}", file=sys.stderr)
+        return 2
+    if args.threads is not None and args.threads < 1:
+        print(f"scripta/test: --threads must be >= 1, got {args.threads}", file=sys.stderr)
+        return 2
     if not (1 <= args.test_timeout <= MAX_TEST_TIMEOUT_S):
         print(
             f"scripta/test: --test-timeout must be 1..{MAX_TEST_TIMEOUT_S}s (<60s limit), got {args.test_timeout}",
@@ -359,7 +467,7 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.batch_size < 1:
+    if args.batch_size is not None and args.batch_size < 1:
         print("scripta/test: --batch-size must be >= 1", file=sys.stderr)
         return 2
 
@@ -415,41 +523,32 @@ def main(argv: list[str]) -> int:
             print(f"# {len(selected)} test(s)", file=sys.stderr)
             return 0
 
-        batches = build_batches(selected, args.batch_size)
+        batches = build_batches(selected, args.batch_size, args.jobs)
+        effective_jobs = min(args.jobs, len(batches))
+        worker_threads = args.threads if args.threads is not None else default_worker_threads(effective_jobs)
+        threads_desc = f", threads/job={worker_threads}" if worker_threads is not None else ""
         print(
             f"scripta/test: {len(selected)} test(s) across {len(batches)} batch(es) "
-            f"(per-test<={args.test_timeout}s, suite<={args.suite_timeout}s, faber={Path(faber).name})",
+            f"(jobs={effective_jobs}{threads_desc}, per-test<={args.test_timeout}s, suite<={args.suite_timeout}s, faber={Path(faber).name})",
             flush=True,
         )
 
-        total_passed = 0
-        total_failed = 0
-        total_blocked = 0
-        total_skipped = 0
-        timed_out_batches = 0
-        slow_tests: list[tuple[int, str, str]] = []
-        had_error = False
+        tracker = ProcessTracker()
 
-        for idx, batch in enumerate(batches, start=1):
-            remaining = suite_deadline - time.monotonic()
-            if remaining <= 2.0:
-                print(
-                    f"scripta/test: SUITE TIMEOUT ({args.suite_timeout}s budget exhausted before batch {idx}/{len(batches)})",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return 124
-
+        def run_one_batch(
+            idx: int, batch: list[tuple[str, str]]
+        ) -> tuple[int, list[tuple[str, str]], str, int, float, str, str, bool]:
             files_in_batch = sorted({rel for rel, _ in batch})
             label = (
                 files_in_batch[0]
                 if len(files_in_batch) == 1
                 else f"{files_in_batch[0]}..{files_in_batch[-1]} ({len(files_in_batch)} files)"
             )
+            remaining = suite_deadline - time.monotonic()
+            if remaining <= 2.0:
+                return idx, batch, label, 124, 0.0, "", "", True
 
-            # Cap each batch tightly so a silent hang aborts promptly within the suite budget.
             batch_cap = min(remaining, max(args.test_timeout + 20.0, len(batch) * 15.0 + 20.0))
-
             cmd = [
                 faber,
                 "test",
@@ -459,76 +558,133 @@ def main(argv: list[str]) -> int:
                 "--test-timeout",
                 str(args.test_timeout),
             ]
+            if worker_threads is not None:
+                cmd += ["--threads", str(worker_threads)]
             if args.fail_fast:
                 cmd.append("--fail-fast")
             for title in dict.fromkeys(t for _, t in batch):
                 cmd += ["--filter", title]
             cmd.append(".")
 
-            rc, dt, out, err, timed_out = run_bounded(cmd, ROOT, batch_cap)
-            elapsed_total = time.monotonic() - suite_t0
+            rc, dt, out, err, timed_out = run_bounded(cmd, ROOT, batch_cap, tracker=tracker)
+            return idx, batch, label, rc, dt, out, err, timed_out
 
-            if timed_out:
-                timed_out_batches += 1
-                had_error = True
-                print(
-                    f"[{idx}/{len(batches)}] TIMEOUT after {dt:.1f}s (total {elapsed_total:.1f}s) | {len(batch)} tests | {label}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                for rel, title in batch[:5]:
-                    print(f"  in batch: {rel} :: {title}", file=sys.stderr, flush=True)
-                if len(batch) > 5:
-                    print(f"  ... and {len(batch) - 5} more", file=sys.stderr, flush=True)
-                if args.fail_fast or (suite_deadline - time.monotonic()) <= 2.0:
-                    return 124
-                continue
+        total_passed = 0
+        total_failed = 0
+        total_blocked = 0
+        total_skipped = 0
+        timed_out_batches = 0
+        slow_tests: list[tuple[int, str, str]] = []
+        had_error = False
+        suite_timed_out = False
 
-            combined = out + ("\n" + err if err else "")
-            matches = RESULT_SUMMARY_RE.findall(combined)
-            if not matches:
-                had_error = True
-                print(
-                    f"[{idx}/{len(batches)}] ERROR rc={rc} ({dt:.1f}s, total {elapsed_total:.1f}s) | {label}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                sys.stderr.write(combined)
-                if args.fail_fast:
-                    return rc or 1
-                continue
+        try:
+            with ThreadPoolExecutor(max_workers=effective_jobs) as pool:
+                pending: set[Future[tuple[int, list[tuple[str, str]], str, int, float, str, str, bool]]] = {
+                    pool.submit(run_one_batch, idx, batch)
+                    for idx, batch in enumerate(batches, start=1)
+                }
 
-            p, f, b, s = map(int, matches[-1])
-            total_passed += p
-            total_failed += f
-            total_blocked += b
-            total_skipped += s
+                while pending:
+                    remaining = suite_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        suite_timed_out = True
+                        tracker.cancel_all()
+                        for fut in pending:
+                            fut.cancel()
+                        print(
+                            f"scripta/test: SUITE TIMEOUT ({args.suite_timeout}s budget exhausted with {len(pending)} batch(es) remaining)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
 
-            status_tag = "OK" if (rc == 0 and f == 0 and b == 0) else "FAIL"
-            print(
-                f"[{idx}/{len(batches)}] {status_tag:4s} {dt:5.1f}s (total {elapsed_total:5.1f}s) | "
-                f"{p} passed, {f} failed, {b} blocked, {s} skipped | {label}",
-                flush=True,
-            )
+                    done, pending = wait(pending, timeout=min(1.0, remaining), return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        idx, batch, label, rc, dt, out, err, timed_out = fut.result()
+                        if tracker.cancelled and rc == 130:
+                            continue
+                        elapsed_total = time.monotonic() - suite_t0
 
-            for line in combined.splitlines():
-                m = CASE_LINE_RE.match(line)
-                if m:
-                    st, rel, title, ms_str = m.groups()
-                    ms = int(ms_str) if ms_str else 0
-                    if ms > SLOW_TEST_MS:
-                        slow_tests.append((ms, rel, title))
-                    if args.verbose or st not in ("ok",):
-                        print(f"  {st:7s} {ms:6d} ms  {rel} :: {title}", flush=True)
-                elif f > 0 and (
-                    line.startswith("  ") or "assertion" in line.lower() or "panic" in line.lower() or "timed out" in line.lower()
-                ):
-                    print(f"  {line}", flush=True)
+                        if timed_out:
+                            timed_out_batches += 1
+                            had_error = True
+                            print(
+                                f"[{idx}/{len(batches)}] TIMEOUT after {dt:.1f}s (total {elapsed_total:.1f}s) | {len(batch)} tests | {label}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            for rel, title in batch[:5]:
+                                print(f"  in batch: {rel} :: {title}", file=sys.stderr, flush=True)
+                            if len(batch) > 5:
+                                print(f"  ... and {len(batch) - 5} more", file=sys.stderr, flush=True)
+                            if args.fail_fast or (suite_deadline - time.monotonic()) <= 2.0:
+                                tracker.cancel_all()
+                                for pfut in pending:
+                                    pfut.cancel()
+                                pending.clear()
+                                break
+                            continue
 
-            if rc != 0 or f > 0 or b > 0:
-                had_error = True
-                if args.fail_fast:
-                    return 1
+                        combined = out + ("\n" + err if err else "")
+                        matches = RESULT_SUMMARY_RE.findall(combined)
+                        if not matches:
+                            had_error = True
+                            print(
+                                f"[{idx}/{len(batches)}] ERROR rc={rc} ({dt:.1f}s, total {elapsed_total:.1f}s) | {label}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            sys.stderr.write(combined)
+                            if args.fail_fast:
+                                tracker.cancel_all()
+                                for pfut in pending:
+                                    pfut.cancel()
+                                pending.clear()
+                                break
+                            continue
+
+                        p, f, b, s = map(int, matches[-1])
+                        total_passed += p
+                        total_failed += f
+                        total_blocked += b
+                        total_skipped += s
+
+                        status_tag = "OK" if (rc == 0 and f == 0 and b == 0) else "FAIL"
+                        print(
+                            f"[{idx}/{len(batches)}] {status_tag:4s} {dt:5.1f}s (total {elapsed_total:5.1f}s) | "
+                            f"{p} passed, {f} failed, {b} blocked, {s} skipped | {label}",
+                            flush=True,
+                        )
+
+                        for line in combined.splitlines():
+                            m = CASE_LINE_RE.match(line)
+                            if m:
+                                st, rel, title, ms_str = m.groups()
+                                ms = int(ms_str) if ms_str else 0
+                                if ms > SLOW_TEST_MS:
+                                    slow_tests.append((ms, rel, title))
+                                if args.verbose or st not in ("ok",):
+                                    print(f"  {st:7s} {ms:6d} ms  {rel} :: {title}", flush=True)
+                            elif f > 0 and (
+                                line.startswith("  ")
+                                or "assertion" in line.lower()
+                                or "panic" in line.lower()
+                                or "timed out" in line.lower()
+                            ):
+                                print(f"  {line}", flush=True)
+
+                        if rc != 0 or f > 0 or b > 0:
+                            had_error = True
+                            if args.fail_fast:
+                                tracker.cancel_all()
+                                for pfut in pending:
+                                    pfut.cancel()
+                                pending.clear()
+                                break
+        except KeyboardInterrupt:
+            tracker.cancel_all()
+            return 130
 
         total_wall = time.monotonic() - suite_t0
         print(
@@ -542,7 +698,7 @@ def main(argv: list[str]) -> int:
             for ms, rel, title in sorted(slow_tests, reverse=True):
                 print(f"  {ms:6d} ms  {rel} :: {title}", flush=True)
 
-        if timed_out_batches > 0:
+        if suite_timed_out or timed_out_batches > 0:
             return 124
         if had_error or total_failed > 0 or total_blocked > 0 or total_passed == 0:
             return 1
