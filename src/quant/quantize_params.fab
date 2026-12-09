@@ -1,0 +1,239 @@
++++ toml
+locale = "en"
+
++++ faber
+# Device-neutral group quantization parameter (scale & bias) GPU kernels.
+#
+# Public import: import from "gradus:quant/quantize_params" let qparams
+
+@ public
+const i32 SCALE_MODE_F32 = 0
+
+@ public
+const i32 SCALE_MODE_BF16 = 1
+
+@ public
+const i32 SCALE_MODE_F16 = 2
+
+kernel clamp_i32_local(i32 v, i32 lo, i32 hi) → i32 {
+    if v ≺ lo then return lo
+    if v ≻ hi then return hi
+
+    return v
+}
+
+kernel clamp_f32_local(f32 v, f32 lo, f32 hi) → f32 {
+    if v ≺ lo then return lo
+    if v ≻ hi then return hi
+
+    return v
+}
+
+kernel shl_u32_local(u32 v, u32 sh) → u32 {
+    return ((v ↦ b32) ⇐ (sh ∧ 31 ∷ u32)) ↦ u32
+}
+
+kernel shr_u32_local(u32 v, u32 sh) → u32 {
+    return ((v ↦ b32) ⇒ (sh ∧ 31 ∷ u32)) ↦ u32
+}
+
+@ public
+kernel quantize_group_affine_params<size Out, size In, size Groups>(
+    tensor<f32, [Out, In]> w,
+    mut tensor<f32, [Out, Groups]> scales,
+    mut tensor<f32, [Out, Groups]> biases,
+    i32 bits,
+    i32 group_size,
+    i32 scale_mode
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 16 … 131072 and Groups ∈ 1 … 8192 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and group_size ∈ 16 … 256 panic "quantize_group_affine_params: bounds"
+    assert (In ↦ i32) ≡ (Groups ↦ i32) * group_size panic "quantize_group_affine_params: invalid geometry"
+
+    for from scales at [r, g] thread lane {
+        mut f32 q_max_f ← 255.0 ∷ f32
+
+        if bits ≡ 4 {
+            q_max_f ← 15.0 ∷ f32
+        }
+        elif bits ≡ 6 {
+            q_max_f ← 63.0 ∷ f32
+        }
+
+        let i32 col0 ← (g ↦ i32) * group_size
+        mut f32 w_min ← w[[r, col0]]
+        mut f32 w_max ← w_min
+
+        if group_size ≡ 32 {
+            for exclusive 32 let k ↦ i32 {
+                let f32 v ← w[[r, col0 + k]]
+
+                if v ≺ w_min then w_min ← v
+                if v ≻ w_max then w_max ← v
+            }
+        }
+        elif group_size ≡ 64 {
+            for exclusive 64 let k ↦ i32 {
+                let f32 v ← w[[r, col0 + k]]
+
+                if v ≺ w_min then w_min ← v
+                if v ≻ w_max then w_max ← v
+            }
+        }
+        else {
+            for exclusive 128 let k ↦ i32 {
+                let f32 v ← w[[r, col0 + k]]
+
+                if v ≺ w_min then w_min ← v
+                if v ≻ w_max then w_max ← v
+            }
+        }
+
+        mut f32 bias_q ← w_min
+
+        if scale_mode ≡ SCALE_MODE_BF16 {
+            let u32 wb ← (w_min ↦ b32) ↦ u32
+            let u32 lsb ← (((wb ↦ b32) ⇒ 16 ∷ u32) ↦ u32) ∧ 1 ∷ u32
+            let u32 rb ← ((wb ↦ wrapping<u32>) + 32767 + (lsb ↦ wrapping<u32>)) ↦ u32
+            bias_q ← ((rb ∧ 4294901760 ∷ u32) ↦ b32) ↦ f32
+        }
+        elif scale_mode ≡ SCALE_MODE_F16 {
+            bias_q ← (w_min ↦ f16) ↦ f32
+        }
+
+        let f32 span ← w_max - bias_q
+        let f32 raw_scale ← when span ≻ 0.0 ∷ f32 then span ÷ q_max_f else 0.0 ∷ f32
+        mut f32 scale_q ← raw_scale
+
+        if scale_mode ≡ SCALE_MODE_BF16 {
+            let u32 sb ← (raw_scale ↦ b32) ↦ u32
+            let u32 lsb ← (((sb ↦ b32) ⇒ 16 ∷ u32) ↦ u32) ∧ 1 ∷ u32
+            let u32 rb ← ((sb ↦ wrapping<u32>) + 32767 + (lsb ↦ wrapping<u32>)) ↦ u32
+            scale_q ← ((rb ∧ 4294901760 ∷ u32) ↦ b32) ↦ f32
+        }
+        elif scale_mode ≡ SCALE_MODE_F16 {
+            scale_q ← (raw_scale ↦ f16) ↦ f32
+        }
+
+        scales[[r, g]] ← scale_q
+        biases[[r, g]] ← bias_q
+    }
+}
+
+# Packs 4 consecutive MXFP4 UE8M0 group-32 scale bytes little-endian into each u32.
+@ public
+kernel quantize_mxfp4_scales_u32<size Out, size In, size ScaleWords>(
+    tensor<f32, [Out, In]> w,
+    mut tensor<u32, [Out, ScaleWords]> scale_words,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 128 … 131072 and ScaleWords ∈ 1 … 1024 and group_size ≡ 32 panic "quantize_mxfp4_scales_u32: bounds"
+    assert (In ↦ i32) ≡ (ScaleWords ↦ i32) * 128 panic "quantize_mxfp4_scales_u32: invalid geometry"
+
+    for from scale_words at [r, sw] thread lane {
+        mut u32 packed ← 0 ∷ u32
+        let i32 g0 ← (sw ↦ i32) * 4
+
+        for exclusive 4 let lane_g ↦ i32 {
+            let i32 col0 ← (g0 + lane_g) * 32
+            mut f32 amax ← 0.0 ∷ f32
+
+            for exclusive 32 let k ↦ i32 {
+                let f32 v ← w[[r, col0 + k]]
+                let f32 a ← when v ≺ 0.0 ∷ f32 then -v else v
+
+                if a ≻ amax then amax ← a
+            }
+
+            mut u32 code ← 0 ∷ u32
+
+            if amax ≻ 0.0 ∷ f32 {
+                let u32 bits ← ((amax * 0.16666667 ∷ f32) ↦ b32) ↦ u32
+                let u32 exp_u ← shr_u32_local(bits, 23 ∷ u32) ∧ 255 ∷ u32
+                let u32 frac ← bits ∧ 8388607 ∷ u32
+                let u32 inc ← when frac ≢ 0 ∷ u32 then 1 ∷ u32 else 0 ∷ u32
+                mut u32 c ← ((exp_u ↦ wrapping<u32>) + (inc ↦ wrapping<u32>)) ↦ u32
+
+                if c ≺ 1 ∷ u32 {
+                    c ← 1 ∷ u32
+                }
+                elif c ≻ 254 ∷ u32 {
+                    c ← 254 ∷ u32
+                }
+
+                code ← c ∧ 255 ∷ u32
+            }
+
+            let u32 sh ← (lane_g * 8) ↦ wrapping<u32>
+            packed ← packed ∨ shl_u32_local(code, sh)
+        }
+
+        scale_words[[r, sw]] ← packed
+    }
+}
+
+# Packs 4 consecutive NVFP4 FP8 E4M3FN group-16 scale bytes little-endian into each u32.
+@ public
+kernel quantize_nvfp4_scales_u32<size Out, size In, size ScaleWords>(
+    tensor<f32, [Out, In]> w,
+    mut tensor<u32, [Out, ScaleWords]> scale_words,
+    f32 global_scale,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 64 … 131072 and ScaleWords ∈ 1 … 2048 and group_size ≡ 16 and global_scale ≻ 0.0 ∷ f32 panic "quantize_nvfp4_scales_u32: bounds"
+    assert (In ↦ i32) ≡ (ScaleWords ↦ i32) * 64 panic "quantize_nvfp4_scales_u32: invalid geometry"
+    let f32 inv_denom ← 1.0 ∷ f32 ÷ (6.0 ∷ f32 * global_scale)
+
+    for from scale_words at [r, sw] thread lane {
+        mut u32 packed ← 0 ∷ u32
+        let i32 g0 ← (sw ↦ i32) * 4
+
+        for exclusive 4 let lane_g ↦ i32 {
+            let i32 col0 ← (g0 + lane_g) * 16
+            mut f32 amax ← 0.0 ∷ f32
+
+            for exclusive 16 let k ↦ i32 {
+                let f32 v ← w[[r, col0 + k]]
+                let f32 a ← when v ≺ 0.0 ∷ f32 then -v else v
+
+                if a ≻ amax then amax ← a
+            }
+
+            let f32 sv ← amax * inv_denom
+            mut u32 code ← 0 ∷ u32
+
+            if sv ≽ 448.0 ∷ f32 {
+                code ← 126 ∷ u32
+            }
+            elif sv ≻ 0.0 ∷ f32 and sv ≺ 0.015625 ∷ f32 {
+                let f32 sub_f ← clamp_f32_local(sv * 512.0 ∷ f32, 0.0 ∷ f32, 8.0 ∷ f32) + 8388608.0 ∷ f32
+                code ← ((sub_f ↦ b32) ↦ u32) ∧ 15 ∷ u32
+            }
+            elif sv ≻ 0.0 ∷ f32 {
+                let u32 bits ← (sv ↦ b32) ↦ u32
+                let wrapping<i32> exp_f32 ← ((shr_u32_local(bits, 23 ∷ u32) ∧ 255 ∷ u32) ↦ wrapping<i32>) - 127
+                let u32 frac ← bits ∧ 8388607 ∷ u32
+                let u32 mant ← shr_u32_local(frac, 20 ∷ u32)
+                let u32 rem ← frac ∧ 1048575 ∷ u32
+                mut wrapping<i32> exp_fp8 ← exp_f32 + 7
+                mut wrapping<i32> m ← mant ↦ wrapping<i32>
+
+                if rem ≻ 524288 ∷ u32 or (rem ≡ 524288 ∷ u32 and (mant ∧ 1 ∷ u32) ≡ 1 ∷ u32) {
+                    m ← m + 1
+
+                    if (m ↦ i32) ≽ 8 {
+                        m ← 0
+                        exp_fp8 ← exp_fp8 + 1
+                    }
+                }
+
+                let i32 raw ← (exp_fp8 * 8 + m) ↦ i32
+                code ← clamp_i32_local(raw, 1, 126) ↦ wrapping<u32>
+            }
+
+            let u32 sh ← (lane_g * 8) ↦ wrapping<u32>
+            packed ← packed ∨ shl_u32_local(code, sh)
+        }
+
+        scale_words[[r, sw]] ← packed
+    }
+}

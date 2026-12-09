@@ -1,0 +1,1324 @@
++++ toml
+locale = "en"
+
++++ faber
+# Modular per-tensor quantization seam and device-neutral GPU encoders.
+#
+# Public import: import from "gradus:quant/quantize" let quantize
+#
+# --- Contract ------------------------------------------------------------
+#
+# Pure-Faber, pathless quantization module (no I/O, no norma:* imports):
+#   - Open format specification (`QuantTarget`: GroupAffine, MxFp4, NvFp4,
+#     and extensible Exl3 seam) with per-tensor policy & config metadata helpers.
+#   - Single-source device-neutral GPU encoders (CPU, Metal, CUDA):
+#       * GroupAffine u32-packed 4/6/8-bit with BF16/F16/F32 scales & biases
+#       * MXFP4 (E2M1 u32-packed + UE8M0 u8 group-32 scales)
+#       * NVFP4 (E2M1 u32-packed + FP8 E4M3FN u8 group-16 scales + f32 global scale)
+#   - GPU reconstruction & error-stat kernels producing exact per-tensor
+#     MSE, RMSE, max abs error, SNR (dB), and effective bpw receipts.
+
+@ public
+const i32 SCALE_MODE_F32 = 0
+
+@ public
+const i32 SCALE_MODE_BF16 = 1
+
+@ public
+const i32 SCALE_MODE_F16 = 2
+
+@ public
+union QuantizeError {
+    @ shared
+    string message
+
+    BadConfig,
+    BadShape,
+    BadFormat,
+    NonFinite
+}
+
+@ public
+union QuantTarget {
+    GroupAffine {
+        int bits
+        int group_size
+        string scale_dtype
+    },
+    MxFp4 {
+        int group_size
+    },
+    NvFp4 {
+        int group_size
+    },
+    Exl3 {
+        int bits
+        string layout
+        int k_parts
+    }
+}
+
+@ public
+class QuantPolicy {
+    let bool quantize_embeddings
+    let bool quantize_lm_head
+    let int min_elements
+}
+
+@ public
+class QuantReceipt {
+    let string tensor_name
+    let string target_name
+    let int out_features
+    let int in_features
+    let f64 mse
+    let f64 rmse
+    let f64 max_abs_err
+    let f64 snr_db
+    let f64 effective_bpw
+}
+
+@ public
+class QuantizedTensorSpec {
+    let string name
+    let string dtype
+    let list<int> shape
+}
+
+@ public
+class QuantizedTensorSet {
+    let string base_name
+    let QuantTarget target
+    let list<QuantizedTensorSpec> tensors
+    let QuantReceipt receipt
+}
+
+@ public
+class QuantSummary {
+    let int tensor_count
+    let int total_weights
+    let f64 mean_mse
+    let f64 max_abs_err
+    let f64 min_snr_db
+    let f64 weighted_bpw
+}
+
+# -------------------------------------------------------------------------
+# Target specification, policy, and metadata helpers
+# -------------------------------------------------------------------------
+
+@ public
+fn default_policy() → QuantPolicy {
+    return QuantPolicy { quantize_embeddings = false, quantize_lm_head = false, min_elements = 1024 }
+}
+
+@ public
+fn target_name(QuantTarget target) → string {
+    match target {
+        case GroupAffine let bits, ?, ? {
+            return "affine-§bit"(bits ↦ string)
+        }
+        case MxFp4 let ? {
+            return "mxfp4"
+        }
+        case NvFp4 let ? {
+            return "nvfp4"
+        }
+        case Exl3 let bits, ?, ? {
+            return "exl3-§bit"(bits ↦ string)
+        }
+    }
+}
+
+@ public
+fn target_from_name(string name, int group_size coalesce 64, string scale_dtype coalesce "BF16") → QuantTarget ⇥ QuantizeError {
+    if name ≡ "affine-4bit" then return validate_target(variant QuantTarget.GroupAffine { bits = 4, group_size = group_size, scale_dtype = scale_dtype })
+    if name ≡ "affine-6bit" then return validate_target(variant QuantTarget.GroupAffine { bits = 6, group_size = group_size, scale_dtype = scale_dtype })
+    if name ≡ "affine-8bit" then return validate_target(variant QuantTarget.GroupAffine { bits = 8, group_size = group_size, scale_dtype = scale_dtype })
+    if name ≡ "mxfp4" then return validate_target(variant QuantTarget.MxFp4 { group_size = 32 })
+    if name ≡ "nvfp4" then return validate_target(variant QuantTarget.NvFp4 { group_size = 16 })
+    if name ≡ "exl3-4bit" then return validate_target(variant QuantTarget.Exl3 { bits = 4, layout = "row_trellis_slab", k_parts = 16 })
+    if name ≡ "exl3-3bit" then return validate_target(variant QuantTarget.Exl3 { bits = 3, layout = "row_trellis_slab", k_parts = 16 })
+    if name ≡ "exl3-2bit" then return validate_target(variant QuantTarget.Exl3 { bits = 2, layout = "row_trellis_slab", k_parts = 16 })
+
+    throw variant BadFormat { message = "unsupported quantization target: §"(name) }
+}
+
+@ public
+fn validate_target(QuantTarget target) → QuantTarget ⇥ QuantizeError {
+    match target {
+        case GroupAffine let bits, group_size, scale_dtype {
+            require bits ≡ 4 or bits ≡ 6 or bits ≡ 8 throw variant BadConfig { message = "GroupAffine encoder supports 4, 6, or 8 bits" }
+
+            require group_size ≡ 32 or group_size ≡ 64 or group_size ≡ 128 throw variant BadConfig { message = "GroupAffine group_size must be 32, 64, or 128" }
+
+            require scale_dtype ≡ "BF16" or scale_dtype ≡ "F16" or scale_dtype ≡ "F32" throw variant BadConfig { message = "GroupAffine scale_dtype must be BF16, F16, or F32" }
+
+            return target
+        }
+        case MxFp4 let group_size {
+            require group_size ≡ 32 throw variant BadConfig { message = "MXFP4 requires group_size == 32" }
+
+            return target
+        }
+        case NvFp4 let group_size {
+            require group_size ≡ 16 throw variant BadConfig { message = "NVFP4 requires group_size == 16" }
+
+            return target
+        }
+        case Exl3 let bits, ?, k_parts {
+            require bits ∈ 2 … 4 throw variant BadConfig { message = "EXL3 bits must be 2, 3, or 4" }
+
+            require k_parts ≽ 1 and k_parts ≼ 64 and k_parts ∧ k_parts - 1 ≡ 0 throw variant BadConfig { message = "EXL3 k_parts must be a power of two in 1..64" }
+
+            return target
+        }
+    }
+}
+
+@ public
+fn scale_mode_for_dtype(string scale_dtype) → i32 ⇥ QuantizeError {
+    if scale_dtype ≡ "F32" then return SCALE_MODE_F32
+    if scale_dtype ≡ "BF16" then return SCALE_MODE_BF16
+    if scale_dtype ≡ "F16" then return SCALE_MODE_F16
+
+    throw variant BadConfig { message = "unsupported scale dtype: §"(scale_dtype) }
+}
+
+fn ends_with(string s, string suffix) → bool {
+    let int sl ← s.length()
+    let int su ← suffix.length()
+
+    if sl ≺ su then return false
+
+    return (s.slice(sl - su, sl) ⊥ "") ≡ suffix
+}
+
+fn contains_substr(string s, string needle) → bool {
+    let int sl ← s.length()
+    let int nl ← needle.length()
+
+    if nl ≡ 0 then return true
+    if sl ≺ nl then return false
+
+    for exclusive sl - nl + 1 let i {
+        if (s.slice(i, i + nl) ⊥ "") ≡ needle then return true
+    }
+
+    return false
+}
+
+@ public
+fn should_quantize_tensor(string name, list<int> shape, QuantTarget target, QuantPolicy policy) → bool {
+    if shape.length() ≢ 2 then return false
+    if ¬ ends_with(name, ".weight") then return false
+
+    let int rows ← shape.get(0) coalesce 0
+    let int cols ← shape.get(1) coalesce 0
+
+    if rows ≺ 1 or cols ≺ 1 then return false
+    if rows * cols ≺ policy.min_elements then return false
+    if contains_substr(name, "norm") then return false
+    if ¬ policy.quantize_embeddings and contains_substr(name, "embed_tokens") then return false
+    if ¬ policy.quantize_lm_head and contains_substr(name, "lm_head") then return false
+
+    match target {
+        case GroupAffine let bits, group_size, ? {
+            return cols % group_size ≡ 0 and (cols * bits) % 32 ≡ 0
+        }
+        case MxFp4 let group_size {
+            return cols % group_size ≡ 0 and cols % 8 ≡ 0
+        }
+        case NvFp4 let group_size {
+            return cols % group_size ≡ 0 and cols % 8 ≡ 0
+        }
+        case Exl3 let bits, ?, k_parts {
+            let int unit ← when bits ≡ 3 then 32 else 16
+            return rows % 32 ≡ 0 and cols % 128 ≡ 0 and cols % (k_parts * unit) ≡ 0
+        }
+    }
+}
+
+@ public
+fn effective_bpw_for_target(QuantTarget target) → f64 {
+    match target {
+        case GroupAffine let bits, group_size, scale_dtype {
+            let f64 sb_bits ← when scale_dtype ≡ "F32" then 64.0 else 32.0
+            return (bits ↦ f64) + sb_bits ÷ (group_size ↦ f64)
+        }
+        case MxFp4 let group_size {
+            return 4.0 + 8.0 ÷ (group_size ↦ f64)
+        }
+        case NvFp4 let group_size {
+            return 4.0 + 8.0 ÷ (group_size ↦ f64)
+        }
+        case Exl3 let bits, ?, ? {
+            return bits ↦ f64
+        }
+    }
+}
+
+@ public
+fn plan_quantized_tensors(string module_prefix, int out_features, int in_features, QuantTarget target) → list<QuantizedTensorSpec> ⇥ QuantizeError {
+    let QuantTarget valid ← validate_target(target)
+
+    require out_features ≽ 1 and in_features ≽ 1 throw variant BadShape { message = "tensor dimensions must be positive" }
+
+    match valid {
+        case GroupAffine let bits, group_size, scale_dtype {
+            require in_features % group_size ≡ 0 and (in_features * bits) % 32 ≡ 0 throw variant BadShape { message = "GroupAffine requires in_features divisible by group_size and 32/gcd(bits,32)" }
+
+            let int packed_cols ← in_features * bits / 32
+            let int group_cols ← in_features / group_size
+            return [
+                QuantizedTensorSpec { name = "§.weight"(module_prefix), dtype = "U32", shape = [out_features, packed_cols] },
+                QuantizedTensorSpec { name = "§.scales"(module_prefix), dtype = scale_dtype, shape = [out_features, group_cols] },
+                QuantizedTensorSpec { name = "§.biases"(module_prefix), dtype = scale_dtype, shape = [out_features, group_cols] }
+            ]
+        }
+        case MxFp4 let group_size {
+            require in_features % group_size ≡ 0 and in_features % 8 ≡ 0 throw variant BadShape { message = "MXFP4 requires in_features divisible by 32" }
+
+            return [
+                QuantizedTensorSpec { name = "§.weight"(module_prefix), dtype = "U32", shape = [out_features, in_features / 8] },
+                QuantizedTensorSpec { name = "§.scales"(module_prefix), dtype = "U8", shape = [out_features, in_features / group_size] }
+            ]
+        }
+        case NvFp4 let group_size {
+            require in_features % group_size ≡ 0 and in_features % 8 ≡ 0 throw variant BadShape { message = "NVFP4 requires in_features divisible by 16" }
+
+            return [
+                QuantizedTensorSpec { name = "§.weight"(module_prefix), dtype = "U32", shape = [out_features, in_features / 8] },
+                QuantizedTensorSpec { name = "§.scales"(module_prefix), dtype = "U8", shape = [out_features, in_features / group_size] }
+            ]
+        }
+        case Exl3 let bits, ?, ? {
+            require out_features % 32 ≡ 0 and in_features % 128 ≡ 0 throw variant BadShape { message = "EXL3 requires out_features % 32 == 0 and in_features % 128 == 0" }
+
+            let int w_flat ← out_features * in_features * bits / 32
+            return [
+                QuantizedTensorSpec { name = "§.w_slab"(module_prefix), dtype = "U32", shape = [w_flat] },
+                QuantizedTensorSpec { name = "§.suh"(module_prefix), dtype = "F32", shape = [in_features] },
+                QuantizedTensorSpec { name = "§.svh"(module_prefix), dtype = "F32", shape = [out_features] },
+                QuantizedTensorSpec { name = "§.scale"(module_prefix), dtype = "F32", shape = [1] }
+            ]
+        }
+    }
+}
+
+@ public
+fn config_quantization_json(QuantTarget target) → string ⇥ QuantizeError {
+    let QuantTarget valid ← validate_target(target)
+
+    match valid {
+        case GroupAffine let bits, group_size, ? {
+            return "{\"bits\":§,\"group_size\":§,\"mode\":\"affine\"}"(bits ↦ string, group_size ↦ string)
+        }
+        case MxFp4 let group_size {
+            return "{\"bits\":4,\"group_size\":§,\"mode\":\"mxfp4\"}"(group_size ↦ string)
+        }
+        case NvFp4 let group_size {
+            return "{\"bits\":4,\"group_size\":§,\"mode\":\"nvfp4\"}"(group_size ↦ string)
+        }
+        case Exl3 let bits, layout, k_parts {
+            return "{\"bits\":§,\"k_parts\":§,\"layout\":\"§\",\"mode\":\"exl3\"}"(bits ↦ string, k_parts ↦ string, layout)
+        }
+    }
+}
+
+@ public
+fn compute_receipt_from_stats(string tensor_name, QuantTarget target, int out_features, int in_features, f64 sum_sq_err, f64 sum_sq_ref, f64 max_abs_err) → QuantReceipt {
+    let int n ← out_features * in_features
+    let f64 denom ← when n ≻ 0 then n ↦ f64 else 1.0
+    let f64 mse ← sum_sq_err ÷ denom
+    let f64 rmse ← √ mse
+    mut f64 snr_db ← 120.0
+
+    if sum_sq_err ≻ 1.0e-30 {
+        let f64 ratio ← when sum_sq_ref ≻ 1.0e-30 then sum_sq_ref ÷ sum_sq_err else 1.0e-12
+        snr_db ← 10.0 * ln (ratio) ÷ 2.302585092994046
+    }
+
+    return QuantReceipt {
+        tensor_name = tensor_name,
+        target_name = target_name(target),
+        out_features = out_features,
+        in_features = in_features,
+        mse = mse,
+        rmse = rmse,
+        max_abs_err = max_abs_err,
+        snr_db = snr_db,
+        effective_bpw = effective_bpw_for_target(target)
+    }
+}
+
+@ public
+fn summarize_receipts(list<QuantReceipt> receipts) → QuantSummary {
+    mut int total_w ← 0
+    mut f64 sum_mse_w ← 0.0
+    mut f64 max_err ← 0.0
+    mut f64 min_snr ← 1.0e9
+    mut f64 sum_bpw_w ← 0.0
+
+    for from receipts let r {
+        let int w ← r.out_features * r.in_features
+        let f64 wf ← w ↦ f64
+        total_w ← total_w + w
+        sum_mse_w ← sum_mse_w + r.mse * wf
+        sum_bpw_w ← sum_bpw_w + r.effective_bpw * wf
+
+        if r.max_abs_err ≻ max_err then max_err ← r.max_abs_err
+        if r.snr_db ≺ min_snr then min_snr ← r.snr_db
+    }
+
+    let f64 denom ← when total_w ≻ 0 then total_w ↦ f64 else 1.0
+    let f64 final_min_snr ← when receipts.length() ≻ 0 then min_snr else 0.0
+    return QuantSummary {
+        tensor_count = receipts.length(),
+        total_weights = total_w,
+        mean_mse = sum_mse_w ÷ denom,
+        max_abs_err = max_err,
+        min_snr_db = final_min_snr,
+        weighted_bpw = sum_bpw_w ÷ denom
+    }
+}
+
+# -------------------------------------------------------------------------
+# Device-neutral scalar rounding & FP4/FP8/UE8M0 encoding helpers
+# -------------------------------------------------------------------------
+
+kernel clamp_i32(i32 v, i32 lo, i32 hi) → i32 {
+    if v ≺ lo then return lo
+    if v ≻ hi then return hi
+
+    return v
+}
+
+kernel clamp_f32(f32 v, f32 lo, f32 hi) → f32 {
+    if v ≺ lo then return lo
+    if v ≻ hi then return hi
+
+    return v
+}
+
+kernel affine_scaled_bias_f32(f32 w, f32 inv_scale, f32 bias, f32 q_max_f) → f32 {
+    if inv_scale ≼ 0.0 ∷ f32 then return 8388608.0 ∷ f32
+
+    return clamp_f32((w - bias) * inv_scale, 0.0 ∷ f32, q_max_f) + 8388608.0 ∷ f32
+}
+
+kernel encode_e2m1_nibble(f32 v) → u32 {
+    let u32 sign ← when v ≺ 0.0 ∷ f32 then 8 ∷ u32 else 0 ∷ u32
+    let f32 a ← v.abs()
+
+    if a ≺ 0.25 ∷ f32 then return 0 ∷ u32
+    if a ≺ 0.75 ∷ f32 then return sign ∨ 1 ∷ u32
+    if a ≺ 1.25 ∷ f32 then return sign ∨ 2 ∷ u32
+    if a ≺ 1.75 ∷ f32 then return sign ∨ 3 ∷ u32
+    if a ≺ 2.5 ∷ f32 then return sign ∨ 4 ∷ u32
+    if a ≺ 3.5 ∷ f32 then return sign ∨ 5 ∷ u32
+    if a ≺ 5.0 ∷ f32 then return sign ∨ 6 ∷ u32
+
+    return sign ∨ 7 ∷ u32
+}
+
+kernel decode_e2m1_nibble(u32 nib) → f32 {
+    let u32 mag ← nib ∧ 7 ∷ u32
+    mut f32 v ← 0.0 ∷ f32
+
+    if mag ≡ 1 ∷ u32 {
+        v ← 0.5 ∷ f32
+    }
+    elif mag ≡ 2 ∷ u32 {
+        v ← 1.0 ∷ f32
+    }
+    elif mag ≡ 3 ∷ u32 {
+        v ← 1.5 ∷ f32
+    }
+    elif mag ≡ 4 ∷ u32 {
+        v ← 2.0 ∷ f32
+    }
+    elif mag ≡ 5 ∷ u32 {
+        v ← 3.0 ∷ f32
+    }
+    elif mag ≡ 6 ∷ u32 {
+        v ← 4.0 ∷ f32
+    }
+    elif mag ≡ 7 ∷ u32 {
+        v ← 6.0 ∷ f32
+    }
+
+    return when (nib ∧ 8 ∷ u32) ≢ 0 ∷ u32 then -v else v
+}
+
+kernel shl_u32(u32 v, u32 sh) → u32 {
+    return ((v ↦ b32) ⇐ (sh ∧ 31 ∷ u32)) ↦ u32
+}
+
+kernel shr_u32(u32 v, u32 sh) → u32 {
+    return ((v ↦ b32) ⇒ (sh ∧ 31 ∷ u32)) ↦ u32
+}
+
+kernel decode_ue8m0_f32(u8 code) → f32 {
+    let u32 c ← code ↦ u32
+
+    if c ≡ 0 ∷ u32 then return 0.0 ∷ f32
+    if c ≽ 255 ∷ u32 then return 0.0 ∷ f32
+
+    return (shl_u32(c, 23 ∷ u32) ↦ b32) ↦ f32
+}
+
+kernel decode_fp8_e4m3fn_pos(u8 code) → f32 {
+    let u32 c ← (code ↦ u32) ∧ 127 ∷ u32
+
+    if c ≡ 0 ∷ u32 or c ≡ 127 ∷ u32 then return 0.0 ∷ f32
+
+    let u32 exp_bits ← shr_u32(c, 3 ∷ u32)
+    let u32 mant ← c ∧ 7 ∷ u32
+
+    if exp_bits ≡ 0 ∷ u32 {
+        return (mant ↦ f32) * 0.001953125 ∷ f32
+    }
+
+    let u32 f32_exp ← ((exp_bits ↦ wrapping<u32>) + 120) ↦ u32
+    let u32 f32_bits ← shl_u32(f32_exp, 23 ∷ u32) ∨ shl_u32(mant, 20 ∷ u32)
+    return (f32_bits ↦ b32) ↦ f32
+}
+
+# -------------------------------------------------------------------------
+# GroupAffine GPU packer, half-float scale packers, and reconstructor
+# (Parameter estimation lives in gradus:quant/quantize_params.)
+# -------------------------------------------------------------------------
+
+kernel div_by_group(i32 c, i32 group_size) → i32 {
+    if group_size ≡ 16 then return c / 16
+    if group_size ≡ 32 then return c / 32
+    if group_size ≡ 64 then return c / 64
+
+    return c / 128
+}
+
+kernel pack_6bit_lane(i32 lane_w, u32 q0, u32 q1, u32 q2, u32 q3, u32 q4, u32 q5) → u32 {
+    if lane_w ≡ 0 {
+        return q0 ∨ shl_u32(q1, 6 ∷ u32) ∨ shl_u32(q2, 12 ∷ u32) ∨ shl_u32(q3, 18 ∷ u32) ∨ shl_u32(q4, 24 ∷ u32) ∨ shl_u32(q5 ∧ 3 ∷ u32, 30 ∷ u32)
+    }
+
+    if lane_w ≡ 1 {
+        return shr_u32(q0, 2 ∷ u32) ∨ shl_u32(q1, 4 ∷ u32) ∨ shl_u32(q2, 10 ∷ u32) ∨ shl_u32(q3, 16 ∷ u32) ∨ shl_u32(q4, 22 ∷ u32) ∨ shl_u32(q5 ∧ 15 ∷ u32, 28 ∷ u32)
+    }
+
+    return shr_u32(q0, 4 ∷ u32) ∨ shl_u32(q1, 2 ∷ u32) ∨ shl_u32(q2, 8 ∷ u32) ∨ shl_u32(q3, 14 ∷ u32) ∨ shl_u32(q4, 20 ∷ u32) ∨ shl_u32(q5, 26 ∷ u32)
+}
+
+@ public
+kernel quantize_group_affine_pack_u32<size Out, size In, size PackedCols, size Groups>(
+    tensor<f32, [Out, In]> w,
+    tensor<f32, [Out, Groups]> scales,
+    tensor<f32, [Out, Groups]> biases,
+    mut tensor<u32, [Out, PackedCols]> packed,
+    i32 bits,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 16 … 131072 and PackedCols ∈ 2 … 32768 and Groups ∈ 1 … 8192 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and group_size ∈ 16 … 256 panic "quantize_group_affine_pack_u32: bounds"
+    assert (In ↦ i32) ≡ (Groups ↦ i32) * group_size and (PackedCols ↦ i32) * 32 ≡ (In ↦ i32) * bits panic "quantize_group_affine_pack_u32: invalid geometry"
+
+    for from packed at [r, w_idx] thread lane {
+        let i32 wi ← w_idx ↦ i32
+        mut u32 out_word ← 0 ∷ u32
+
+        if bits ≡ 4 {
+            let i32 c0 ← wi * 8
+            let i32 g ← div_by_group(c0, group_size)
+            let f32 s ← scales[[r, g]]
+            let f32 inv_s ← when s ≻ 0.0 ∷ f32 then 1.0 ∷ f32 ÷ s else 0.0 ∷ f32
+            let f32 b ← biases[[r, g]]
+
+            for exclusive 8 let k ↦ i32 {
+                let f32 v ← w[[r, c0 + k]]
+                let f32 biased ← affine_scaled_bias_f32(v, inv_s, b, 15.0 ∷ f32)
+                let u32 q ← ((biased ↦ b32) ↦ u32) ∧ 15 ∷ u32
+                let u32 sh ← (k * 4) ↦ wrapping<u32>
+                out_word ← out_word ∨ shl_u32(q, sh)
+            }
+        }
+        elif bits ≡ 8 {
+            let i32 c0 ← wi * 4
+            let i32 g ← div_by_group(c0, group_size)
+            let f32 s ← scales[[r, g]]
+            let f32 inv_s ← when s ≻ 0.0 ∷ f32 then 1.0 ∷ f32 ÷ s else 0.0 ∷ f32
+            let f32 b ← biases[[r, g]]
+
+            for exclusive 4 let k ↦ i32 {
+                let f32 v ← w[[r, c0 + k]]
+                let f32 biased ← affine_scaled_bias_f32(v, inv_s, b, 255.0 ∷ f32)
+                let u32 q ← ((biased ↦ b32) ↦ u32) ∧ 255 ∷ u32
+                let u32 sh ← (k * 8) ↦ wrapping<u32>
+                out_word ← out_word ∨ shl_u32(q, sh)
+            }
+        }
+        else {
+            let i32 blk ← wi / 3
+            let i32 lane_w ← wi % 3
+            let i32 base ← blk * 16 + lane_w * 5
+            let i32 g ← div_by_group(blk * 16, group_size)
+            let f32 s ← scales[[r, g]]
+            let f32 inv_s ← when s ≻ 0.0 ∷ f32 then 1.0 ∷ f32 ÷ s else 0.0 ∷ f32
+            let f32 b ← biases[[r, g]]
+            let f32 w0 ← w[[r, base]]
+            let f32 w1 ← w[[r, base + 1]]
+            let f32 w2 ← w[[r, base + 2]]
+            let f32 w3 ← w[[r, base + 3]]
+            let f32 w4 ← w[[r, base + 4]]
+            let f32 w5 ← w[[r, base + 5]]
+            let u32 q0 ← ((affine_scaled_bias_f32(w0, inv_s, b, 63.0 ∷ f32) ↦ b32) ↦ u32) ∧ 63 ∷ u32
+            let u32 q1 ← ((affine_scaled_bias_f32(w1, inv_s, b, 63.0 ∷ f32) ↦ b32) ↦ u32) ∧ 63 ∷ u32
+            let u32 q2 ← ((affine_scaled_bias_f32(w2, inv_s, b, 63.0 ∷ f32) ↦ b32) ↦ u32) ∧ 63 ∷ u32
+            let u32 q3 ← ((affine_scaled_bias_f32(w3, inv_s, b, 63.0 ∷ f32) ↦ b32) ↦ u32) ∧ 63 ∷ u32
+            let u32 q4 ← ((affine_scaled_bias_f32(w4, inv_s, b, 63.0 ∷ f32) ↦ b32) ↦ u32) ∧ 63 ∷ u32
+            let u32 q5 ← ((affine_scaled_bias_f32(w5, inv_s, b, 63.0 ∷ f32) ↦ b32) ↦ u32) ∧ 63 ∷ u32
+            out_word ← pack_6bit_lane(lane_w, q0, q1, q2, q3, q4, q5)
+        }
+
+        packed[[r, w_idx]] ← out_word
+    }
+}
+
+@ public
+kernel dequantize_group_affine_u32<size Out, size In, size PackedCols, size Groups>(
+    tensor<u32, [Out, PackedCols]> packed,
+    tensor<f32, [Out, Groups]> scales,
+    tensor<f32, [Out, Groups]> biases,
+    mut tensor<f32, [Out, In]> w_hat,
+    i32 bits,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 16 … 131072 and PackedCols ∈ 2 … 32768 and Groups ∈ 1 … 8192 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and group_size ∈ 16 … 256 panic "dequantize_group_affine_u32: bounds"
+    assert (In ↦ i32) ≡ (Groups ↦ i32) * group_size and (PackedCols ↦ i32) * 32 ≡ (In ↦ i32) * bits panic "dequantize_group_affine_u32: invalid geometry"
+    mut u32 mask ← 255 ∷ u32
+
+    if bits ≡ 4 {
+        mask ← 15 ∷ u32
+    }
+    elif bits ≡ 6 {
+        mask ← 63 ∷ u32
+    }
+
+    for from w_hat at [r, c] thread lane {
+        let i32 ci ← c ↦ i32
+        let i32 bit_pos ← ci * bits
+        let i32 wi ← bit_pos / 32
+        let i32 sh ← bit_pos % 32
+        let u32 shu ← sh ↦ wrapping<u32>
+        let u32 w0 ← packed[[r, wi]]
+        mut u32 q ← 0 ∷ u32
+
+        if sh + bits ≼ 32 {
+            q ← shr_u32(w0, shu) ∧ mask
+        }
+        else {
+            let u32 w1 ← packed[[r, wi + 1]]
+            let u32 lsh ← (32 - sh) ↦ wrapping<u32>
+            q ← (shr_u32(w0, shu) ∨ shl_u32(w1, lsh)) ∧ mask
+        }
+
+        let i32 g ← div_by_group(ci, group_size)
+        w_hat[[r, c]] ← (q ↦ f32) * scales[[r, g]] + biases[[r, g]]
+    }
+}
+
+@ public
+kernel pack_f32_to_bf16_u32<size Out, size Cols, size HalfCols>(tensor<f32, [Out, Cols]> src, mut tensor<u32, [Out, HalfCols]> dst) → void {
+    assert Out ∈ 1 … 2097152 and Cols ∈ 2 … 131072 and HalfCols ∈ 1 … 65536 panic "pack_f32_to_bf16_u32: bounds"
+    assert (Cols ↦ i32) ≡ (HalfCols ↦ i32) * 2 panic "pack_f32_to_bf16_u32: invalid geometry"
+
+    for from dst at [r, hc] thread lane {
+        let i32 c0 ← (hc ↦ i32) * 2
+        let u32 lo ← (((src[[r, c0]] ↦ bf16) ↦ b16) ↦ u16) ↦ u32
+        let u32 hi ← (((src[[r, c0 + 1]] ↦ bf16) ↦ b16) ↦ u16) ↦ u32
+        dst[[r, hc]] ← lo ∨ shl_u32(hi, 16 ∷ u32)
+    }
+}
+
+@ public
+kernel pack_f32_to_f16_u32<size Out, size Cols, size HalfCols>(tensor<f32, [Out, Cols]> src, mut tensor<u32, [Out, HalfCols]> dst) → void {
+    assert Out ∈ 1 … 2097152 and Cols ∈ 2 … 131072 and HalfCols ∈ 1 … 65536 panic "pack_f32_to_f16_u32: bounds"
+    assert (Cols ↦ i32) ≡ (HalfCols ↦ i32) * 2 panic "pack_f32_to_f16_u32: invalid geometry"
+
+    for from dst at [r, hc] thread lane {
+        let i32 c0 ← (hc ↦ i32) * 2
+        let u32 lo ← (((src[[r, c0]] ↦ f16) ↦ b16) ↦ u16) ↦ u32
+        let u32 hi ← (((src[[r, c0 + 1]] ↦ f16) ↦ b16) ↦ u16) ↦ u32
+        dst[[r, hc]] ← lo ∨ shl_u32(hi, 16 ∷ u32)
+    }
+}
+
+# -------------------------------------------------------------------------
+# MXFP4 (E2M1 u32-packed + UE8M0 group-32 scales) GPU encoder & decoder
+# -------------------------------------------------------------------------
+
+@ public
+kernel quantize_mxfp4_scales<size Out, size In, size Groups>(tensor<f32, [Out, In]> w, mut tensor<u8, [Out, Groups]> scales, i32 group_size) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 32 … 131072 and Groups ∈ 1 … 4096 and group_size ≡ 32 panic "quantize_mxfp4_scales: bounds"
+    assert (In ↦ i32) ≡ (Groups ↦ i32) * 32 panic "quantize_mxfp4_scales: invalid geometry"
+
+    for from scales at [r, g] thread lane {
+        let i32 col0 ← (g ↦ i32) * 32
+        mut f32 amax ← 0.0 ∷ f32
+
+        for exclusive 32 let k ↦ i32 {
+            let f32 v ← w[[r, col0 + k]]
+            let f32 a ← when v ≺ 0.0 ∷ f32 then -v else v
+
+            if a ≻ amax then amax ← a
+        }
+
+        if amax ≼ 0.0 ∷ f32 {
+            scales[[r, g]] ← 0 ∷ u8
+        }
+        else {
+            let u32 bits ← ((amax * 0.16666667 ∷ f32) ↦ b32) ↦ u32
+            let u32 exp_u ← shr_u32(bits, 23 ∷ u32) ∧ 255 ∷ u32
+            let u32 frac ← bits ∧ 8388607 ∷ u32
+            let u32 inc ← when frac ≢ 0 ∷ u32 then 1 ∷ u32 else 0 ∷ u32
+            mut u32 c ← ((exp_u ↦ wrapping<u32>) + (inc ↦ wrapping<u32>)) ↦ u32
+
+            if c ≺ 1 ∷ u32 {
+                c ← 1 ∷ u32
+            }
+            elif c ≻ 254 ∷ u32 {
+                c ← 254 ∷ u32
+            }
+
+            scales[[r, g]] ← c ↦ wrapping<u8>
+        }
+    }
+}
+
+@ public
+kernel quantize_mxfp4_pack_u32<size Out, size In, size PackedCols, size Groups>(
+    tensor<f32, [Out, In]> w,
+    tensor<u8, [Out, Groups]> scales,
+    mut tensor<u32, [Out, PackedCols]> packed,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 32 … 131072 and PackedCols ∈ 4 … 16384 and Groups ∈ 1 … 4096 and group_size ≡ 32 panic "quantize_mxfp4_pack_u32: bounds"
+    assert (In ↦ i32) ≡ (PackedCols ↦ i32) * 8 and (In ↦ i32) ≡ (Groups ↦ i32) * 32 panic "quantize_mxfp4_pack_u32: invalid geometry"
+
+    for from packed at [r, w_idx] thread lane {
+        let i32 c0 ← (w_idx ↦ i32) * 8
+        let i32 g ← c0 / 32
+        let f32 s ← decode_ue8m0_f32(scales[[r, g]])
+        let f32 inv_s ← when s ≻ 0.0 ∷ f32 then 1.0 ∷ f32 ÷ s else 0.0 ∷ f32
+        mut u32 acc ← 0 ∷ u32
+
+        for exclusive 8 let k ↦ i32 {
+            let u32 nib ← encode_e2m1_nibble(w[[r, c0 + k]] * inv_s)
+            let u32 sh ← (k * 4) ↦ wrapping<u32>
+            acc ← acc ∨ shl_u32(nib, sh)
+        }
+
+        packed[[r, w_idx]] ← acc
+    }
+}
+
+@ public
+kernel dequantize_mxfp4_u32<size Out, size In, size PackedCols, size Groups>(
+    tensor<u32, [Out, PackedCols]> packed,
+    tensor<u8, [Out, Groups]> scales,
+    mut tensor<f32, [Out, In]> w_hat,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 32 … 131072 and PackedCols ∈ 4 … 16384 and Groups ∈ 1 … 4096 and group_size ≡ 32 panic "dequantize_mxfp4_u32: bounds"
+    assert (In ↦ i32) ≡ (PackedCols ↦ i32) * 8 and (In ↦ i32) ≡ (Groups ↦ i32) * 32 panic "dequantize_mxfp4_u32: invalid geometry"
+
+    for from w_hat at [r, c] thread lane {
+        let i32 ci ← c ↦ i32
+        let u32 word ← packed[[r, ci / 8]]
+        let u32 sh ← ((ci ∧ 7) * 4) ↦ wrapping<u32>
+        let u32 nib ← shr_u32(word, sh) ∧ 15 ∷ u32
+        let f32 s ← decode_ue8m0_f32(scales[[r, ci / 32]])
+        w_hat[[r, c]] ← decode_e2m1_nibble(nib) * s
+    }
+}
+
+@ public
+kernel quantize_mxfp4_pack_u32_s32<size Out, size In, size PackedCols, size ScaleWords>(
+    tensor<f32, [Out, In]> w,
+    tensor<u32, [Out, ScaleWords]> scale_words,
+    mut tensor<u32, [Out, PackedCols]> packed,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 128 … 131072 and PackedCols ∈ 16 … 16384 and ScaleWords ∈ 1 … 1024 and group_size ≡ 32 panic "quantize_mxfp4_pack_u32_s32: bounds"
+    assert (In ↦ i32) ≡ (PackedCols ↦ i32) * 8 and (In ↦ i32) ≡ (ScaleWords ↦ i32) * 128 panic "quantize_mxfp4_pack_u32_s32: invalid geometry"
+
+    for from packed at [r, w_idx] thread lane {
+        let i32 c0 ← (w_idx ↦ i32) * 8
+        let i32 g ← c0 / 32
+        let u32 sw ← scale_words[[r, g / 4]]
+        let u32 byte_sh ← ((g ∧ 3) * 8) ↦ wrapping<u32>
+        let u8 sc ← (shr_u32(sw, byte_sh) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        let f32 s ← decode_ue8m0_f32(sc)
+        let f32 inv_s ← when s ≻ 0.0 ∷ f32 then 1.0 ∷ f32 ÷ s else 0.0 ∷ f32
+        mut u32 acc ← 0 ∷ u32
+
+        for exclusive 8 let k ↦ i32 {
+            let f32 v ← w[[r, c0 + k]]
+            let u32 nib ← encode_e2m1_nibble(v * inv_s)
+            let u32 sh ← (k * 4) ↦ wrapping<u32>
+            acc ← acc ∨ shl_u32(nib, sh)
+        }
+
+        packed[[r, w_idx]] ← acc
+    }
+}
+
+@ public
+kernel dequantize_mxfp4_u32_s32<size Out, size In, size PackedCols, size ScaleWords>(
+    tensor<u32, [Out, PackedCols]> packed,
+    tensor<u32, [Out, ScaleWords]> scale_words,
+    mut tensor<f32, [Out, In]> w_hat,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 128 … 131072 and PackedCols ∈ 16 … 16384 and ScaleWords ∈ 1 … 1024 and group_size ≡ 32 panic "dequantize_mxfp4_u32_s32: bounds"
+    assert (In ↦ i32) ≡ (PackedCols ↦ i32) * 8 and (In ↦ i32) ≡ (ScaleWords ↦ i32) * 128 panic "dequantize_mxfp4_u32_s32: invalid geometry"
+
+    for from w_hat at [r, c] thread lane {
+        let i32 ci ← c ↦ i32
+        let u32 word ← packed[[r, ci / 8]]
+        let u32 sh ← ((ci ∧ 7) * 4) ↦ wrapping<u32>
+        let u32 nib ← shr_u32(word, sh) ∧ 15 ∷ u32
+        let i32 g ← ci / 32
+        let u32 sw ← scale_words[[r, g / 4]]
+        let u32 byte_sh ← ((g ∧ 3) * 8) ↦ wrapping<u32>
+        let u8 sc ← (shr_u32(sw, byte_sh) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        let f32 s ← decode_ue8m0_f32(sc)
+        w_hat[[r, c]] ← decode_e2m1_nibble(nib) * s
+    }
+}
+
+# -------------------------------------------------------------------------
+# NVFP4 (E2M1 u32-packed + FP8 E4M3FN group-16 scales + f32 global scale)
+# -------------------------------------------------------------------------
+
+@ public
+kernel quantize_nvfp4_scales<size Out, size In, size Groups>(
+    tensor<f32, [Out, In]> w,
+    mut tensor<u8, [Out, Groups]> scales,
+    f32 global_scale,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 16 … 131072 and Groups ∈ 1 … 8192 and group_size ≡ 16 and global_scale ≻ 0.0 ∷ f32 panic "quantize_nvfp4_scales: bounds"
+    assert (In ↦ i32) ≡ (Groups ↦ i32) * 16 panic "quantize_nvfp4_scales: invalid geometry"
+    let f32 inv_denom ← 1.0 ∷ f32 ÷ (6.0 ∷ f32 * global_scale)
+
+    for from scales at [r, g] thread lane {
+        let i32 col0 ← (g ↦ i32) * 16
+        mut f32 amax ← 0.0 ∷ f32
+
+        for exclusive 16 let k ↦ i32 {
+            let f32 v ← w[[r, col0 + k]]
+            let f32 a ← when v ≺ 0.0 ∷ f32 then -v else v
+
+            if a ≻ amax then amax ← a
+        }
+
+        let f32 sv ← amax * inv_denom
+
+        if sv ≼ 0.0 ∷ f32 {
+            scales[[r, g]] ← 0 ∷ u8
+        }
+        elif sv ≽ 448.0 ∷ f32 {
+            scales[[r, g]] ← 126 ∷ u8
+        }
+        elif sv ≺ 0.015625 ∷ f32 {
+            let f32 sub_f ← clamp_f32(sv * 512.0 ∷ f32, 0.0 ∷ f32, 8.0 ∷ f32) + 8388608.0 ∷ f32
+            let u32 sub_u ← ((sub_f ↦ b32) ↦ u32) ∧ 15 ∷ u32
+            scales[[r, g]] ← sub_u ↦ wrapping<u8>
+        }
+        else {
+            let u32 bits ← (sv ↦ b32) ↦ u32
+            let wrapping<i32> exp_f32 ← ((shr_u32(bits, 23 ∷ u32) ∧ 255 ∷ u32) ↦ wrapping<i32>) - 127
+            let u32 frac ← bits ∧ 8388607 ∷ u32
+            let u32 mant ← shr_u32(frac, 20 ∷ u32)
+            let u32 rem ← frac ∧ 1048575 ∷ u32
+            mut wrapping<i32> exp_fp8 ← exp_f32 + 7
+            mut wrapping<i32> m ← mant ↦ wrapping<i32>
+
+            if rem ≻ 524288 ∷ u32 or (rem ≡ 524288 ∷ u32 and (mant ∧ 1 ∷ u32) ≡ 1 ∷ u32) {
+                m ← m + 1
+
+                if (m ↦ i32) ≽ 8 {
+                    m ← 0
+                    exp_fp8 ← exp_fp8 + 1
+                }
+            }
+
+            let i32 raw ← (exp_fp8 * 8 + m) ↦ i32
+            scales[[r, g]] ← clamp_i32(raw, 1, 126) ↦ wrapping<u8>
+        }
+    }
+}
+
+@ public
+kernel quantize_nvfp4_pack_u32<size Out, size In, size PackedCols, size Groups>(
+    tensor<f32, [Out, In]> w,
+    tensor<u8, [Out, Groups]> scales,
+    mut tensor<u32, [Out, PackedCols]> packed,
+    f32 global_scale,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 16 … 131072 and PackedCols ∈ 2 … 16384 and Groups ∈ 1 … 8192 and group_size ≡ 16 and global_scale ≻ 0.0 ∷ f32 panic "quantize_nvfp4_pack_u32: bounds"
+    assert (In ↦ i32) ≡ (PackedCols ↦ i32) * 8 and (In ↦ i32) ≡ (Groups ↦ i32) * 16 panic "quantize_nvfp4_pack_u32: invalid geometry"
+
+    for from packed at [r, w_idx] thread lane {
+        let i32 c0 ← (w_idx ↦ i32) * 8
+        let i32 g ← c0 / 16
+        let f32 s ← decode_fp8_e4m3fn_pos(scales[[r, g]]) * global_scale
+        let f32 inv_s ← when s ≻ 0.0 ∷ f32 then 1.0 ∷ f32 ÷ s else 0.0 ∷ f32
+        mut u32 acc ← 0 ∷ u32
+
+        for exclusive 8 let k ↦ i32 {
+            let u32 nib ← encode_e2m1_nibble(w[[r, c0 + k]] * inv_s)
+            let u32 sh ← (k * 4) ↦ wrapping<u32>
+            acc ← acc ∨ shl_u32(nib, sh)
+        }
+
+        packed[[r, w_idx]] ← acc
+    }
+}
+
+@ public
+kernel dequantize_nvfp4_u32<size Out, size In, size PackedCols, size Groups>(
+    tensor<u32, [Out, PackedCols]> packed,
+    tensor<u8, [Out, Groups]> scales,
+    mut tensor<f32, [Out, In]> w_hat,
+    f32 global_scale,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 16 … 131072 and PackedCols ∈ 2 … 16384 and Groups ∈ 1 … 8192 and group_size ≡ 16 and global_scale ≻ 0.0 ∷ f32 panic "dequantize_nvfp4_u32: bounds"
+    assert (In ↦ i32) ≡ (PackedCols ↦ i32) * 8 and (In ↦ i32) ≡ (Groups ↦ i32) * 16 panic "dequantize_nvfp4_u32: invalid geometry"
+
+    for from w_hat at [r, c] thread lane {
+        let i32 ci ← c ↦ i32
+        let u32 word ← packed[[r, ci / 8]]
+        let u32 sh ← ((ci ∧ 7) * 4) ↦ wrapping<u32>
+        let u32 nib ← shr_u32(word, sh) ∧ 15 ∷ u32
+        let f32 s ← decode_fp8_e4m3fn_pos(scales[[r, ci / 16]]) * global_scale
+        w_hat[[r, c]] ← decode_e2m1_nibble(nib) * s
+    }
+}
+
+@ public
+kernel quantize_nvfp4_pack_u32_s32<size Out, size In, size PackedCols, size ScaleWords>(
+    tensor<f32, [Out, In]> w,
+    tensor<u32, [Out, ScaleWords]> scale_words,
+    mut tensor<u32, [Out, PackedCols]> packed,
+    f32 global_scale,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 64 … 131072 and PackedCols ∈ 8 … 16384 and ScaleWords ∈ 1 … 2048 and group_size ≡ 16 and global_scale ≻ 0.0 ∷ f32 panic "quantize_nvfp4_pack_u32_s32: bounds"
+    assert (In ↦ i32) ≡ (PackedCols ↦ i32) * 8 and (In ↦ i32) ≡ (ScaleWords ↦ i32) * 64 panic "quantize_nvfp4_pack_u32_s32: invalid geometry"
+
+    for from packed at [r, w_idx] thread lane {
+        let i32 c0 ← (w_idx ↦ i32) * 8
+        let i32 g ← c0 / 16
+        let u32 sw ← scale_words[[r, g / 4]]
+        let u32 byte_sh ← ((g ∧ 3) * 8) ↦ wrapping<u32>
+        let u8 sc ← (shr_u32(sw, byte_sh) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        let f32 s ← decode_fp8_e4m3fn_pos(sc) * global_scale
+        let f32 inv_s ← when s ≻ 0.0 ∷ f32 then 1.0 ∷ f32 ÷ s else 0.0 ∷ f32
+        mut u32 acc ← 0 ∷ u32
+
+        for exclusive 8 let k ↦ i32 {
+            let f32 v ← w[[r, c0 + k]]
+            let u32 nib ← encode_e2m1_nibble(v * inv_s)
+            let u32 sh ← (k * 4) ↦ wrapping<u32>
+            acc ← acc ∨ shl_u32(nib, sh)
+        }
+
+        packed[[r, w_idx]] ← acc
+    }
+}
+
+@ public
+kernel dequantize_nvfp4_u32_s32<size Out, size In, size PackedCols, size ScaleWords>(
+    tensor<u32, [Out, PackedCols]> packed,
+    tensor<u32, [Out, ScaleWords]> scale_words,
+    mut tensor<f32, [Out, In]> w_hat,
+    f32 global_scale,
+    i32 group_size
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 64 … 131072 and PackedCols ∈ 8 … 16384 and ScaleWords ∈ 1 … 2048 and group_size ≡ 16 and global_scale ≻ 0.0 ∷ f32 panic "dequantize_nvfp4_u32_s32: bounds"
+    assert (In ↦ i32) ≡ (PackedCols ↦ i32) * 8 and (In ↦ i32) ≡ (ScaleWords ↦ i32) * 64 panic "dequantize_nvfp4_u32_s32: invalid geometry"
+
+    for from w_hat at [r, c] thread lane {
+        let i32 ci ← c ↦ i32
+        let u32 word ← packed[[r, ci / 8]]
+        let u32 sh ← ((ci ∧ 7) * 4) ↦ wrapping<u32>
+        let u32 nib ← shr_u32(word, sh) ∧ 15 ∷ u32
+        let i32 g ← ci / 16
+        let u32 sw ← scale_words[[r, g / 4]]
+        let u32 byte_sh ← ((g ∧ 3) * 8) ↦ wrapping<u32>
+        let u8 sc ← (shr_u32(sw, byte_sh) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        let f32 s ← decode_fp8_e4m3fn_pos(sc) * global_scale
+        w_hat[[r, c]] ← decode_e2m1_nibble(nib) * s
+    }
+}
+
+# -------------------------------------------------------------------------
+# GPU per-row error reduction for reconstruction quality receipts
+# -------------------------------------------------------------------------
+
+@ public
+kernel row_error_stats<size Out, size In>(
+    tensor<f32, [Out, In]> w_ref,
+    tensor<f32, [Out, In]> w_hat,
+    mut tensor<f32, [Out]> row_sq_err,
+    mut tensor<f32, [Out]> row_sq_ref,
+    mut tensor<f32, [Out]> row_max_err
+) → void {
+    assert Out ∈ 1 … 2097152 and In ∈ 1 … 131072 panic "row_error_stats: invalid geometry"
+
+    for from row_sq_err at [r] thread lane {
+        mut f32 se ← 0.0 ∷ f32
+        mut f32 sr ← 0.0 ∷ f32
+        mut f32 me ← 0.0 ∷ f32
+
+        for exclusive In let c {
+            let f32 wr ← w_ref[[r, c]]
+            let f32 wh ← w_hat[[r, c]]
+            let f32 d ← (wr - wh).abs()
+            se ← se + d * d
+            sr ← sr + wr * wr
+
+            if d ≻ me then me ← d
+        }
+
+        row_sq_err[[r]] ← se
+        row_sq_ref[[r]] ← sr
+        row_max_err[[r]] ← me
+    }
+}
+
+@ public
+fn collect_receipt<size Out>(
+    string tensor_name,
+    QuantTarget target,
+    int in_features,
+    tensor<f32, [Out]> row_sq_err,
+    tensor<f32, [Out]> row_sq_ref,
+    tensor<f32, [Out]> row_max_err
+) → QuantReceipt {
+    mut f64 sum_se ← 0.0
+    mut f64 sum_sr ← 0.0
+    mut f64 max_e ← 0.0
+
+    for exclusive Out let r {
+        sum_se ← sum_se + (row_sq_err[[r]] ↦ f64)
+        sum_sr ← sum_sr + (row_sq_ref[[r]] ↦ f64)
+        let f64 me ← row_max_err[[r]] ↦ f64
+
+        if me ≻ max_e then max_e ← me
+    }
+
+    return compute_receipt_from_stats(tensor_name, target, Out ↦ int, in_features, sum_se, sum_sr, max_e)
+}
+
++++ faber test
+import from "./block_fp4" let mxfp4
+import from "./dual_scaled_fp4" let nvfp4
+import from "./group_affine" let ga
+import from "./quantize" let q
+import from "./quantize_params" let qparams
+
+fn fill_synth_weights<size Out, size In>(mut tensor<f32, [Out, In]> w) → void {
+    for exclusive Out let r {
+        for exclusive In let c {
+            let int seed ← (r * 131 + c * 37 + 19) % 251 - 125
+            w[[r, c]] ← (seed ↦ f32) * 0.008 ∷ f32
+        }
+    }
+}
+
+test "quantize target parsing, policy, planning, and config JSON" {
+    do {
+        let q.QuantTarget t4 ← q.target_from_name("affine-4bit")
+        let q.QuantTarget t6 ← q.target_from_name("affine-6bit")
+        let q.QuantTarget t8 ← q.target_from_name("affine-8bit")
+        let q.QuantTarget tm ← q.target_from_name("mxfp4")
+        let q.QuantTarget tn ← q.target_from_name("nvfp4")
+        let q.QuantTarget te ← q.target_from_name("exl3-4bit")
+        assert q.target_name(t4) ≡ "affine-4bit"
+        assert q.target_name(t6) ≡ "affine-6bit"
+        assert q.target_name(t8) ≡ "affine-8bit"
+        assert q.target_name(tm) ≡ "mxfp4"
+        assert q.target_name(tn) ≡ "nvfp4"
+        assert q.target_name(te) ≡ "exl3-4bit"
+        assert q.config_quantization_json(t4) ≡ "{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"}"
+        assert q.config_quantization_json(tm) ≡ "{\"bits\":4,\"group_size\":32,\"mode\":\"mxfp4\"}"
+        assert q.config_quantization_json(tn) ≡ "{\"bits\":4,\"group_size\":16,\"mode\":\"nvfp4\"}"
+        assert q.config_quantization_json(te) ≡ "{\"bits\":4,\"k_parts\":16,\"layout\":\"row_trellis_slab\",\"mode\":\"exl3\"}"
+
+        let q.QuantPolicy pol ← q.default_policy()
+        assert q.should_quantize_tensor("model.layers.0.self_attn.q_proj.weight", [2048, 2048], t4, pol)
+        assert ¬ q.should_quantize_tensor("model.layers.0.input_layernorm.weight", [2048], t4, pol)
+        assert ¬ q.should_quantize_tensor("model.embed_tokens.weight", [49152, 2048], t4, pol)
+
+        let list<q.QuantizedTensorSpec> p4 ← q.plan_quantized_tensors("layers.0.q_proj", 2048, 2048, t4)
+        assert p4.length() ≡ 3
+        assert p4[0].name ≡ "layers.0.q_proj.weight"
+        assert p4[0].shape[1] ≡ 256
+        assert p4[1].dtype ≡ "BF16"
+        assert p4[1].shape[1] ≡ 32
+
+        let list<q.QuantizedTensorSpec> pn ← q.plan_quantized_tensors("layers.0.q_proj", 2048, 2048, tn)
+        assert pn.length() ≡ 2
+        assert pn[1].dtype ≡ "U8"
+        assert pn[1].shape[1] ≡ 128
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "GroupAffine 4-bit, 6-bit, and 8-bit GPU encoders match group_affine decoder and SNR bounds" {
+    # Out=16, In=128, group_size=64 -> Groups=2
+    mut tensor<f32, [16, 128]> w ← tf32[16, 128] {}
+    fill_synth_weights(mut w)
+    mut tensor<f32, [16, 2]> s4 ← tf32[16, 2] {}
+    mut tensor<f32, [16, 2]> b4 ← tf32[16, 2] {}
+    mut tensor<u32, [16, 16]> p4 ← tu32[16, 16] {}
+    mut tensor<f32, [16, 128]> h4 ← tf32[16, 128] {}
+    mut tensor<f32, [16]> se ← tf32[16] {}
+    mut tensor<f32, [16]> sr ← tf32[16] {}
+    mut tensor<f32, [16]> me ← tf32[16] {}
+
+    qparams.quantize_group_affine_params(w, mut s4, mut b4, 4 ∷ i32, 64 ∷ i32, q.SCALE_MODE_F32)
+    q.quantize_group_affine_pack_u32(w, s4, b4, mut p4, 4 ∷ i32, 64 ∷ i32)
+    q.dequantize_group_affine_u32(p4, s4, b4, mut h4, 4 ∷ i32, 64 ∷ i32)
+    q.row_error_stats(w, h4, mut se, mut sr, mut me)
+
+    let q.QuantReceipt r4 ← q.collect_receipt("w4", variant q.QuantTarget.GroupAffine { bits = 4, group_size = 64, scale_dtype = "F32" }, 128, se, sr, me)
+    assert r4.snr_db ≻ 22.0
+    assert r4.max_abs_err ≺ 0.08
+
+    # Cross-check against gradus:quant/group_affine host decoder on row 0
+    mut list<u32> row0_w ← empty
+    mut list<f32> row0_s ← empty
+    mut list<f32> row0_b ← empty
+
+    for exclusive 16 let wi {
+        row0_w.append(p4[[0, wi]])
+    }
+
+    for exclusive 2 let gi {
+        row0_s.append(s4[[0, gi]])
+        row0_b.append(b4[[0, gi]])
+    }
+
+    do {
+        let ga.GroupAffineSpec spec4 ← ga.admit_spec(1, 128, 4, 64, variant ga.PackKind.PackU32)
+        let list<f32> ref4 ← ga.ref_dequantize_u32(spec4, row0_w, row0_s, row0_b)
+
+        for exclusive 128 let c {
+            assert (ref4[c] - h4[[0, c]]).abs() ≺ 1.0e-5 ∷ f32
+        }
+    }
+    catch err {
+        assert false
+    }
+
+    # 6-bit: PackedCols = 128 * 6 / 32 = 24
+    mut tensor<f32, [16, 2]> s6 ← tf32[16, 2] {}
+    mut tensor<f32, [16, 2]> b6 ← tf32[16, 2] {}
+    mut tensor<u32, [16, 24]> p6 ← tu32[16, 24] {}
+    mut tensor<f32, [16, 128]> h6 ← tf32[16, 128] {}
+    qparams.quantize_group_affine_params(w, mut s6, mut b6, 6 ∷ i32, 64 ∷ i32, q.SCALE_MODE_F32)
+    q.quantize_group_affine_pack_u32(w, s6, b6, mut p6, 6 ∷ i32, 64 ∷ i32)
+    q.dequantize_group_affine_u32(p6, s6, b6, mut h6, 6 ∷ i32, 64 ∷ i32)
+    q.row_error_stats(w, h6, mut se, mut sr, mut me)
+
+    let q.QuantReceipt r6 ← q.collect_receipt("w6", variant q.QuantTarget.GroupAffine { bits = 6, group_size = 64, scale_dtype = "F32" }, 128, se, sr, me)
+    assert r6.snr_db ≻ 34.0
+    assert r6.max_abs_err ≺ 0.02
+
+    # Cross-check 6-bit word boundary packing against gradus:quant/group_affine
+    mut list<u32> row0_w6 ← empty
+    mut list<f32> row0_s6 ← empty
+    mut list<f32> row0_b6 ← empty
+
+    for exclusive 24 let wi {
+        row0_w6.append(p6[[0, wi]])
+    }
+
+    for exclusive 2 let gi {
+        row0_s6.append(s6[[0, gi]])
+        row0_b6.append(b6[[0, gi]])
+    }
+
+    do {
+        let ga.GroupAffineSpec spec6 ← ga.admit_spec(1, 128, 6, 64, variant ga.PackKind.PackU32)
+        let list<f32> ref6 ← ga.ref_dequantize_u32(spec6, row0_w6, row0_s6, row0_b6)
+
+        for exclusive 128 let c {
+            assert (ref6[c] - h6[[0, c]]).abs() ≺ 1.0e-5 ∷ f32
+        }
+    }
+    catch err {
+        assert false
+    }
+
+    # 8-bit: PackedCols = 128 * 8 / 32 = 32
+    mut tensor<f32, [16, 2]> s8 ← tf32[16, 2] {}
+    mut tensor<f32, [16, 2]> b8 ← tf32[16, 2] {}
+    mut tensor<u32, [16, 32]> p8 ← tu32[16, 32] {}
+    mut tensor<f32, [16, 128]> h8 ← tf32[16, 128] {}
+    qparams.quantize_group_affine_params(w, mut s8, mut b8, 8 ∷ i32, 64 ∷ i32, q.SCALE_MODE_F32)
+    q.quantize_group_affine_pack_u32(w, s8, b8, mut p8, 8 ∷ i32, 64 ∷ i32)
+    q.dequantize_group_affine_u32(p8, s8, b8, mut h8, 8 ∷ i32, 64 ∷ i32)
+    q.row_error_stats(w, h8, mut se, mut sr, mut me)
+
+    let q.QuantReceipt r8 ← q.collect_receipt("w8", variant q.QuantTarget.GroupAffine { bits = 8, group_size = 64, scale_dtype = "F32" }, 128, se, sr, me)
+    assert r8.snr_db ≻ 46.0
+    assert r8.max_abs_err ≺ 0.006
+}
+
+test "MXFP4 and NVFP4 GPU encoders match block_fp4 and dual_scaled_fp4 decoders" {
+    mut tensor<f32, [8, 64]> w ← tf32[8, 64] {}
+    fill_synth_weights(mut w)
+    mut tensor<f32, [8]> se ← tf32[8] {}
+    mut tensor<f32, [8]> sr ← tf32[8] {}
+    mut tensor<f32, [8]> me ← tf32[8] {}
+
+    # MXFP4: group_size=32 -> Groups=2, PackedCols=8
+    mut tensor<u8, [8, 2]> mx_s ← tu8[8, 2] {}
+    mut tensor<u32, [8, 8]> mx_p ← tu32[8, 8] {}
+    mut tensor<f32, [8, 64]> mx_h ← tf32[8, 64] {}
+    q.quantize_mxfp4_scales(w, mut mx_s, 32 ∷ i32)
+    q.quantize_mxfp4_pack_u32(w, mx_s, mut mx_p, 32 ∷ i32)
+    q.dequantize_mxfp4_u32(mx_p, mx_s, mut mx_h, 32 ∷ i32)
+    q.row_error_stats(w, mx_h, mut se, mut sr, mut me)
+
+    let q.QuantReceipt r_mx ← q.collect_receipt("w_mx", variant q.QuantTarget.MxFp4 { group_size = 32 }, 64, se, sr, me)
+    assert r_mx.snr_db ≻ 14.0
+
+    # Cross-check MXFP4 against gradus:quant/block_fp4 host decoder on row 0
+    mut list<u32> mx_row_w ← empty
+    mut list<u8> mx_row_s ← empty
+
+    for exclusive 8 let wi {
+        mx_row_w.append(mx_p[[0, wi]])
+    }
+
+    for exclusive 2 let gi {
+        mx_row_s.append(mx_s[[0, gi]])
+    }
+
+    do {
+        let mxfp4.BlockFp4Spec spec_mx ← mxfp4.admit_group_spec(1, 64, 32, variant mxfp4.PackKind.PackU32)
+        let list<f32> ref_mx ← mxfp4.ref_dequantize_u32(spec_mx, mx_row_w, mx_row_s)
+
+        for exclusive 64 let c {
+            assert (ref_mx[c] - mx_h[[0, c]]).abs() ≺ 1.0e-5 ∷ f32
+        }
+    }
+    catch err {
+        assert false
+    }
+
+    # NVFP4: group_size=16 -> Groups=4, PackedCols=8, global_scale=1.0
+    mut tensor<u8, [8, 4]> nv_s ← tu8[8, 4] {}
+    mut tensor<u32, [8, 8]> nv_p ← tu32[8, 8] {}
+    mut tensor<f32, [8, 64]> nv_h ← tf32[8, 64] {}
+    q.quantize_nvfp4_scales(w, mut nv_s, 1.0 ∷ f32, 16 ∷ i32)
+    q.quantize_nvfp4_pack_u32(w, nv_s, mut nv_p, 1.0 ∷ f32, 16 ∷ i32)
+    q.dequantize_nvfp4_u32(nv_p, nv_s, mut nv_h, 1.0 ∷ f32, 16 ∷ i32)
+    q.row_error_stats(w, nv_h, mut se, mut sr, mut me)
+
+    let q.QuantReceipt r_nv ← q.collect_receipt("w_nv", variant q.QuantTarget.NvFp4 { group_size = 16 }, 64, se, sr, me)
+    assert r_nv.snr_db ≻ 18.0
+
+    # Cross-check NVFP4 against gradus:quant/dual_scaled_fp4 host decoder on row 0
+    mut list<u32> nv_row_w ← empty
+    mut list<u8> nv_row_s ← empty
+
+    for exclusive 8 let wi {
+        nv_row_w.append(nv_p[[0, wi]])
+    }
+
+    for exclusive 4 let gi {
+        nv_row_s.append(nv_s[[0, gi]])
+    }
+
+    do {
+        let nvfp4.DualScaledFp4Spec spec_nv ← nvfp4.admit_spec(1, 64, 16, variant nvfp4.PackKind.PackU32)
+        let list<f32> ref_nv ← nvfp4.ref_dequantize_u32(spec_nv, nv_row_w, nv_row_s, 1.0 ∷ f32)
+
+        for exclusive 64 let c {
+            assert (ref_nv[c] - nv_h[[0, c]]).abs() ≺ 1.0e-5 ∷ f32
+        }
+    }
+    catch err {
+        assert false
+    }
+
+    let q.QuantSummary summary ← q.summarize_receipts([r_mx, r_nv])
+    assert summary.tensor_count ≡ 2
+    assert summary.total_weights ≡ 1024
+    assert summary.min_snr_db ≻ 14.0
+}
+
+test "packed-u32-scale MXFP4 and NVFP4 kernels match byte-scale kernels" {
+    mut tensor<f32, [4, 128]> w ← tf32[4, 128] {}
+    fill_synth_weights(mut w)
+
+    # MXFP4: 4 groups of 32 -> 1 scale word per row
+    mut tensor<u8, [4, 4]> mx_s8 ← tu8[4, 4] {}
+    mut tensor<u32, [4, 16]> mx_p8 ← tu32[4, 16] {}
+    mut tensor<f32, [4, 128]> mx_h8 ← tf32[4, 128] {}
+    q.quantize_mxfp4_scales(w, mut mx_s8, 32 ∷ i32)
+    q.quantize_mxfp4_pack_u32(w, mx_s8, mut mx_p8, 32 ∷ i32)
+    q.dequantize_mxfp4_u32(mx_p8, mx_s8, mut mx_h8, 32 ∷ i32)
+
+    mut tensor<u32, [4, 1]> mx_s32 ← tu32[4, 1] {}
+    mut tensor<u32, [4, 16]> mx_p32 ← tu32[4, 16] {}
+    mut tensor<f32, [4, 128]> mx_h32 ← tf32[4, 128] {}
+    qparams.quantize_mxfp4_scales_u32(w, mut mx_s32, 32 ∷ i32)
+    q.quantize_mxfp4_pack_u32_s32(w, mx_s32, mut mx_p32, 32 ∷ i32)
+    q.dequantize_mxfp4_u32_s32(mx_p32, mx_s32, mut mx_h32, 32 ∷ i32)
+
+    for exclusive 4 let r {
+        for exclusive 16 let wi {
+            assert mx_p8[[r, wi]] ≡ mx_p32[[r, wi]]
+        }
+
+        for exclusive 128 let c {
+            assert (mx_h8[[r, c]] - mx_h32[[r, c]]).abs() ≺ 1.0e-6 ∷ f32
+        }
+    }
+
+    # NVFP4: 8 groups of 16 -> 2 scale words per row
+    mut tensor<u8, [4, 8]> nv_s8 ← tu8[4, 8] {}
+    mut tensor<u32, [4, 16]> nv_p8 ← tu32[4, 16] {}
+    mut tensor<f32, [4, 128]> nv_h8 ← tf32[4, 128] {}
+    q.quantize_nvfp4_scales(w, mut nv_s8, 1.0 ∷ f32, 16 ∷ i32)
+    q.quantize_nvfp4_pack_u32(w, nv_s8, mut nv_p8, 1.0 ∷ f32, 16 ∷ i32)
+    q.dequantize_nvfp4_u32(nv_p8, nv_s8, mut nv_h8, 1.0 ∷ f32, 16 ∷ i32)
+
+    mut tensor<u32, [4, 2]> nv_s32 ← tu32[4, 2] {}
+    mut tensor<u32, [4, 16]> nv_p32 ← tu32[4, 16] {}
+    mut tensor<f32, [4, 128]> nv_h32 ← tf32[4, 128] {}
+    qparams.quantize_nvfp4_scales_u32(w, mut nv_s32, 1.0 ∷ f32, 16 ∷ i32)
+    q.quantize_nvfp4_pack_u32_s32(w, nv_s32, mut nv_p32, 1.0 ∷ f32, 16 ∷ i32)
+    q.dequantize_nvfp4_u32_s32(nv_p32, nv_s32, mut nv_h32, 1.0 ∷ f32, 16 ∷ i32)
+
+    for exclusive 4 let r {
+        for exclusive 16 let wi {
+            assert nv_p8[[r, wi]] ≡ nv_p32[[r, wi]]
+        }
+
+        for exclusive 128 let c {
+            assert (nv_h8[[r, c]] - nv_h32[[r, c]]).abs() ≺ 1.0e-6 ∷ f32
+        }
+    }
+}

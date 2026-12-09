@@ -93,6 +93,7 @@ One `.fab` file → one import path. Nested dirs for packages.
 | `gradus:model/qwen35moe`, `qwen35moe_state` (+ `full_attn` / `linear_attn` / `schedule` / `session`) | MoE and Qwen3.5-MoE state families |
 | `gradus:quant/q8_0`, `q5_0`, `q4_1`, `iq4_nl` | GGML block genera with host decoders |
 | `gradus:quant/group_affine` | Group-affine quantized weight representation and device GEMV |
+| `gradus:quant/quantize`, `quantize_params` | Modular per-tensor quantizer seam (`QuantTarget`, `QuantPolicy`, `QuantReceipt`), GroupAffine (4/6/8-bit), MXFP4, and NVFP4 GPU encoders |
 | **Generation and speculation** | |
 | `gradus:generation/config` | GenerationConfig, GenerationError, acceleration policy |
 | `gradus:generation/decoder` | Cursor, stop policy, decoder generate |
