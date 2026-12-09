@@ -2,8 +2,8 @@
 locale = "en"
 
 +++ faber
-# EXL3 row-slab layer loader and Hadamard-wrapped projection helpers for
-# exempla/quant-corpus-runner (#486).
+# EXL3 row-slab and standard tile-trellis layer loader and Hadamard-wrapped
+# projection helpers for exempla/quant-corpus-runner (#486).
 
 import from "gradus:model/tensor_directory" let td
 import from "gradus:quant/exl3" let exl3
@@ -29,12 +29,34 @@ kernel unpack_u32_to_bf16_f32<size HalfN, size N>(tensor<u32, [HalfN]> src, mut 
     }
 }
 
+# Repack flattened standard ExLlamaV3 [TK, TN, W] trellis (K-major) into
+# N-major [TN, TK, W] TileTrellisSlab for exl3.tile_slab_mul1_part.
+@ public
+kernel repack_flat_tile_to_slab<size WFlat>(tensor<u32, [WFlat]> src, mut tensor<u32, [WFlat]> dst, i32 tk_n, i32 tn_n, i32 w_n) → void {
+    assert tk_n ∈ 1 … 8192 and tn_n ∈ 1 … 65536 and w_n ∈ 16 … 32 and WFlat ∈ 16 … 2147483647 and WFlat ↦ int ≡ (tk_n ↦ int) * (tn_n ↦ int) * (w_n ↦ int) panic "repack_flat_tile_to_slab: invalid tile geometry"
+    let i32 n_row_stride ← tk_n * w_n
+    let i32 k_row_stride ← tn_n * w_n
+    assert n_row_stride ∈ 16 … 262144 and k_row_stride ∈ 16 … 2097152 panic "repack_flat_tile_to_slab: invalid row stride"
+
+    for from dst at [idx] thread lane {
+        let i32 ii ← idx ↦ i32
+        let i32 tn ← ii / n_row_stride
+        let i32 rem ← ii % n_row_stride
+        let i32 tk ← rem / w_n
+        let i32 w ← rem % w_n
+        dst[[idx]] ← src[[tk * k_row_stride + tn * w_n + w]]
+    }
+}
+
 @ public
 class Exl3Proj<size WFlat, size In, size Out> {
     let tensor<u32, [WFlat]> w_slab
     let tensor<f32, [In]> suh
     let tensor<f32, [Out]> svh
     let f32 scale
+    let bool is_tile_slab
+    let bool has_suh
+    let bool has_svh
 }
 
 @ public
@@ -50,140 +72,218 @@ class Exl3Layer<size D, size QD, size KVD, size F, size WDD, size WFD, size WDF>
     let Exl3Proj<size WDF, size F, size D> wd
 }
 
-fn read_bytes_checked(list<string> shard_paths, td.TensorDirectory dir, string name) → list<b8> ⇥ string {
-    mut td.DirectoryEntry ∪ none found ← null
+fn lookup_optional(td.TensorDirectory dir, string name) → td.DirectoryEntry ∪ none {
     do {
-        found ← td.lookup_backbone(dir, name)
+        return td.lookup_backbone(dir, name)
     }
     catch err {
-        throw "quant_corpus: exl3 lookup failed for §"(name)
+        return null
     }
-    if found ≡ null then throw "quant_corpus: missing exl3 tensor §"(name)
-    let td.DirectoryEntry e ← found
+}
+
+fn read_entry_bytes(list<string> shard_paths, td.DirectoryEntry e, string name) → list<b8> ⇥ string {
     let string st_path ← shard_paths[e.shard_index]
     mut list<b8> bytes ← empty
+
     do {
         bytes ← fs.read_range(st_path, e.byte_offset, e.byte_length)
     }
     catch err {
         throw "quant_corpus: exl3 read failed for §"(name)
     }
+
     reject bytes.length() ≢ e.byte_length throw "quant_corpus: exl3 short read for §"(name)
+
     return bytes
 }
 
-@ public
-fn load_u32_1d<size N>(list<string> shard_paths, td.TensorDirectory dir, string name) → tensor<u32, [N]> ⇥ string {
-    let list<b8> raw ← read_bytes_checked(shard_paths, dir, name)
-    do {
-        let tensor<u32, [N]> out ↤ raw via le
-        return out
+fn load_u32_slab<size WFlat>(list<string> shard_paths, td.DirectoryEntry e, string name) → tensor<u32, [WFlat]> ⇥ string {
+    let int want_words ← WFlat ↦ int
+
+    reject e.raw_dtype ≢ "U32" throw "quant_corpus: expected U32 for §, got §"(name, e.raw_dtype)
+
+    reject e.shape.length() ≢ 1 or (e.shape.get(0) coalesce 0) ≢ want_words throw "quant_corpus: invalid w_slab shape for §"(name)
+
+    let int want_bytes ← want_words * 4
+
+    reject e.byte_length ≢ want_bytes throw "quant_corpus: byte length mismatch for §"(name)
+
+    let list<b8> raw ← read_entry_bytes(shard_paths, e, name)
+    return raw ↦ tensor<u32, [WFlat]> via le ⊥ tu32[WFlat] {}
+}
+
+fn load_tile_trellis_as_slab<size WFlat, size In, size Out>(list<string> shard_paths, td.DirectoryEntry e, string name, i32 bits) → tensor<u32, [WFlat]> ⇥ string {
+    reject e.shape.length() ≢ 3 throw "quant_corpus: expected rank-3 [TK, TN, W] for §"(name)
+
+    let int tk ← e.shape.get(0) coalesce 0
+    let int tn ← e.shape.get(1) coalesce 0
+    let int w_dim ← e.shape.get(2) coalesce 0
+    let int want_tk ← (In ↦ int) / 16
+    let int want_tn ← (Out ↦ int) / 16
+    let int w_u32 ← (bits ↦ int) * 8
+
+    reject tk ≢ want_tk or tn ≢ want_tn throw "quant_corpus: trellis tile grid mismatch for §"(name)
+
+    if e.raw_dtype ≡ "U32" {
+        reject w_dim ≢ w_u32 throw "quant_corpus: U32 trellis width mismatch for §"(name)
     }
-    catch err {
-        throw "quant_corpus: decode u32 1d failed for §"(name)
+    elif e.raw_dtype ≡ "U16" or e.raw_dtype ≡ "I16" {
+        reject w_dim ≢ w_u32 * 2 throw "quant_corpus: 16-bit trellis width mismatch for §"(name)
     }
+    else {
+        throw "quant_corpus: unsupported trellis dtype § for §"(e.raw_dtype, name)
+    }
+
+    let int want_bytes ← (WFlat ↦ int) * 4
+
+    reject e.byte_length ≢ want_bytes throw "quant_corpus: trellis byte length mismatch for §"(name)
+
+    let list<b8> raw ← read_entry_bytes(shard_paths, e, name)
+    let tensor<u32, [WFlat]> flat ← raw ↦ tensor<u32, [WFlat]> via le ⊥ tu32[WFlat] {}
+    mut tensor<u32, [WFlat]> slab ← tu32[WFlat] {}
+
+    do device {
+        repack_flat_tile_to_slab(flat, mut slab, want_tk ↦ i32 ⊥ 1 ∷ i32, want_tn ↦ i32 ⊥ 1 ∷ i32, w_u32 ↦ i32 ⊥ 16 ∷ i32)
+    }
+
+    return slab
 }
 
 @ public
 fn load_vec_f32<size N, size HalfN>(list<string> shard_paths, td.TensorDirectory dir, string name) → tensor<f32, [N]> ⇥ string {
-    mut td.DirectoryEntry ∪ none found ← null
-    do {
-        found ← td.lookup_backbone(dir, name)
-    }
-    catch err {
-        throw "quant_corpus: exl3 lookup failed for §"(name)
-    }
+    let td.DirectoryEntry ∪ none found ← lookup_optional(dir, name)
+
     if found ≡ null then throw "quant_corpus: missing exl3 vector §"(name)
+
     let td.DirectoryEntry e ← found
-    let list<b8> raw ← read_bytes_checked(shard_paths, dir, name)
+    let int want_n ← N ↦ int
+
+    reject e.shape.length() ≢ 1 or (e.shape.get(0) coalesce 0) ≢ want_n throw "quant_corpus: invalid shape for exl3 vector §"(name)
+
     if e.raw_dtype ≡ "F32" {
-        do {
-            let tensor<f32, [N]> out ↤ raw via le
-            return out
-        }
-        catch err {
-            throw "quant_corpus: decode f32 vector failed for §"(name)
-        }
+        reject e.byte_length ≢ want_n * 4 throw "quant_corpus: invalid byte length for f32 vector §"(name)
+
+        let list<b8> raw ← read_entry_bytes(shard_paths, e, name)
+        return raw ↦ tensor<f32, [N]> via le ⊥ tf32[N] {}
     }
+
     if e.raw_dtype ≡ "F16" {
-        do {
-            let tensor<u32, [HalfN]> packed ↤ raw via le
-            mut tensor<f32, [N]> out ← tf32[N] {}
-            do device {
-                unpack_u32_to_f16_f32(packed, mut out)
-            }
-            return out
+        reject e.byte_length ≢ want_n * 2 throw "quant_corpus: invalid byte length for f16 vector §"(name)
+
+        let list<b8> raw ← read_entry_bytes(shard_paths, e, name)
+        let tensor<u32, [HalfN]> packed ← raw ↦ tensor<u32, [HalfN]> via le ⊥ tu32[HalfN] {}
+        mut tensor<f32, [N]> out ← tf32[N] {}
+
+        do device {
+            unpack_u32_to_f16_f32(packed, mut out)
         }
-        catch err {
-            throw "quant_corpus: decode f16 vector failed for §"(name)
-        }
+
+        return out
     }
+
     if e.raw_dtype ≡ "BF16" {
-        do {
-            let tensor<u32, [HalfN]> packed ↤ raw via le
-            mut tensor<f32, [N]> out ← tf32[N] {}
-            do device {
-                unpack_u32_to_bf16_f32(packed, mut out)
-            }
-            return out
+        reject e.byte_length ≢ want_n * 2 throw "quant_corpus: invalid byte length for bf16 vector §"(name)
+
+        let list<b8> raw ← read_entry_bytes(shard_paths, e, name)
+        let tensor<u32, [HalfN]> packed ← raw ↦ tensor<u32, [HalfN]> via le ⊥ tu32[HalfN] {}
+        mut tensor<f32, [N]> out ← tf32[N] {}
+
+        do device {
+            unpack_u32_to_bf16_f32(packed, mut out)
         }
-        catch err {
-            throw "quant_corpus: decode bf16 vector failed for §"(name)
-        }
+
+        return out
     }
+
     throw "quant_corpus: unsupported exl3 vector dtype § for §"(e.raw_dtype, name)
 }
 
 @ public
 fn load_optional_scale(list<string> shard_paths, td.TensorDirectory dir, string prefix) → f32 ⇥ string {
     let string name ← "§.scale"(prefix)
-    mut td.DirectoryEntry ∪ none found ← null
-    do {
-        found ← td.lookup_backbone(dir, name)
-    }
-    catch err {
-        return 1.0 ∷ f32
-    }
+    let td.DirectoryEntry ∪ none found ← lookup_optional(dir, name)
+
     if found ≡ null then return 1.0 ∷ f32
+
     let td.DirectoryEntry e ← found
-    if e.raw_dtype ≡ "F32" and e.byte_length ≡ 4 {
-        let list<b8> raw ← read_bytes_checked(shard_paths, dir, name)
-        do {
-            let tensor<f32, [1]> t ↤ raw via le
-            return t[[0]]
-        }
-        catch err {
-            throw "quant_corpus: decode exl3 scale failed for §"(name)
-        }
-    }
-    throw "quant_corpus: unsupported exl3 scale dtype § for §"(e.raw_dtype, name)
+
+    reject e.raw_dtype ≢ "F32" or e.byte_length ≢ 4 throw "quant_corpus: unsupported exl3 scale dtype § for §"(e.raw_dtype, name)
+
+    let bool valid_shape ← e.shape.length() ≡ 0 or (e.shape.length() ≡ 1 and (e.shape.get(0) coalesce 0) ≡ 1)
+
+    reject ¬ valid_shape throw "quant_corpus: invalid exl3 scale shape for §"(name)
+
+    let list<b8> raw ← read_entry_bytes(shard_paths, e, name)
+    let tensor<f32, [1]> t ← raw ↦ tensor<f32, [1]> via le ⊥ tf32[1] {}
+    return t[[0]]
 }
 
 @ public
-fn load_proj<size WFlat, size In, size HalfIn, size Out, size HalfOut>(list<string> shard_paths, td.TensorDirectory dir, string prefix) → Exl3Proj<size WFlat, size In, size Out> ⇥ string {
-    let tensor<u32, [WFlat]> w_slab ← load_u32_1d<size WFlat>(shard_paths, dir, "§.w_slab"(prefix))
-    let tensor<f32, [In]> suh ← load_vec_f32<size In, size HalfIn>(shard_paths, dir, "§.suh"(prefix))
-    let tensor<f32, [Out]> svh ← load_vec_f32<size Out, size HalfOut>(shard_paths, dir, "§.svh"(prefix))
+fn load_proj<size WFlat, size In, size HalfIn, size Out, size HalfOut>(list<string> shard_paths, td.TensorDirectory dir, string prefix, i32 bits) → Exl3Proj<size WFlat, size In, size Out> ⇥ string {
+    let string slab_name ← "§.w_slab"(prefix)
+    let string tile_name ← "§.trellis"(prefix)
+    let td.DirectoryEntry ∪ none slab_opt ← lookup_optional(dir, slab_name)
+    let td.DirectoryEntry ∪ none tile_opt ← lookup_optional(dir, tile_name)
     let f32 scale ← load_optional_scale(shard_paths, dir, prefix)
-    return Exl3Proj<size WFlat, size In, size Out> { w_slab = w_slab, suh = suh, svh = svh, scale = scale }
+
+    if slab_opt ≢ null {
+        let tensor<u32, [WFlat]> w_slab ← load_u32_slab<size WFlat>(shard_paths, slab_opt, slab_name)
+        let tensor<f32, [In]> suh ← load_vec_f32<size In, size HalfIn>(shard_paths, dir, "§.suh"(prefix))
+        let tensor<f32, [Out]> svh ← load_vec_f32<size Out, size HalfOut>(shard_paths, dir, "§.svh"(prefix))
+        return Exl3Proj<size WFlat, size In, size Out> { w_slab = w_slab, suh = suh, svh = svh, scale = scale, is_tile_slab = false, has_suh = true, has_svh = true }
+    }
+
+    if tile_opt ≢ null {
+        let tensor<u32, [WFlat]> w_slab ← load_tile_trellis_as_slab<size WFlat, size In, size Out>(shard_paths, tile_opt, tile_name, bits)
+        let bool has_suh ← lookup_optional(dir, "§.suh"(prefix)) ≢ null
+        let bool has_svh ← lookup_optional(dir, "§.svh"(prefix)) ≢ null
+        let tensor<f32, [In]> suh ← when has_suh then load_vec_f32<size In, size HalfIn>(shard_paths, dir, "§.suh"(prefix)) else tf32[In] {}
+        let tensor<f32, [Out]> svh ← when has_svh then load_vec_f32<size Out, size HalfOut>(shard_paths, dir, "§.svh"(prefix)) else tf32[Out] {}
+        return Exl3Proj<size WFlat, size In, size Out> { w_slab = w_slab, suh = suh, svh = svh, scale = scale, is_tile_slab = true, has_suh = has_suh, has_svh = has_svh }
+    }
+
+    throw "quant_corpus: missing exl3 weight (.w_slab or .trellis) for §"(prefix)
 }
 
 @ public
 fn detect_exl3_format(td.TensorDirectory dir, int d, int qd) → string ∪ none {
-    mut td.DirectoryEntry ∪ none found ← null
-    do {
-        found ← td.lookup_backbone(dir, "model.layers.0.self_attn.q_proj.w_slab")
-    }
-    catch err {
+    let td.DirectoryEntry ∪ none slab_opt ← lookup_optional(dir, "model.layers.0.self_attn.q_proj.w_slab")
+
+    if slab_opt ≢ null {
+        let td.DirectoryEntry e ← slab_opt
+
+        if e.raw_dtype ≡ "U32" and e.shape.length() ≡ 1 {
+            let int w_flat ← e.shape[0]
+            if w_flat ≡ d * qd / 8 then return "exl3-4bit"
+            if w_flat ≡ d * qd * 3 / 32 then return "exl3-3bit"
+            if w_flat ≡ d * qd / 16 then return "exl3-2bit"
+        }
+
         return null
     }
-    if found ≡ null then return null
-    let td.DirectoryEntry e ← found
-    if e.shape.length() ≢ 1 then return null
-    let int w_flat ← e.shape[0]
-    if w_flat ≡ d * qd / 8 then return "exl3-4bit"
-    if w_flat ≡ d * qd * 3 / 32 then return "exl3-3bit"
-    if w_flat ≡ d * qd / 16 then return "exl3-2bit"
+
+    let td.DirectoryEntry ∪ none tile_opt ← lookup_optional(dir, "model.layers.0.self_attn.q_proj.trellis")
+
+    if tile_opt ≢ null {
+        let td.DirectoryEntry e ← tile_opt
+
+        if e.shape.length() ≡ 3 and (e.shape.get(0) coalesce 0) ≡ d / 16 and (e.shape.get(1) coalesce 0) ≡ qd / 16 {
+            let int w_dim ← e.shape.get(2) coalesce 0
+            mut int bits ← 0
+
+            if e.raw_dtype ≡ "U32" and w_dim % 8 ≡ 0 {
+                bits ← w_dim / 8
+            }
+            elif (e.raw_dtype ≡ "U16" or e.raw_dtype ≡ "I16") and w_dim % 16 ≡ 0 {
+                bits ← w_dim / 16
+            }
+
+            if bits ≡ 4 then return "exl3-4bit"
+            if bits ≡ 3 then return "exl3-3bit"
+            if bits ≡ 2 then return "exl3-2bit"
+        }
+    }
+
     return null
 }
 
@@ -201,9 +301,18 @@ fn project_slab<size In, size Out, size WFlat, size PartB>(
     mut tensor<f32, [Out]> y
 ) → void {
     do device {
-        exl3.fwht128_pass1_pre(x, proj.suh, mut tmp_in)
-        exl3.fwht128_pass2_norm(tmp_in, mut x_had)
-        if bits ≡ 4 ∷ i32 {
+        if proj.has_suh {
+            exl3.fwht128_pass1_pre(x, proj.suh, mut tmp_in)
+            exl3.fwht128_pass2_norm(tmp_in, mut x_had)
+        }
+        else {
+            exl3.copy_vec_f32(x, mut x_had)
+        }
+
+        if proj.is_tile_slab {
+            exl3.tile_slab_mul1_part(proj.w_slab, x_had, mut partials, (Out ↦ int) ↦ i32 ⊥ 16 ∷ i32, bits, k_parts)
+        }
+        elif bits ≡ 4 ∷ i32 {
             exl3.owned_slab_k4_mul1_part(proj.w_slab, x_had, mut partials, k_parts)
         }
         elif bits ≡ 3 ∷ i32 {
@@ -212,8 +321,15 @@ fn project_slab<size In, size Out, size WFlat, size PartB>(
         else {
             exl3.owned_slab_k2_mul1_part(proj.w_slab, x_had, mut partials, k_parts)
         }
+
         exl3.owned_slab_combine_scaled(partials, proj.scale, mut y_raw, k_parts)
-        exl3.fwht128_pass1_raw(y_raw, mut tmp_out)
-        exl3.fwht128_pass2_post(tmp_out, proj.svh, mut y)
+
+        if proj.has_svh {
+            exl3.fwht128_pass1_raw(y_raw, mut tmp_out)
+            exl3.fwht128_pass2_post(tmp_out, proj.svh, mut y)
+        }
+        else {
+            exl3.copy_vec_f32(y_raw, mut y)
+        }
     }
 }
