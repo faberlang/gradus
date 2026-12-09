@@ -38,7 +38,8 @@ const size STRIP_G64 = 2
 const size STRIP_G64_HALF = 1
 const size STRIP_G32 = 4
 const size STRIP_G32_HALF = 2
-const size STRIP_G16 = 8
+const size STRIP_G32_W = 1
+const size STRIP_G16_W = 2
 const size CHUNK_ELEMS = 1048576
 
 @ public
@@ -191,10 +192,6 @@ fn pad_bytes_to(list<b8> raw, int target_len) → list<b8> {
 
 fn sync_u32(u32 v) → int {
     return (v ∧ 1 ∷ u32) ↦ int
-}
-
-fn sync_u8(u8 v) → int {
-    return ((v ↦ u32) ∧ 1 ∷ u32) ↦ int
 }
 
 fn sync_f32(f32 v) → int {
@@ -400,7 +397,61 @@ fn quantize_tensor_affine<size PackedC, size GroupsC, size HalfGroupsC>(
     return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = b_bytes, sum_sq_err = sum_se, sum_sq_ref = sum_sr, max_abs_err = max_e }
 }
 
-fn quantize_tensor_fp4<size GroupsC>(InputTensorRef tref, bool is_nvfp4, i32 group_size) → QuantizedChunkResult ⇥ string {
+fn quantize_chunk_fp4<size ScaleWordsC>(list<b8> raw, string dtype, int take, bool is_nvfp4, i32 group_size) → QuantizedChunkResult ⇥ string {
+    let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_chunk_to_f32(raw, dtype)
+
+    mut tensor<u32, [STRIPS, ScaleWordsC]> scale_words ← tu32[STRIPS, ScaleWordsC] {}
+    mut tensor<u32, [STRIPS, STRIP_P4]> packed ← tu32[STRIPS, STRIP_P4] {}
+    mut tensor<f32, [STRIPS, STRIP_W]> w_hat ← tf32[STRIPS, STRIP_W] {}
+    mut tensor<f32, [STRIPS]> row_se ← tf32[STRIPS] {}
+    mut tensor<f32, [STRIPS]> row_sr ← tf32[STRIPS] {}
+    mut tensor<f32, [STRIPS]> row_me ← tf32[STRIPS] {}
+    scale_words[[0, 0]] ← 0 ∷ u32
+    packed[[0, 0]] ← 0 ∷ u32
+    w_hat[[0, 0]] ← 0.0 ∷ f32
+    row_se[[0]] ← 0.0 ∷ f32
+    row_sr[[0]] ← 0.0 ∷ f32
+    row_me[[0]] ← 0.0 ∷ f32
+
+    if is_nvfp4 {
+        do device {
+            qparams.quantize_nvfp4_scales_u32(w_f32, mut scale_words, 1.0 ∷ f32, group_size)
+            quant.quantize_nvfp4_pack_u32_s32(w_f32, scale_words, mut packed, 1.0 ∷ f32, group_size)
+            quant.dequantize_nvfp4_u32_s32(packed, scale_words, mut w_hat, 1.0 ∷ f32, group_size)
+            quant.row_error_stats(w_f32, w_hat, mut row_se, mut row_sr, mut row_me)
+        }
+    }
+    else {
+        do device {
+            qparams.quantize_mxfp4_scales_u32(w_f32, mut scale_words, group_size)
+            quant.quantize_mxfp4_pack_u32_s32(w_f32, scale_words, mut packed, group_size)
+            quant.dequantize_mxfp4_u32_s32(packed, scale_words, mut w_hat, group_size)
+            quant.row_error_stats(w_f32, w_hat, mut row_se, mut row_sr, mut row_me)
+        }
+    }
+
+    mut f64 sum_se ← 0.0
+    mut f64 sum_sr ← 0.0
+    mut f64 max_e ← 0.0
+    let int valid_strips ← (take + 127) / 128
+    accumulate_chunk_stats(valid_strips, row_se, row_sr, row_me, mut sum_se, mut sum_sr, mut max_e)
+
+    let int want_w_bytes ← take / 2
+    let int want_s_bytes ← take / (group_size ↦ int)
+    let int sync_tok ← sync_u32(packed[[0, 0]]) + sync_u32(scale_words[[0, 0]])
+    if sync_tok ≺ -1 then throw "unreachable"
+
+    let list<b8> chunk_w ← packed ↦ list<b8> via le
+    let list<b8> chunk_s ← scale_words ↦ list<b8> via le
+    mut list<b8> w_out ← empty
+    mut list<b8> s_out ← empty
+    append_bytes(mut w_out, chunk_w, want_w_bytes)
+    append_bytes(mut s_out, chunk_s, want_s_bytes)
+
+    return QuantizedChunkResult { weight_bytes = w_out, scale_bytes = s_out, bias_bytes = empty, sum_sq_err = sum_se, sum_sq_ref = sum_sr, max_abs_err = max_e }
+}
+
+fn quantize_tensor_fp4<size ScaleWordsC>(InputTensorRef tref, bool is_nvfp4, i32 group_size) → QuantizedChunkResult ⇥ string {
     let int rows ← tref.desc.shape[0]
     let int cols ← tref.desc.shape[1]
     let int total_elems ← rows * cols
@@ -411,19 +462,6 @@ fn quantize_tensor_fp4<size GroupsC>(InputTensorRef tref, bool is_nvfp4, i32 gro
     mut f64 sum_se ← 0.0
     mut f64 sum_sr ← 0.0
     mut f64 max_e ← 0.0
-
-    mut tensor<u8, [STRIPS, GroupsC]> scales_u8 ← tu8[STRIPS, GroupsC] {}
-    mut tensor<u32, [STRIPS, STRIP_P4]> packed ← tu32[STRIPS, STRIP_P4] {}
-    mut tensor<f32, [STRIPS, STRIP_W]> w_hat ← tf32[STRIPS, STRIP_W] {}
-    mut tensor<f32, [STRIPS]> row_se ← tf32[STRIPS] {}
-    mut tensor<f32, [STRIPS]> row_sr ← tf32[STRIPS] {}
-    mut tensor<f32, [STRIPS]> row_me ← tf32[STRIPS] {}
-    scales_u8[[0, 0]] ← 0 ∷ u8
-    packed[[0, 0]] ← 0 ∷ u32
-    w_hat[[0, 0]] ← 0.0 ∷ f32
-    row_se[[0]] ← 0.0 ∷ f32
-    row_sr[[0]] ← 0.0 ∷ f32
-    row_me[[0]] ← 0.0 ∷ f32
 
     let int chunk_cap ← CHUNK_ELEMS ↦ int
     mut int done ← 0
@@ -441,36 +479,14 @@ fn quantize_tensor_fp4<size GroupsC>(InputTensorRef tref, bool is_nvfp4, i32 gro
             throw "quantize-safetensors: read_range failed for §"(tref.desc.name)
         }
 
-        let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_chunk_to_f32(raw, tref.desc.dtype)
+        let QuantizedChunkResult chunk ← quantize_chunk_fp4<size ScaleWordsC>(raw, tref.desc.dtype, take, is_nvfp4, group_size)
+        append_bytes(mut w_bytes, chunk.weight_bytes, chunk.weight_bytes.length())
+        append_bytes(mut s_bytes, chunk.scale_bytes, chunk.scale_bytes.length())
+        sum_se ← sum_se + chunk.sum_sq_err
+        sum_sr ← sum_sr + chunk.sum_sq_ref
 
-        if is_nvfp4 {
-            do device {
-                quant.quantize_nvfp4_scales(w_f32, mut scales_u8, 1.0 ∷ f32, group_size)
-                quant.quantize_nvfp4_pack_u32(w_f32, scales_u8, mut packed, 1.0 ∷ f32, group_size)
-                quant.dequantize_nvfp4_u32(packed, scales_u8, mut w_hat, 1.0 ∷ f32, group_size)
-                quant.row_error_stats(w_f32, w_hat, mut row_se, mut row_sr, mut row_me)
-            }
-        }
-        else {
-            do device {
-                quant.quantize_mxfp4_scales(w_f32, mut scales_u8, group_size)
-                quant.quantize_mxfp4_pack_u32(w_f32, scales_u8, mut packed, group_size)
-                quant.dequantize_mxfp4_u32(packed, scales_u8, mut w_hat, group_size)
-                quant.row_error_stats(w_f32, w_hat, mut row_se, mut row_sr, mut row_me)
-            }
-        }
+        if chunk.max_abs_err ≻ max_e then max_e ← chunk.max_abs_err
 
-        let int valid_strips ← (take + 127) / 128
-        accumulate_chunk_stats(valid_strips, row_se, row_sr, row_me, mut sum_se, mut sum_sr, mut max_e)
-
-        let int want_w_bytes ← take / 2
-        let int want_s_bytes ← take / (group_size ↦ int)
-        let int sync_tok ← sync_u32(packed[[0, 0]]) + sync_u8(scales_u8[[0, 0]])
-        if sync_tok ≺ -1 then throw "unreachable"
-        let list<b8> chunk_w ← packed ↦ list<b8> via le
-        let list<b8> chunk_s ← scales_u8 ↦ list<b8> via le
-        append_bytes(mut w_bytes, chunk_w, want_w_bytes)
-        append_bytes(mut s_bytes, chunk_s, want_s_bytes)
         done ← done + take
     }
 
@@ -497,10 +513,10 @@ fn dispatch_quantize_tensor(InputTensorRef tref, quant.QuantTarget target) → Q
             throw "quantize-safetensors: supported streaming affine group_size values are 32 and 64"
         }
         case quant.QuantTarget.MxFp4 let ? {
-            return quantize_tensor_fp4<size STRIP_G32>(tref, false, 32 ∷ i32)
+            return quantize_tensor_fp4<size STRIP_G32_W>(tref, false, 32 ∷ i32)
         }
         case quant.QuantTarget.NvFp4 let ? {
-            return quantize_tensor_fp4<size STRIP_G16>(tref, true, 16 ∷ i32)
+            return quantize_tensor_fp4<size STRIP_G16_W>(tref, true, 16 ∷ i32)
         }
         default {
             throw "quantize-safetensors: target § is not yet wired in this driver"(quant.target_name(target))
@@ -572,6 +588,40 @@ fn copy_companion_files(string input_dir, string output_dir) → void {
     }
 }
 
+fn write_single_safetensors(string out_path, list<stw.MetadataEntry> meta, list<stw.RawTensorEntry> tensors) → int ⇥ string {
+    mut list<b8> blob ← empty
+
+    do {
+        blob ← stw.encode_raw_tensors(meta, tensors)
+    }
+    catch err {
+        throw "quantize-safetensors: safetensors encode failed for §: §"(out_path, err.message)
+    }
+
+    do {
+        fs.write_bytes(out_path, blob)
+    }
+    catch err {
+        throw "quantize-safetensors: failed writing §"(out_path)
+    }
+
+    return blob.length()
+}
+
+fn collect_shard_tensors(list<stw.TensorPlanSpec> specs, list<stw.RawTensorEntry> out_tensors) → list<stw.RawTensorEntry> {
+    mut list<stw.RawTensorEntry> shard_tensors ← empty
+
+    for from specs let sp {
+        for from out_tensors let rt {
+            if rt.name ≡ sp.name {
+                shard_tensors.append(rt)
+            }
+        }
+    }
+
+    return shard_tensors
+}
+
 fn write_output_shards(string output_dir, list<stw.RawTensorEntry> out_tensors, int max_shard_bytes, string fmt_name) → int ⇥ string {
     mut list<stw.TensorPlanSpec> specs ← empty
 
@@ -595,23 +645,7 @@ fn write_output_shards(string output_dir, list<stw.RawTensorEntry> out_tensors, 
     ]
 
     if shards.length() ≡ 1 {
-        mut list<b8> blob ← empty
-
-        do {
-            blob ← stw.encode_raw_tensors(meta, out_tensors)
-        }
-        catch err {
-            throw "quantize-safetensors: safetensors encode failed: §"(err.message)
-        }
-
-        do {
-            fs.write_bytes("§/model.safetensors"(output_dir), blob)
-        }
-        catch err {
-            throw "quantize-safetensors: failed writing model.safetensors"
-        }
-
-        return blob.length()
+        return write_single_safetensors("§/model.safetensors"(output_dir), meta, out_tensors)
     }
 
     mut int total_written ← 0
@@ -619,33 +653,8 @@ fn write_output_shards(string output_dir, list<stw.RawTensorEntry> out_tensors, 
 
     for from shards let sh {
         assigns.append(stw.ShardAssignment { shard_name = sh.shard_name, tensors = sh.tensors })
-        mut list<stw.RawTensorEntry> shard_tensors ← empty
-
-        for from sh.tensors let sp {
-            for from out_tensors let rt {
-                if rt.name ≡ sp.name {
-                    shard_tensors.append(rt)
-                }
-            }
-        }
-
-        mut list<b8> blob ← empty
-
-        do {
-            blob ← stw.encode_raw_tensors(meta, shard_tensors)
-        }
-        catch err {
-            throw "quantize-safetensors: shard encode failed for §: §"(sh.shard_name, err.message)
-        }
-
-        do {
-            fs.write_bytes("§/§"(output_dir, sh.shard_name), blob)
-        }
-        catch err {
-            throw "quantize-safetensors: failed writing §"(sh.shard_name)
-        }
-
-        total_written ← total_written + blob.length()
+        let list<stw.RawTensorEntry> shard_tensors ← collect_shard_tensors(sh.tensors, out_tensors)
+        total_written ← total_written + write_single_safetensors("§/§"(output_dir, sh.shard_name), meta, shard_tensors)
     }
 
     mut string idx_json ← ""
@@ -670,8 +679,6 @@ fn write_output_shards(string output_dir, list<stw.RawTensorEntry> out_tensors, 
 fn parse_cli(list<string> args) → CliArgs ⇥ string {
     reject args.length() ≺ 2 throw "Usage: quantize-safetensors <input_dir> <output_dir> --format <affine-4bit|affine-6bit|affine-8bit|mxfp4|nvfp4> [--group-size <64>] [--scale-dtype <BF16|F16|F32>] [--quantize-embeddings] [--quantize-lm-head] [--max-shard-mb <4096>]"
 
-    let string input_dir ← args[0]
-    let string output_dir ← args[1]
     mut string fmt ← "affine-4bit"
     mut int group_size ← 64
     mut string scale_dtype ← "BF16"
@@ -682,37 +689,33 @@ fn parse_cli(list<string> args) → CliArgs ⇥ string {
 
     for ∞ while i ≺ args.length() {
         let string a ← args[i]
+        let bool has_next ← i + 1 ≺ args.length()
 
-        if a ≡ "--format" and i + 1 ≺ args.length() {
+        if a ≡ "--format" and has_next {
             fmt ← args[i + 1]
             i ← i + 2
         }
-        elif a ≡ "--group-size" and i + 1 ≺ args.length() {
+        elif a ≡ "--group-size" and has_next {
             group_size ← args[i + 1] ↦ int ⊥ 64
             i ← i + 2
         }
-        elif a ≡ "--scale-dtype" and i + 1 ≺ args.length() {
+        elif a ≡ "--scale-dtype" and has_next {
             scale_dtype ← args[i + 1]
             i ← i + 2
         }
-        elif a ≡ "--quantize-embeddings" {
-            q_emb ← true
-            i ← i + 1
-        }
-        elif a ≡ "--quantize-lm-head" {
-            q_head ← true
-            i ← i + 1
-        }
-        elif a ≡ "--max-shard-mb" and i + 1 ≺ args.length() {
+        elif a ≡ "--max-shard-mb" and has_next {
             max_shard_mb ← args[i + 1] ↦ int ⊥ 4096
             i ← i + 2
         }
         else {
+            if a ≡ "--quantize-embeddings" then q_emb ← true
+            if a ≡ "--quantize-lm-head" then q_head ← true
+
             i ← i + 1
         }
     }
 
-    return CliArgs { input_dir = input_dir, output_dir = output_dir, format_name = fmt, group_size = group_size, scale_dtype = scale_dtype, quantize_embeddings = q_emb, quantize_lm_head = q_head, max_shard_bytes = max_shard_mb * 1048576 }
+    return CliArgs { input_dir = args[0], output_dir = args[1], format_name = fmt, group_size = group_size, scale_dtype = scale_dtype, quantize_embeddings = q_emb, quantize_lm_head = q_head, max_shard_bytes = max_shard_mb * 1048576 }
 }
 
 fn run_convert(CliArgs cli) → void ⇥ string {
