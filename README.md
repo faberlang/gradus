@@ -86,8 +86,33 @@ Admits GGUF and Safetensors into bounded typed capsules with 39 MLX and GGUF qua
 
 ## Install
 
-`faber` resolves `gradus:*` from a **library home** — a directory containing
-this repository as `gradus/` (`<library home>/gradus/src/**/*.fab`), passed via
+### Versioned release (recommended)
+
+Install a verified `@faberlang/gradus` release directly with `faber` (`>=1.35.0, <2.0.0`):
+
+```bash
+faber library install @faberlang/gradus
+```
+
+You can pin a specific version (for example `1.0.0`):
+
+```bash
+faber library install @faberlang/gradus@1.0.0
+```
+
+Versioned releases are tagged `v<version>` in this repository and published to
+[faberlang/releases](https://github.com/faberlang/releases) under
+`gradus-v<version>` with deterministic source archives (`.tar.gz`), SHA-256
+checksums (`.tar.gz.sha256`), identity manifests (`.identity.json`), and
+catalog entries (`gradus.json` on the rolling `catalog` tag). Gradus follows
+semantic versioning starting at `1.0.0` (matching `[package].version` in
+`faber.toml`).
+
+### From source (local checkout)
+
+For local development against an unreleased checkout, `faber` resolves
+`gradus:*` from a **library home** — a directory containing this repository as
+`gradus/` (`<library home>/gradus/src/**/*.fab`), passed via
 `--library-home <DIR>` or `[paths] library_home` in `faber.toml`.
 
 ```bash
@@ -235,6 +260,7 @@ tests/         package integration tests run by `faber test`
 exempla/       runnable demos, quant corpora, and resident decode receipts
 bench/         benchmark package and append-only baselines (internal)
 scripta/       source, compile, and corpus verification helpers (internal)
+scripts/       release archive packaging, catalog updater, and unit tests
 fixtures/      test corpus fixtures (internal)
 docs/          quickstart, API reference, module map, compatibility & benchmark method
 assets/        dual-theme architectural SVGs and icons
