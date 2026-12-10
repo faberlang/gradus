@@ -513,8 +513,8 @@ annotated training-path loss companions composed from the same layer rows.
 - `fn forward_mlp<size M, size K, size H, size N>(tensor<f32, [M, K]> input, tensor<f32, [K, H]> weight1, tensor<f32, [M, H]> bias1, tensor<f32, [H, N]> weight2, tensor<f32, [M, N]> bias2) → tensor<f32, [M, N]>` — same-shape biases
 - `fn forward_linear<size M, size K, size N>(tensor<f32, [M, K]> x, tensor<f32, [K, N]> w, tensor<f32, [N]> b) → tensor<f32, [M, N]>` — per-channel bias
 - `fn nil() → void`
-- `fn forward_mlp_loss<size M, size K, size H, size N>(tensor<f32, [M, K]> input, tensor<f32, [K, H]> weight1, tensor<f32, [M, H]> bias1, tensor<f32, [H, N]> weight2, tensor<f32, [M, N]> bias2, tensor<f32, [M, N]> target) → f32` — companion ABI: `forward_mlp_loss_backward(input, weight1, bias1, weight2, bias2, target, nil(), upstream) → iuncta(grad_input, grad_w1, grad_b1, grad_w2, grad_b2, grad_target)`
-- `fn forward_linear_loss<size M, size K, size N>(tensor<f32, [M, K]> input, tensor<f32, [K, N]> weight, tensor<f32, [N]> bias, tensor<f32, [M, N]> target) → f32` — companion ABI: `forward_linear_loss_backward(input, weight, bias, target, nil(), upstream) → iuncta(grad_input, grad_weight, grad_bias, grad_target)`
+- `fn forward_mlp_loss<size M, size K, size H, size N>(tensor<f32, [M, K]> input, tensor<f32, [K, H]> weight1, tensor<f32, [M, H]> bias1, tensor<f32, [H, N]> weight2, tensor<f32, [M, N]> bias2, tensor<f32, [M, N]> target) → f32` — companion ABI: `forward_mlp_loss_backward(input, weight1, bias1, weight2, bias2, target, upstream) → iuncta(grad_input, grad_w1, grad_b1, grad_w2, grad_b2, grad_target)`
+- `fn forward_linear_loss<size M, size K, size N>(tensor<f32, [M, K]> input, tensor<f32, [K, N]> weight, tensor<f32, [N]> bias, tensor<f32, [M, N]> target) → f32` — companion ABI: `forward_linear_loss_backward(input, weight, bias, target, upstream) → iuncta(grad_input, grad_weight, grad_bias, grad_target)`
 
 ### Typed backward contract and evidence status
 

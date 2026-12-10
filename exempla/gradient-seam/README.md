@@ -11,7 +11,7 @@ the companion gradient to a per-element central finite-difference check.
 | `x` | `[[1.0, 2.0], [3.0, 4.0]]` f32 |
 | `w` | `[[0.5, -0.25], [1.0, 1.5]]` f32 |
 | Forward | `gradient.simple_loss(x, w)` = `mean(x · w)` (elementwise product, then mean) |
-| Backward | `gradient.loss_backward(x, w, gradient.nil(), 1.0)` → `grad_w` |
+| Backward | `gradient.loss_backward(x, w, 1.0)` → `grad_w` |
 | FD step | `eps = 1e-5` central difference on each element of `w` |
 
 ## Expected oracle (f64 evaluations of the documented arithmetic)
