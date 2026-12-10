@@ -12,7 +12,7 @@ in this package so the reverse-AD path can be proven without the import seam.
 | `x` | `[[1.0, 2.0], [3.0, 4.0]]` f32 |
 | `w` | `[[0.5, -0.25], [1.0, 1.5]]` f32 |
 | Forward | local `simple_loss(x, w)` = `mean(x.multiplica(w))` |
-| Backward | local companion `loss_backward(x, w, nil(), 1.0)` → `grad_w` |
+| Backward | local companion `loss_backward(x, w, 1.0)` → `grad_w` |
 | FD step | `eps = 1e-5` central difference on each element of `w` |
 
 ## Expected oracle (f64 evaluations of the documented arithmetic)
