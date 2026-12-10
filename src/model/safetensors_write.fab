@@ -388,12 +388,18 @@ fn tensor_header_tokens(list<int> shape) → int ⇥ SafetensorWriteError {
     return checked_add(20, shape_tokens)
 }
 
+fn metadata_header_tokens(int meta_count) → int ⇥ SafetensorWriteError {
+    if meta_count ≼ 0 then return 0
+
+    return checked_add(3, checked_mul(meta_count, 4))
+}
+
 fn build_header_json(list<MetadataEntry> meta, list<TensorPlanSpec> specs, int tensor_alignment) → HeaderBuild ⇥ SafetensorWriteError {
     mut list<KeyedJsonField> top_fields ← empty
     mut int token_count ← 2
 
     if meta.length() ≻ 0 {
-        token_count ← checked_add(token_count, checked_add(3, checked_mul(meta.length(), 4)))
+        token_count ← checked_add(token_count, metadata_header_tokens(meta.length()))
 
         require token_count ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
 
@@ -723,10 +729,13 @@ fn shard_filename(int index_one_based, int total_shards, string prefix coalesce 
     return "§-§-of-§.safetensors"(prefix, pad_five_digits(index_one_based), pad_five_digits(total_shards))
 }
 
-# Partition tensors in caller order across shards bounded by `max_shard_bytes`.
+# Partition tensors in caller order across shards bounded by `max_shard_bytes`
+# and the Safetensors JSON header token ceiling (`TOKEN_LIMIT`).
 # A single tensor larger than `max_shard_bytes` occupies its own shard.
+# Pass `metadata_entries` when callers attach `__metadata__` entries to each
+# shard so token budgeting reserves exact metadata and separator headroom.
 @ public
-fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string prefix coalesce "model") → list<ShardPartition> ⇥ SafetensorWriteError {
+fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string prefix coalesce "model", int metadata_entries coalesce 0) → list<ShardPartition> ⇥ SafetensorWriteError {
     let int n ← specs.length()
 
     require n ≽ 1 throw variant BadShard { message = "cannot partition an empty tensor list" }
@@ -736,6 +745,8 @@ fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string pref
     require max_shard_bytes ≽ 1 throw variant BadShard { message = "max_shard_bytes must be positive" }
 
     require prefix.length() ≽ 1 throw variant BadShard { message = "shard prefix must be non-empty" }
+
+    require metadata_entries ≽ 0 and metadata_entries ≼ KV_LIMIT throw variant BadBounds { message = "metadata entry count out of bounds" }
 
     mut list<string> names ← empty
     mut list<int> sizes ← empty
@@ -747,17 +758,22 @@ fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string pref
 
     validate_unique_tensor_names(names)
 
+    let bool has_meta ← metadata_entries ≻ 0
+    let int base_tokens ← checked_add(2, metadata_header_tokens(metadata_entries))
+
+    require base_tokens ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
+
     mut list<list<TensorPlanSpec>> groups ← empty
     mut list<int> group_bytes ← empty
     mut list<TensorPlanSpec> current ← empty
     mut int current_bytes ← 0
-    mut int current_tokens ← 2
+    mut int current_tokens ← base_tokens
 
     for exclusive n let i {
         let TensorPlanSpec spec ← specs[i]
         let int sz ← sizes[i]
         let int entry_tokens ← tensor_header_tokens(spec.shape)
-        let int sep_tokens ← when current.length() ≻ 0 then 1 else 0
+        let int sep_tokens ← when has_meta or current.length() ≻ 0 then 1 else 0
         let int next_tokens ← checked_add(current_tokens, checked_add(entry_tokens, sep_tokens))
 
         if current.length() ≻ 0 and (current_bytes ≻ max_shard_bytes - sz or next_tokens ≻ TOKEN_LIMIT) {
@@ -765,13 +781,17 @@ fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string pref
             group_bytes.append(current_bytes)
             current ← empty
             current_bytes ← 0
-            current_tokens ← 2
+            current_tokens ← base_tokens
         }
 
-        let int added_sep ← when current.length() ≻ 0 then 1 else 0
+        let int added_sep ← when has_meta or current.length() ≻ 0 then 1 else 0
+        let int updated_tokens ← checked_add(current_tokens, checked_add(entry_tokens, added_sep))
+
+        require updated_tokens ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
+
         current.append(spec)
         current_bytes ← checked_add(current_bytes, sz)
-        current_tokens ← checked_add(current_tokens, checked_add(entry_tokens, added_sep))
+        current_tokens ← updated_tokens
     }
 
     if current.length() ≻ 0 {
@@ -1369,6 +1389,35 @@ test "safetensors_write: partition_shards splits on header token budget" {
 
         let stw.HeaderPlan p0 ← stw.plan_header(empty, parts[0].tensors)
         let stw.HeaderPlan p1 ← stw.plan_header(empty, parts[1].tensors)
+        assert p0.tensors.length() ≡ parts[0].tensors.length()
+        assert p1.tensors.length() ≡ parts[1].tensors.length()
+    }
+    catch err {
+        assert false
+    }
+}
+
+test "safetensors_write: partition_shards reserves metadata headroom for plan_header" {
+    mut list<stw.TensorPlanSpec> specs ← empty
+
+    for exclusive 50000 let i {
+        specs.append(stw.TensorPlanSpec { name = "t§"(i ↦ string), dtype = "U8", shape = [1] })
+    }
+
+    let list<stw.MetadataEntry> meta ← [
+        stw.MetadataEntry { key = "format", payload = "pt" },
+        stw.MetadataEntry { key = "quantized_by", payload = "gradus:quantize-safetensors" },
+        stw.MetadataEntry { key = "quantization_target", payload = "mxfp4" }
+    ]
+
+    do {
+        let list<stw.ShardPartition> parts ← stw.partition_shards(specs, 50000, "model", meta.length())
+        assert parts.length() ≡ 2
+        assert parts[0].tensors.length() + parts[1].tensors.length() ≡ 50000
+        assert parts[0].tensors.length() ≡ 47661
+
+        let stw.HeaderPlan p0 ← stw.plan_header(meta, parts[0].tensors)
+        let stw.HeaderPlan p1 ← stw.plan_header(meta, parts[1].tensors)
         assert p0.tensors.length() ≡ parts[0].tensors.length()
         assert p1.tensors.length() ≡ parts[1].tensors.length()
     }
