@@ -403,11 +403,13 @@ fn load_f16_2d_widened<size R, size HalfC, size Cols>(list<string> shard_paths, 
     return out
 }
 
+@ internal
 fn load_bf16_2d_dev<size R, size HalfC, size Cols>(list<string> shard_paths, td.TensorDirectory dir, string name) → tensor<bf16, [R, Cols]> ⇥ string {
     let list<b8> raw ← read_entry_bytes(shard_paths, dir, name)
     mut tensor<u32, [R, HalfC]> packed ← tu32[R, HalfC] {}
     do {
-        packed ↤ raw via le
+        let list<u32> words ↤ raw via le
+        packed ↤ words
     }
     catch err {
         throw "quant_corpus: bf16 packed u32 decode failed for §"(name)
@@ -419,10 +421,12 @@ fn load_bf16_2d_dev<size R, size HalfC, size Cols>(list<string> shard_paths, td.
     return out
 }
 
+@ internal
 fn load_u32_2d<size R, size Cols>(list<string> shard_paths, td.TensorDirectory dir, string name) → tensor<u32, [R, Cols]> ⇥ string {
     let list<b8> raw ← read_entry_bytes(shard_paths, dir, name)
     do {
-        let tensor<u32, [R, Cols]> out ↤ raw via le
+        let list<u32> words ↤ raw via le
+        let tensor<u32, [R, Cols]> out ↤ words
         return out
     }
     catch err {
@@ -1905,6 +1909,7 @@ fn is_dense_embed_raw_dtype(string raw_dtype) → bool {
     return raw_dtype ≡ "BF16" or raw_dtype ≡ "F16" or raw_dtype ≡ "F32"
 }
 
+@ internal
 fn is_dense_embed_entry(td.TensorDirectory dir) → bool ⇥ string {
     mut td.DirectoryEntry ∪ none found ← null
 
@@ -2429,6 +2434,72 @@ main {
 +++ faber test
 
 import from "./main" let runner
+import from "gradus:decode_step" let ds
+import from "gradus:model/artifact" let artifact
+import from "gradus:model/bundle" let bundle
+import from "gradus:model/capsule" let capsule
+import from "gradus:model/safetensors" let st
+import from "gradus:model/safetensors_write" let stw
+import from "gradus:model/tensor_directory" let td
+import from "norma:fs" let fs
+import from "norma:process" let process
+
+const string TEST_DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn write_and_admit_dir(string shard_path, list<stw.RawTensorEntry> entries) → td.TensorDirectory ⇥ string {
+    mut list<b8> blob ← empty
+
+    do {
+        blob ← stw.encode_raw_tensors(empty, entries, 8, 1)
+    }
+    catch err {
+        throw "fixture encode failed"
+    }
+
+    do {
+        fs.write_bytes(shard_path, blob)
+    }
+    catch err {
+        throw "fixture write failed"
+    }
+
+    mut capsule.SafetensorsManifest ∪ none maybe_m ← null
+
+    do {
+        let capsule.Capsule cap ← st.admit(blob ↦ list<u8>, TEST_DIGEST)
+        maybe_m ← cap.safetensors_manifest()
+    }
+    catch err {
+        throw "fixture admit failed"
+    }
+
+    if maybe_m ≡ null then throw "fixture missing safetensors manifest"
+
+    let capsule.SafetensorsManifest m ← maybe_m
+    let artifact.ContentIdentity shard_id ← artifact.ContentIdentity { algorithm = "sha-256", digest = TEST_DIGEST, length = blob.length() }
+    let artifact.ContentIdentity cfg_id ← artifact.ContentIdentity { algorithm = "sha-256", digest = TEST_DIGEST, length = 16 }
+    mut bundle.ModelBundle ∪ none maybe_b ← null
+
+    do {
+        maybe_b ← bundle.safetensors_unindexed([shard_id], cfg_id, null, null, null, null)
+    }
+    catch err {
+        throw "fixture bundle failed"
+    }
+
+    if maybe_b ≡ null then throw "fixture bundle missing"
+
+    let bundle.ModelBundle b ← maybe_b
+
+    do {
+        return td.build(b, [
+            variant td.ShardSource.SafetensorsSource { role = variant bundle.MemberRole.Backbone, shard_index = 0, manifest = m }
+        ], empty, empty)
+    }
+    catch err {
+        throw "fixture directory build failed"
+    }
+}
 
 test "is_dense_embed_raw_dtype accepts dense float dtypes and rejects packed quantized dtypes" {
     assert runner.is_dense_embed_raw_dtype("BF16")
@@ -2436,4 +2507,93 @@ test "is_dense_embed_raw_dtype accepts dense float dtypes and rejects packed qua
     assert runner.is_dense_embed_raw_dtype("F32")
     assert ¬ runner.is_dense_embed_raw_dtype("U32")
     assert ¬ runner.is_dense_embed_raw_dtype("U8")
+}
+
+test "embed branch selection and dense BF16 vs quantized U32 fixture load smoke" {
+    let string tmp_dir ← fs.join([fs.temp_dir(), "qcr-embed-smoke-§"(process.pid() ↦ string)])
+    let string dense_path ← fs.join([tmp_dir, "dense.safetensors"])
+    let string quant_path ← fs.join([tmp_dir, "quant.safetensors"])
+    let string missing_path ← fs.join([tmp_dir, "missing.safetensors"])
+
+    do {
+        fs.create_dir(tmp_dir)
+    }
+    catch err {
+        assert false
+    }
+
+    do {
+        # 1. Dense BF16 embedding inside a quantized-projection checkpoint (no embed scales/biases).
+        let list<f32> emb_vals ← [
+            1.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32,
+            0.0 ∷ f32, 2.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32,
+            0.5 ∷ f32, 1.0 ∷ f32, 1.5 ∷ f32, 2.0 ∷ f32,
+            -1.0 ∷ f32, 0.5 ∷ f32, 0.0 ∷ f32, 3.0 ∷ f32
+        ]
+        let td.TensorDirectory dense_dir ← write_and_admit_dir(dense_path, [
+            stw.RawTensorEntry { name = "model.embed_tokens.weight", dtype = "BF16", shape = [4, 4], payload = stw.pack_f32_as_bf16_le(emb_vals) },
+            stw.RawTensorEntry { name = "model.layers.0.self_attn.q_proj.weight", dtype = "U32", shape = [4, 1], payload = stw.pack_u32_le([1 ∷ u32, 2 ∷ u32, 3 ∷ u32, 4 ∷ u32]) }
+        ])
+
+        assert runner.is_dense_embed_entry(dense_dir)
+
+        let tensor<bf16, [4, 4]> emb_w ← runner.load_bf16_2d_dev<size 4, size 2, size 4>([dense_path], dense_dir, "model.embed_tokens.weight")
+        let tensor<i32, [1]> ids_buf ↤ [2 ∷ i32]
+        mut tensor<f32, [4]> h_cur ← tf32[4] {}
+        ds.gather_wide_bf16(emb_w, ids_buf, mut h_cur)
+        assert h_cur[[0]] ≡ 0.5 ∷ f32
+        assert h_cur[[1]] ≡ 1.0 ∷ f32
+        assert h_cur[[2]] ≡ 1.5 ∷ f32
+        assert h_cur[[3]] ≡ 2.0 ∷ f32
+
+        let tensor<f32, [4]> xn ↤ [1.0 ∷ f32, 2.0 ∷ f32, 0.0 ∷ f32, 1.0 ∷ f32]
+        mut tensor<f32, [4]> logits ← tf32[4] {}
+        do device {
+            ds.gemv_bf16(emb_w, xn, mut logits)
+        }
+        assert logits[[0]] ≡ 1.0 ∷ f32
+        assert logits[[1]] ≡ 4.0 ∷ f32
+        assert logits[[2]] ≡ 4.5 ∷ f32
+        assert logits[[3]] ≡ 3.0 ∷ f32
+
+        # 2. Quantized U32 embedding checkpoint selects the quantized branch and loads U32 weights.
+        let td.TensorDirectory quant_dir ← write_and_admit_dir(quant_path, [
+            stw.RawTensorEntry { name = "model.embed_tokens.weight", dtype = "U32", shape = [4, 1], payload = stw.pack_u32_le([101 ∷ u32, 202 ∷ u32, 303 ∷ u32, 404 ∷ u32]) },
+            stw.RawTensorEntry { name = "model.embed_tokens.scales", dtype = "BF16", shape = [4, 2], payload = stw.pack_f32_as_bf16_le([1.0 ∷ f32, 1.0 ∷ f32, 1.0 ∷ f32, 1.0 ∷ f32, 1.0 ∷ f32, 1.0 ∷ f32, 1.0 ∷ f32, 1.0 ∷ f32]) },
+            stw.RawTensorEntry { name = "model.embed_tokens.biases", dtype = "BF16", shape = [4, 2], payload = stw.pack_f32_as_bf16_le([0.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32, 0.0 ∷ f32]) }
+        ])
+
+        assert ¬ runner.is_dense_embed_entry(quant_dir)
+
+        let tensor<u32, [4, 1]> q_w ← runner.load_u32_2d<size 4, size 1>([quant_path], quant_dir, "model.embed_tokens.weight")
+        assert q_w[[0, 0]] ≡ 101 ∷ u32
+        assert q_w[[3, 0]] ≡ 404 ∷ u32
+
+        # 3. Missing model.embed_tokens.weight fails closed.
+        let td.TensorDirectory missing_dir ← write_and_admit_dir(missing_path, [
+            stw.RawTensorEntry { name = "model.norm.weight", dtype = "F32", shape = [4], payload = stw.pack_f32_le([1.0 ∷ f32, 1.0 ∷ f32, 1.0 ∷ f32, 1.0 ∷ f32]) }
+        ])
+        mut bool caught_missing ← false
+
+        do {
+            let bool ? ← runner.is_dense_embed_entry(missing_dir)
+        }
+        catch err {
+            caught_missing ← true
+        }
+
+        assert caught_missing
+    }
+    catch err {
+        do {
+            fs.remove_tree(tmp_dir)
+        }
+        catch cleanup_err {}
+        assert false
+    }
+
+    do {
+        fs.remove_tree(tmp_dir)
+    }
+    catch cleanup_err {}
 }
