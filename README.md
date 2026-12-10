@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/faberlang/gradus/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/faberlang/gradus/actions/workflows/ci.yml/badge.svg" /></a>
-  <a href="https://faberlang.dev"><img alt="Faber" src="https://img.shields.io/badge/language-Faber-c48a3a?style=flat-square" /></a>
+  <a href="https://faberlang.org"><img alt="Faber" src="https://img.shields.io/badge/language-Faber-c48a3a?style=flat-square" /></a>
   <a href="docs/quickstart.md"><img alt="Quickstart" src="https://img.shields.io/badge/docs-quickstart-0284c7?style=flat-square" /></a>
   <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-334155?style=flat-square" /></a>
 </p>
@@ -124,7 +124,7 @@ faber check --library-home "$PWD/libs" /path/to/your-package
 > [!IMPORTANT]
 > Install the `faber` binary from
 > [faberlang/releases](https://github.com/faberlang/releases/releases/latest)
-> (docs at [faberlang.dev](https://faberlang.dev)). Always pass an **absolute
+> (docs at [faberlang.org](https://faberlang.org)). Always pass an **absolute
 > path** for `--library-home`, and keep only libraries you use inside it (Norma
 > is embedded in `faber`; a stale `norma/` checkout beside `gradus/` shadows it).
 
