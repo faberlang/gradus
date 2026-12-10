@@ -1208,9 +1208,20 @@ fn run_bf16(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig mc
 }
 
 fn run_affine<size PD, size GD, size GDH, size PF, size GF, size GFH>(string fmt_name, i32 bits, list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig mc, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0, bool verify) → void ⇥ string {
-    let tensor<u32, [V, PD]> emb_w ← load_u32_2d<size V, size PD>(shard_paths, dir, "model.embed_tokens.weight")
-    let tensor<bf16, [V, GD]> emb_s ← load_bf16_2d_dev<size V, size GDH, size GD>(shard_paths, dir, "model.embed_tokens.scales")
-    let tensor<bf16, [V, GD]> emb_b ← load_bf16_2d_dev<size V, size GDH, size GD>(shard_paths, dir, "model.embed_tokens.biases")
+    let bool use_dense_emb ← is_dense_embed_entry(dir)
+    mut Exl3Embed ∪ none dense_emb ← null
+    mut AffineQuantEmbed<size PD, size GD> ∪ none quant_emb ← null
+
+    if use_dense_emb {
+        dense_emb ← load_exl3_embed(shard_paths, dir)
+    }
+    else {
+        quant_emb ← AffineQuantEmbed<size PD, size GD> {
+            w = load_u32_2d<size V, size PD>(shard_paths, dir, "model.embed_tokens.weight"),
+            s = load_bf16_2d_dev<size V, size GDH, size GD>(shard_paths, dir, "model.embed_tokens.scales"),
+            b = load_bf16_2d_dev<size V, size GDH, size GD>(shard_paths, dir, "model.embed_tokens.biases")
+        }
+    }
     let tensor<f32, [D]> onorm ← load_norm_1d(shard_paths, dir, "model.norm.weight")
 
     mut list<AffineLayer<size PD, size GD, size PF, size GF>> layers ← empty
@@ -1291,7 +1302,12 @@ fn run_affine<size PD, size GD, size GDH, size PF, size GF, size GFH>(string fmt
                 load_prompt_token(prompt_t, mut ids_buf, tpos)
             }
         }
-        ga.gather_u32_bf16(emb_w, emb_s, emb_b, ids_buf, mut h_cur, bits, 64 ∷ i32)
+        if dense_emb ⊭ none {
+            gather_dense_embed(dense_emb, ids_buf, mut h_cur)
+        }
+        elif quant_emb ⊭ none {
+            ga.gather_u32_bf16(quant_emb.w, quant_emb.s, quant_emb.b, ids_buf, mut h_cur, bits, 64 ∷ i32)
+        }
         ds.rope_table(mut rtcos, mut rtsin, tpos, plntheta)
 
         for exclusive mc.num_hidden_layers let l {
@@ -1394,13 +1410,22 @@ fn run_affine<size PD, size GD, size GDH, size PF, size GF, size GFH>(string fmt
             let i32 gen_idx ← (step - (prompt_ids.length() - 1)) ↦ i32 ⊥ 0
             do device {
                 ds.rmsnorm(h_out, onorm, mut xn, peps)
-                if bits ≡ 4 {
-                    ga.linear_matvec_4bit_u32_bf16_part(emb_w, emb_s, emb_b, xn, mut part_head, 64 ∷ i32)
-                    ga.linear_matvec_u32_combine(part_head, mut logits)
+            }
+            if dense_emb ⊭ none {
+                gemv_dense_embed(dense_emb, xn, mut logits)
+            }
+            elif quant_emb ⊭ none {
+                do device {
+                    if bits ≡ 4 {
+                        ga.linear_matvec_4bit_u32_bf16_part(quant_emb.w, quant_emb.s, quant_emb.b, xn, mut part_head, 64 ∷ i32)
+                        ga.linear_matvec_u32_combine(part_head, mut logits)
+                    }
+                    else {
+                        ga.linear_matvec_u32_bf16(quant_emb.w, quant_emb.s, quant_emb.b, xn, mut logits, bits, 64 ∷ i32)
+                    }
                 }
-                else {
-                    ga.linear_matvec_u32_bf16(emb_w, emb_s, emb_b, xn, mut logits, bits, 64 ∷ i32)
-                }
+            }
+            do device {
                 ds.argmax_token(logits, mut ids_buf)
                 record_gen_token(ids_buf, mut gen_buf, gen_idx)
                 if gen_idx ≡ 0 {
@@ -1416,8 +1441,21 @@ fn run_affine<size PD, size GD, size GDH, size PF, size GF, size GFH>(string fmt
 }
 
 fn run_mxfp8(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig mc, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0, bool verify) → void ⇥ string {
-    let tensor<u32, [V, PD_8]> emb_w ← load_u32_2d<size V, size PD_8>(shard_paths, dir, "model.embed_tokens.weight")
-    let tensor<u8, [V, GD_32]> emb_s ← load_u8_2d<size V, size GD_32>(shard_paths, dir, "model.embed_tokens.scales")
+    mut Mxfp8Embed ∪ none maybe_emb ← null
+
+    if is_dense_embed_entry(dir) {
+        maybe_emb ← variant Mxfp8Dense { dense = load_exl3_embed(shard_paths, dir) }
+    }
+    else {
+        maybe_emb ← variant Mxfp8Quant {
+            w = load_u32_2d<size V, size PD_8>(shard_paths, dir, "model.embed_tokens.weight"),
+            s = load_u8_2d<size V, size GD_32>(shard_paths, dir, "model.embed_tokens.scales")
+        }
+    }
+
+    if maybe_emb ≡ null then throw "quant_corpus: missing mxfp8 embedding"
+
+    let Mxfp8Embed emb ← maybe_emb
     let tensor<f32, [D]> onorm ← load_norm_1d(shard_paths, dir, "model.norm.weight")
 
     mut list<FpQuantLayer<size PD_8, size GD_32, size PF_8, size GF_32>> layers ← empty
@@ -1491,7 +1529,14 @@ fn run_mxfp8(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig m
                 load_prompt_token(prompt_t, mut ids_buf, tpos)
             }
         }
-        bf8.gather_u32(emb_w, emb_s, ids_buf, mut h_cur, 1 ∷ i32, 32 ∷ i32)
+        match emb {
+            case Mxfp8Embed.Mxfp8Quant let emb_w, emb_s {
+                bf8.gather_u32(emb_w, emb_s, ids_buf, mut h_cur, 1 ∷ i32, 32 ∷ i32)
+            }
+            case Mxfp8Embed.Mxfp8Dense let dense {
+                gather_dense_embed(dense, ids_buf, mut h_cur)
+            }
+        }
         ds.rope_table(mut rtcos, mut rtsin, tpos, plntheta)
 
         for exclusive mc.num_hidden_layers let l {
@@ -1554,8 +1599,19 @@ fn run_mxfp8(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig m
             let i32 gen_idx ← (step - (prompt_ids.length() - 1)) ↦ i32 ⊥ 0
             do device {
                 ds.rmsnorm(h_out, onorm, mut xn, peps)
-                bf8.linear_matvec_u32_part(emb_w, emb_s, xn, mut part_head, 1 ∷ i32, 32 ∷ i32)
-                bf8.linear_matvec_combine(part_head, mut logits)
+            }
+            match emb {
+                case Mxfp8Embed.Mxfp8Quant let emb_w, emb_s {
+                    do device {
+                        bf8.linear_matvec_u32_part(emb_w, emb_s, xn, mut part_head, 1 ∷ i32, 32 ∷ i32)
+                        bf8.linear_matvec_combine(part_head, mut logits)
+                    }
+                }
+                case Mxfp8Embed.Mxfp8Dense let dense {
+                    gemv_dense_embed(dense, xn, mut logits)
+                }
+            }
+            do device {
                 ds.argmax_token(logits, mut ids_buf)
                 record_gen_token(ids_buf, mut gen_buf, gen_idx)
                 if gen_idx ≡ 0 {
@@ -1612,9 +1668,22 @@ fn load_optional_global_scale(list<string> shard_paths, td.TensorDirectory dir, 
 }
 
 fn run_nvfp4(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig mc, bpe.Tokenizer tok, list<int> prompt_ids, int t_load0, bool verify) → void ⇥ string {
-    let tensor<u32, [V, PD_4]> emb_w ← load_u32_2d<size V, size PD_4>(shard_paths, dir, "model.embed_tokens.weight")
-    let tensor<u8, [V, GD_16]> emb_s ← load_u8_2d<size V, size GD_16>(shard_paths, dir, "model.embed_tokens.scales")
-    let f32 emb_gs ← load_optional_global_scale(shard_paths, dir, "model.embed_tokens")
+    mut Nvfp4Embed ∪ none maybe_emb ← null
+
+    if is_dense_embed_entry(dir) {
+        maybe_emb ← variant Nvfp4Dense { dense = load_exl3_embed(shard_paths, dir) }
+    }
+    else {
+        maybe_emb ← variant Nvfp4Quant {
+            w = load_u32_2d<size V, size PD_4>(shard_paths, dir, "model.embed_tokens.weight"),
+            s = load_u8_2d<size V, size GD_16>(shard_paths, dir, "model.embed_tokens.scales"),
+            gs = load_optional_global_scale(shard_paths, dir, "model.embed_tokens")
+        }
+    }
+
+    if maybe_emb ≡ null then throw "quant_corpus: missing nvfp4 embedding"
+
+    let Nvfp4Embed emb ← maybe_emb
     let tensor<f32, [D]> onorm ← load_norm_1d(shard_paths, dir, "model.norm.weight")
 
     mut list<Nvfp4Layer<size PD_4, size GD_16, size PF_4, size GF_16>> layers ← empty
@@ -1695,7 +1764,14 @@ fn run_nvfp4(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig m
                 load_prompt_token(prompt_t, mut ids_buf, tpos)
             }
         }
-        fp4.gather_u32(emb_w, emb_s, ids_buf, mut h_cur, emb_gs, 16 ∷ i32)
+        match emb {
+            case Nvfp4Embed.Nvfp4Quant let emb_w, emb_s, emb_gs {
+                fp4.gather_u32(emb_w, emb_s, ids_buf, mut h_cur, emb_gs, 16 ∷ i32)
+            }
+            case Nvfp4Embed.Nvfp4Dense let dense {
+                gather_dense_embed(dense, ids_buf, mut h_cur)
+            }
+        }
         ds.rope_table(mut rtcos, mut rtsin, tpos, plntheta)
 
         for exclusive mc.num_hidden_layers let l {
@@ -1758,8 +1834,19 @@ fn run_nvfp4(list<string> shard_paths, td.TensorDirectory dir, cfg.ModelConfig m
             let i32 gen_idx ← (step - (prompt_ids.length() - 1)) ↦ i32 ⊥ 0
             do device {
                 ds.rmsnorm(h_out, onorm, mut xn, peps)
-                fp4.linear_matvec_u32_part(emb_w, emb_s, xn, mut part_head, emb_gs, 16 ∷ i32)
-                fp4.linear_matvec_combine(part_head, mut logits)
+            }
+            match emb {
+                case Nvfp4Embed.Nvfp4Quant let emb_w, emb_s, emb_gs {
+                    do device {
+                        fp4.linear_matvec_u32_part(emb_w, emb_s, xn, mut part_head, emb_gs, 16 ∷ i32)
+                        fp4.linear_matvec_combine(part_head, mut logits)
+                    }
+                }
+                case Nvfp4Embed.Nvfp4Dense let dense {
+                    gemv_dense_embed(dense, xn, mut logits)
+                }
+            }
+            do device {
                 ds.argmax_token(logits, mut ids_buf)
                 record_gen_token(ids_buf, mut gen_buf, gen_idx)
                 if gen_idx ≡ 0 {
@@ -1783,6 +1870,88 @@ union Exl3Embed {
     },
     EmbF32 {
         tensor<f32, [V, D]> w
+    }
+}
+
+class AffineQuantEmbed<size PD, size GD> {
+    let tensor<u32, [V, PD]> w
+    let tensor<bf16, [V, GD]> s
+    let tensor<bf16, [V, GD]> b
+}
+
+union Mxfp8Embed {
+    Mxfp8Quant {
+        tensor<u32, [V, PD_8]> w
+        tensor<u8, [V, GD_32]> s
+    },
+    Mxfp8Dense {
+        Exl3Embed dense
+    }
+}
+
+union Nvfp4Embed {
+    Nvfp4Quant {
+        tensor<u32, [V, PD_4]> w
+        tensor<u8, [V, GD_16]> s
+        f32 gs
+    },
+    Nvfp4Dense {
+        Exl3Embed dense
+    }
+}
+
+@ internal
+fn is_dense_embed_raw_dtype(string raw_dtype) → bool {
+    return raw_dtype ≡ "BF16" or raw_dtype ≡ "F16" or raw_dtype ≡ "F32"
+}
+
+fn is_dense_embed_entry(td.TensorDirectory dir) → bool ⇥ string {
+    mut td.DirectoryEntry ∪ none found ← null
+
+    do {
+        found ← td.lookup_backbone(dir, "model.embed_tokens.weight")
+    }
+    catch err {
+        throw "quant_corpus: lookup failed for model.embed_tokens.weight"
+    }
+
+    if found ≡ null then throw "quant_corpus: missing model.embed_tokens.weight"
+
+    let td.DirectoryEntry e ← found
+    return is_dense_embed_raw_dtype(e.raw_dtype)
+}
+
+fn gather_dense_embed(Exl3Embed emb, tensor<i32, [1]> ids_buf, mut tensor<f32, [D]> h_cur) → void {
+    match emb {
+        case Exl3Embed.EmbBf16 let w {
+            ds.gather_wide_bf16(w, ids_buf, mut h_cur)
+        }
+        case Exl3Embed.EmbF16 let w {
+            ds.gather_wide_f16(w, ids_buf, mut h_cur)
+        }
+        case Exl3Embed.EmbF32 let w {
+            ds.gather_wide(w, ids_buf, mut h_cur)
+        }
+    }
+}
+
+fn gemv_dense_embed(Exl3Embed emb, tensor<f32, [D]> xn, mut tensor<f32, [V]> logits) → void {
+    match emb {
+        case Exl3Embed.EmbBf16 let w {
+            do device {
+                ds.gemv_bf16(w, xn, mut logits)
+            }
+        }
+        case Exl3Embed.EmbF16 let w {
+            do device {
+                ds.gemv_f16(w, xn, mut logits)
+            }
+        }
+        case Exl3Embed.EmbF32 let w {
+            do device {
+                ds.gemv(w, xn, mut logits)
+            }
+        }
     }
 }
 
@@ -1900,17 +2069,7 @@ fn run_exl3<size WDD, size WFD, size WDF>(string fmt_name, i32 bits, list<string
             }
         }
 
-        match emb {
-            case Exl3Embed.EmbBf16 let w {
-                ds.gather_wide_bf16(w, ids_buf, mut h_cur)
-            }
-            case Exl3Embed.EmbF16 let w {
-                ds.gather_wide_f16(w, ids_buf, mut h_cur)
-            }
-            case Exl3Embed.EmbF32 let w {
-                ds.gather_wide(w, ids_buf, mut h_cur)
-            }
-        }
+        gather_dense_embed(emb, ids_buf, mut h_cur)
         ds.rope_table(mut rtcos, mut rtsin, tpos, plntheta)
 
         for exclusive mc.num_hidden_layers let l {
@@ -1984,23 +2143,7 @@ fn run_exl3<size WDD, size WFD, size WDF>(string fmt_name, i32 bits, list<string
                 ds.rmsnorm(h_out, onorm, mut xn, peps)
             }
 
-            match emb {
-                case Exl3Embed.EmbBf16 let w {
-                    do device {
-                        ds.gemv_bf16(w, xn, mut logits)
-                    }
-                }
-                case Exl3Embed.EmbF16 let w {
-                    do device {
-                        ds.gemv_f16(w, xn, mut logits)
-                    }
-                }
-                case Exl3Embed.EmbF32 let w {
-                    do device {
-                        ds.gemv(w, xn, mut logits)
-                    }
-                }
-            }
+            gemv_dense_embed(emb, xn, mut logits)
 
             do device {
                 ds.argmax_token(logits, mut ids_buf)
@@ -2281,4 +2424,16 @@ main {
         print err
         process.exit_process(1)
     }
+}
+
++++ faber test
+
+import from "./main" let runner
+
+test "is_dense_embed_raw_dtype accepts dense float dtypes and rejects packed quantized dtypes" {
+    assert runner.is_dense_embed_raw_dtype("BF16")
+    assert runner.is_dense_embed_raw_dtype("F16")
+    assert runner.is_dense_embed_raw_dtype("F32")
+    assert ¬ runner.is_dense_embed_raw_dtype("U32")
+    assert ¬ runner.is_dense_embed_raw_dtype("U8")
 }
