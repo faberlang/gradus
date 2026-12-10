@@ -37,12 +37,16 @@ sampled-row oracles and small dimensions instead of whole-matrix materialization
 ## Commands
 
 ```bash
-# File-scoped or filtered dev loop (enforces <60s/test, <180s/suite, live progress):
+# File-scoped or filtered dev loop (parallel by default, <60s/test, <180s/suite):
 ./scripta/test src/quant/quantize.fab "UE8M0"
 ./scripta/test src/model/dequant.fab
 ./scripta/test --changed
 
-# The PR gate set (all bounded <60s/step, <180s/suite):
+# Override parallelism or CPU-device threads in either direction:
+./scripta/test -j 1 src/model/dequant.fab            # force strict serial
+./scripta/test -j 6 --threads 2 src/quant/exl3.fab   # scale workers up
+
+# The PR gate set (all bounded <60s/step, <180s/suite; check-compile also accepts -j N):
 ./scripta/check-source
 ./scripta/check-compile
 ./scripta/check-tests-spot
@@ -50,6 +54,12 @@ sampled-row oracles and small dimensions instead of whole-matrix materialization
 # Whole-package run (CI nightly equivalent; always pass --test-timeout <60s):
 "$FABER_BIN" test --test-timeout 45 .
 ```
+
+Both `scripta/test` and `scripta/check-compile` default to bounded parallelism
+(`--jobs = min(4, max(1, cpus // 4))`, overridable via `-j N` / `--jobs N` or
+`GRADUS_TEST_JOBS` / `COMPILE_JOBS` in either direction). When running multiple
+`scripta/test` workers concurrently, `--threads` auto-scales to
+`max(1, cpus // (2 * jobs))` unless overridden with `--threads N`.
 
 `scripta/test` and `scripta/check-tests-spot` report any test over 10s by name.
 A test that shows up in that slow report should be shrunk (smaller shapes,
