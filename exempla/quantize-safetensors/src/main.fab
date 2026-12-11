@@ -2,21 +2,22 @@
 locale = "en"
 
 +++ faber
-# Streaming GPU Safetensors-to-Quantized model converter (#485).
+# Streaming GPU Safetensors-to-Quantized model converter (#485, #560).
 #
 # Reads a single-file or indexed multi-shard BF16 / F16 / F32 Safetensors
-# checkpoint via range reads, plans output shards up front from headers alone
-# so memory stays bounded to a single output shard, quantizes eligible float
-# linear layers on GPU (Metal / CUDA / CPU) via gradus:quant/quantize, emits
-# per-tensor reconstruction quality receipts, structurally updates config.json,
-# and writes valid single-file or sharded Safetensors checkpoints.
+# checkpoint via range reads (header-only inspection without upfront hashing),
+# plans output shards up front from headers alone with atomic quantized tensor
+# groups, quantizes eligible float linear layers on GPU (Metal / CUDA / CPU)
+# via fused half-precision strip kernels in gradus:quant, optionally verifies
+# per-tensor reconstruction quality receipts (`--verify`), structurally updates
+# config.json, and writes valid single-file or sharded Safetensors checkpoints.
 #
 # Usage:
 #   quantize-safetensors <input_dir> <output_dir> --format <fmt>
 #     [--group-size <32|64|128>] [--scale-dtype <BF16|F16|F32>]
 #     [--quantize-embeddings] [--quantize-lm-head] [--max-shard-mb <4096>]
+#     [--verify]
 
-import from "gradus:model/artifact" let artifact
 import from "gradus:model/capsule" let capsule
 import from "gradus:model/safetensors" let st
 import from "gradus:model/safetensors_write" let stw
@@ -47,33 +48,14 @@ const size STRIP_G32_HALF = 4
 const size STRIP_G32_W = 2
 const size STRIP_G16_W = 4
 const size CHUNK_ELEMS = 1048576
-const int NVFP4_MAX_CACHE_CHUNKS = 8
+const int NVFP4_MAX_CACHE_F32_CHUNKS = 8
+const int NVFP4_MAX_CACHE_HALF_CHUNKS = 16
 
 const int ROLE_VERBATIM = 0
 const int ROLE_WEIGHT = 1
 const int ROLE_SCALES = 2
 const int ROLE_BIASES = 3
 const int ROLE_GLOBAL_SCALE = 4
-
-@ public
-kernel unpack_bf16_u32_to_f32<size R, size HalfC, size Cols>(tensor<u32, [R, HalfC]> src, mut tensor<f32, [R, Cols]> dst) → void {
-    for from dst at [r, c] thread lane {
-        let b32 wb ← src[[r, c / 2]] ↦ b32
-        let u32 sh ← ((c % 2) * 16) ↦ wrapping<u32>
-        let u16 bits ← (((wb ⇒ sh) ∧ ((65535 ∷ u32) ↦ b32)) ↦ u32) ↦ wrapping<u16>
-        dst[[r, c]] ← ((bits ↦ b16) ↦ bf16) ↦ f32
-    }
-}
-
-@ public
-kernel unpack_f16_u32_to_f32<size R, size HalfC, size Cols>(tensor<u32, [R, HalfC]> src, mut tensor<f32, [R, Cols]> dst) → void {
-    for from dst at [r, c] thread lane {
-        let b32 wb ← src[[r, c / 2]] ↦ b32
-        let u32 sh ← ((c % 2) * 16) ↦ wrapping<u32>
-        let u16 bits ← (((wb ⇒ sh) ∧ ((65535 ∷ u32) ↦ b32)) ↦ u32) ↦ wrapping<u16>
-        dst[[r, c]] ← ((bits ↦ b16) ↦ f16) ↦ f32
-    }
-}
 
 @ internal
 class InputTensorRef {
@@ -95,14 +77,20 @@ class PlannedOutputEntry {
     let int role
 }
 
+@ internal
+class QuantErrorStats {
+    let f64 sum_sq_err
+    let f64 sum_sq_ref
+    let f64 max_abs_err
+}
+
+@ internal
 class QuantizedChunkResult {
     let list<b8> weight_bytes
     let list<b8> scale_bytes
     let list<b8> bias_bytes
     let list<b8> global_scale_bytes
-    let f64 sum_sq_err
-    let f64 sum_sq_ref
-    let f64 max_abs_err
+    let QuantErrorStats ∪ none error_stats
 }
 
 class ActiveQuantCache {
@@ -110,6 +98,7 @@ class ActiveQuantCache {
     let QuantizedChunkResult result
 }
 
+@ internal
 class CliArgs {
     let string input_dir
     let string output_dir
@@ -119,6 +108,7 @@ class CliArgs {
     let bool quantize_embeddings
     let bool quantize_lm_head
     let int max_shard_bytes
+    let bool verify
 }
 
 fn read_shard_range(string path, int offset, int length) → list<b8> ⇥ st.SafetensorError {
@@ -126,35 +116,11 @@ fn read_shard_range(string path, int offset, int length) → list<b8> ⇥ st.Saf
         return fs.read_range(path, offset, length)
     }
     catch err {
-        throw variant st.SafetensorError.BadBounds { message = "range read failed on §"(path) }
+        throw variant st.SafetensorError.BadFormat { message = "range read failed on §"(path) }
     }
 }
 
 @ internal
-fn input_shard_identity(string path, int file_len) → artifact.ContentIdentity ⇥ string {
-    mut string digest ← ""
-
-    do {
-        digest ← fs.digest_file(path)
-    }
-    catch err {
-        throw "quantize-safetensors: failed to digest §"(path)
-    }
-
-    mut artifact.ContentIdentity ∪ none maybe_id ← null
-
-    do {
-        maybe_id ← artifact.identity("sha-256", digest, file_len)
-    }
-    catch err {
-        throw "quantize-safetensors: identity construction failed"
-    }
-
-    if maybe_id ≡ null then throw "quantize-safetensors: identity construction failed"
-
-    return maybe_id
-}
-
 fn inspect_input_shard(string path) → list<InputTensorRef> ⇥ string {
     mut int file_len ← 0
 
@@ -166,35 +132,26 @@ fn inspect_input_shard(string path) → list<InputTensorRef> ⇥ string {
         throw "quantize-safetensors: cannot stat §"(path)
     }
 
-    let artifact.ContentIdentity id ← input_shard_identity(path, file_len)
-    mut capsule.Capsule ∪ none maybe_cap ← null
+    mut capsule.SafetensorsManifest ∪ none maybe_man ← null
 
     do {
-        maybe_cap ← st.inspect((int off, int len) capture → list<b8> ⇥ st.SafetensorError ∴ read_shard_range(path, off, len), file_len, id)
+        maybe_man ← st.inspect_manifest((int off, int len) capture → list<b8> ⇥ st.SafetensorError ∴ read_shard_range(path, off, len), file_len)
     }
     catch err {
         throw "quantize-safetensors: failed to inspect §: §"(path, err.message)
     }
 
-    if maybe_cap ≡ null then throw "quantize-safetensors: inspect returned null for §"(path)
+    if maybe_man ≡ null then throw "quantize-safetensors: inspect_manifest returned null for §"(path)
 
-    let capsule.Capsule cap ← maybe_cap
+    let capsule.SafetensorsManifest saf_m ← maybe_man
+    let int data_base ← saf_m.artifact_length - saf_m.data_length
+    mut list<InputTensorRef> refs ← empty
 
-    match cap.manifest {
-        case capsule.Manifest.Safetensors let saf_m {
-            let int data_base ← saf_m.artifact_length - saf_m.data_length
-            mut list<InputTensorRef> refs ← empty
-
-            for from saf_m.tensors let t {
-                refs.append(InputTensorRef { shard_path = path, data_base = data_base, desc = t })
-            }
-
-            return refs
-        }
-        default {
-            throw "quantize-safetensors: non-safetensors manifest in §"(path)
-        }
+    for from saf_m.tensors let t {
+        refs.append(InputTensorRef { shard_path = path, data_base = data_base, desc = t })
     }
+
+    return refs
 }
 
 fn parse_json_doc(string raw, string context) → json ⇥ string {
@@ -439,15 +396,35 @@ fn validate_output_directory(string input_dir, string output_dir) → void ⇥ s
     }
 }
 
-fn pad_bytes_to(list<b8> raw, int target_len) → list<b8> {
-    if raw.length() ≽ target_len then return raw
+@ internal
+fn pad_bytes_to(list<b8> raw, int target_len) → list<b8> ⇥ string {
+    reject target_len ≺ raw.length() throw "quantize-safetensors: pad_bytes_to target § shorter than input §"(target_len ↦ string, raw.length() ↦ string)
+
+    if raw.length() ≡ target_len then return raw
 
     mut list<b8> out ← copy raw
     let int pad ← target_len - out.length()
     let b8 z ← (0 ∷ u8) ↦ b8
+    mut list<b8> block ← empty
 
-    for exclusive pad {
-        out.append(z)
+    for exclusive 256 {
+        block.append(z)
+    }
+
+    mut int rem ← pad
+
+    for ∞ while rem ≽ 256 {
+        out.extend(block)
+        rem ← rem - 256
+    }
+
+    if rem ≻ 0 {
+        do {
+            out.extend(block.slice(0, rem))
+        }
+        catch err {
+            throw "quantize-safetensors: pad_bytes_to slice failed for rem=§"(rem ↦ string)
+        }
     }
 
     return out
@@ -461,57 +438,79 @@ fn sync_f32(f32 v) → int {
     return when v ≻ 0.0 ∷ f32 then 1 else 0
 }
 
-fn append_bytes(mut list<b8> dst, list<b8> src, int count) → void {
-    let int n ← when count ≺ src.length() then count else src.length()
+@ internal
+fn append_bytes(mut list<b8> dst, list<b8> src, int count) → void ⇥ string {
+    reject count ≺ 0 or count ≻ src.length() throw "quantize-safetensors: append_bytes count § out of bounds for length §"(count ↦ string, src.length() ↦ string)
 
-    for exclusive n let i {
-        dst.append(src[i])
+    if count ≡ 0 then return
+
+    if count ≡ src.length() {
+        dst.extend(src)
+        return
+    }
+
+    do {
+        dst.extend(src.slice(0, count))
+    }
+    catch err {
+        throw "quantize-safetensors: append_bytes slice failed for count=§"(count ↦ string)
     }
 }
 
-fn decode_f32_chunk(list<b8> raw) → tensor<f32, [STRIPS, STRIP_W]> {
+fn decode_f32_chunk(list<b8> raw) → tensor<f32, [STRIPS, STRIP_W]> ⇥ string {
     let list<b8> padded ← pad_bytes_to(raw, (CHUNK_ELEMS ↦ int) * 4)
-    return padded ↦ tensor<f32, [STRIPS, STRIP_W]> via le ⊥ tf32[STRIPS, STRIP_W] {}
+
+    do {
+        return padded ↦ tensor<f32, [STRIPS, STRIP_W]> via le
+    }
+    catch err {
+        throw "quantize-safetensors: failed decoding F32 chunk"
+    }
 }
 
-fn decode_u32_half_chunk<size R, size HalfC>(list<b8> raw) → tensor<u32, [R, HalfC]> {
+fn decode_u32_half_chunk<size R, size HalfC>(list<b8> raw) → tensor<u32, [R, HalfC]> ⇥ string {
     let list<b8> padded ← pad_bytes_to(raw, (CHUNK_ELEMS ↦ int) * 2)
-    return padded ↦ tensor<u32, [R, HalfC]> via le ⊥ tu32[R, HalfC] {}
+
+    do {
+        return padded ↦ tensor<u32, [R, HalfC]> via le
+    }
+    catch err {
+        throw "quantize-safetensors: failed decoding half-precision chunk"
+    }
 }
 
-fn unpack_half_to_f32(tensor<u32, [STRIPS, STRIP_HALF]> packed, bool is_bf16) → tensor<f32, [STRIPS, STRIP_W]> {
-    mut tensor<f32, [STRIPS, STRIP_W]> dst ← tf32[STRIPS, STRIP_W] {}
-
-    if is_bf16 {
+fn unpack_half_into_f32(tensor<u32, [STRIPS, STRIP_HALF]> packed, i32 src_kind, mut tensor<f32, [STRIPS, STRIP_W]> dst) → void {
+    if src_kind ≡ quant.SRC_KIND_BF16 {
         do device {
-            unpack_bf16_u32_to_f32(packed, mut dst)
+            quant.unpack_bf16_u32_to_f32(packed, mut dst)
         }
     }
     else {
         do device {
-            unpack_f16_u32_to_f32(packed, mut dst)
+            quant.unpack_f16_u32_to_f32(packed, mut dst)
         }
     }
-
-    return dst
 }
 
-fn decode_chunk_to_f32(list<b8> raw, string dtype) → tensor<f32, [STRIPS, STRIP_W]> ⇥ string {
-    if dtype ≡ "F32" {
-        return decode_f32_chunk(raw)
+fn unpack_scales_half_to_f32<size GroupsC, size HalfGroupsC>(
+    tensor<u32, [STRIPS, HalfGroupsC]> scales_half,
+    tensor<u32, [STRIPS, HalfGroupsC]> biases_half,
+    i32 scale_mode,
+    mut tensor<f32, [STRIPS, GroupsC]> scales_f32,
+    mut tensor<f32, [STRIPS, GroupsC]> biases_f32
+) → void {
+    if scale_mode ≡ quant.SCALE_MODE_BF16 {
+        do device {
+            quant.unpack_bf16_u32_to_f32(scales_half, mut scales_f32)
+            quant.unpack_bf16_u32_to_f32(biases_half, mut biases_f32)
+        }
     }
-
-    if dtype ≡ "BF16" {
-        let tensor<u32, [STRIPS, STRIP_HALF]> packed ← decode_u32_half_chunk<size STRIPS, size STRIP_HALF>(raw)
-        return unpack_half_to_f32(packed, true)
+    else {
+        do device {
+            quant.unpack_f16_u32_to_f32(scales_half, mut scales_f32)
+            quant.unpack_f16_u32_to_f32(biases_half, mut biases_f32)
+        }
     }
-
-    if dtype ≡ "F16" {
-        let tensor<u32, [STRIPS, STRIP_HALF]> packed ← decode_u32_half_chunk<size STRIPS, size STRIP_HALF>(raw)
-        return unpack_half_to_f32(packed, false)
-    }
-
-    throw "quantize-safetensors: unsupported input weight dtype §"(dtype)
 }
 
 fn accumulate_chunk_stats(int valid_strips, tensor<f32, [STRIPS]> row_se, tensor<f32, [STRIPS]> row_sr, tensor<f32, [STRIPS]> row_me, mut f64 sum_se, mut f64 sum_sr, mut f64 max_e) → void {
@@ -532,11 +531,7 @@ fn tensor_f32_to_le<size R, size C>(tensor<f32, [R, C]> t) → list<b8> {
     return t ↦ list<b8> via le
 }
 
-fn chunk_absmax_f32(tensor<f32, [STRIPS, STRIP_W]> w_f32, int take, mut tensor<f32, [STRIPS]> row_amax) → f32 {
-    do device {
-        qparams.row_absmax(w_f32, mut row_amax)
-    }
-
+fn reduce_valid_absmax(tensor<f32, [STRIPS]> row_amax, int take) → f32 {
     let int valid_strips ← (take + 255) / 256
     mut f32 amax ← 0.0 ∷ f32
 
@@ -549,102 +544,282 @@ fn chunk_absmax_f32(tensor<f32, [STRIPS, STRIP_W]> w_f32, int take, mut tensor<f
     return amax
 }
 
-fn quantize_chunk_affine<size PackedC, size GroupsC, size HalfGroupsC>(
-    list<b8> raw,
-    string dtype,
+fn chunk_absmax_f32(tensor<f32, [STRIPS, STRIP_W]> w_f32, int take, mut tensor<f32, [STRIPS]> row_amax) → f32 {
+    do device {
+        qparams.row_absmax(w_f32, mut row_amax)
+    }
+
+    return reduce_valid_absmax(row_amax, take)
+}
+
+fn chunk_absmax_half(tensor<u32, [STRIPS, STRIP_HALF]> w_half, i32 src_kind, int take, mut tensor<f32, [STRIPS]> row_amax) → f32 {
+    do device {
+        qparams.row_absmax_half_u32(w_half, mut row_amax, src_kind)
+    }
+
+    return reduce_valid_absmax(row_amax, take)
+}
+
+fn read_tensor_chunk_raw(InputTensorRef tref, int done_elems, int take, int elem_bytes) → list<b8> ⇥ string {
+    let int file_off ← tref.data_base + tref.desc.start + done_elems * elem_bytes
+
+    do {
+        return fs.read_range(tref.shard_path, file_off, take * elem_bytes)
+    }
+    catch err {
+        throw "quantize-safetensors: read_range failed for §"(tref.desc.name)
+    }
+}
+
+fn append_affine_chunk_outputs_half<size PackedC, size HalfGroupsC>(
+    tensor<u32, [STRIPS, PackedC]> packed,
+    tensor<u32, [STRIPS, HalfGroupsC]> scales_half,
+    tensor<u32, [STRIPS, HalfGroupsC]> biases_half,
     int take,
     i32 bits,
     i32 group_size,
-    i32 scale_mode,
-    mut tensor<f32, [STRIPS, GroupsC]> scales_f32,
-    mut tensor<f32, [STRIPS, GroupsC]> biases_f32,
-    mut tensor<u32, [STRIPS, PackedC]> packed,
-    mut tensor<u32, [STRIPS, HalfGroupsC]> scales_half,
-    mut tensor<u32, [STRIPS, HalfGroupsC]> biases_half,
-    mut tensor<f32, [STRIPS, STRIP_W]> w_hat,
-    mut tensor<f32, [STRIPS]> row_se,
-    mut tensor<f32, [STRIPS]> row_sr,
-    mut tensor<f32, [STRIPS]> row_me,
     mut list<b8> w_bytes,
     mut list<b8> s_bytes,
-    mut list<b8> b_bytes,
-    mut f64 sum_se,
-    mut f64 sum_sr,
-    mut f64 max_e
+    mut list<b8> b_bytes
 ) → void ⇥ string {
-    let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_chunk_to_f32(raw, dtype)
-
-    do device {
-        qparams.quantize_group_affine_params(w_f32, mut scales_f32, mut biases_f32, bits, group_size, scale_mode)
-        quant.quantize_group_affine_pack_u32(w_f32, scales_f32, biases_f32, mut packed, bits, group_size)
-        quant.dequantize_group_affine_u32(packed, scales_f32, biases_f32, mut w_hat, bits, group_size)
-        quant.row_error_stats(w_f32, w_hat, mut row_se, mut row_sr, mut row_me)
-    }
-
-    if scale_mode ≡ quant.SCALE_MODE_BF16 {
-        do device {
-            quant.pack_f32_to_bf16_u32(scales_f32, mut scales_half)
-            quant.pack_f32_to_bf16_u32(biases_f32, mut biases_half)
-        }
-    }
-    elif scale_mode ≡ quant.SCALE_MODE_F16 {
-        do device {
-            quant.pack_f32_to_f16_u32(scales_f32, mut scales_half)
-            quant.pack_f32_to_f16_u32(biases_f32, mut biases_half)
-        }
-    }
-
-    let int valid_strips ← (take + 255) / 256
-    accumulate_chunk_stats(valid_strips, row_se, row_sr, row_me, mut sum_se, mut sum_sr, mut max_e)
-
     let int want_w_bytes ← take * (bits ↦ int) / 8
-    let int sb_elem_bytes ← when scale_mode ≡ quant.SCALE_MODE_F32 then 4 else 2
-    let int want_sb_bytes ← take / (group_size ↦ int) * sb_elem_bytes
+    let int want_sb_bytes ← take / (group_size ↦ int) * 2
+    let int sync_tok ← sync_u32(packed[[0, 0]]) + sync_u32(scales_half[[0, 0]]) + sync_u32(biases_half[[0, 0]])
 
-    mut int sync_tok ← sync_u32(packed[[0, 0]])
-    let list<b8> chunk_w ← tensor_u32_to_le(packed)
-    append_bytes(mut w_bytes, chunk_w, want_w_bytes)
-
-    if scale_mode ≡ quant.SCALE_MODE_F32 {
-        sync_tok ← sync_tok + sync_f32(scales_f32[[0, 0]]) + sync_f32(biases_f32[[0, 0]])
-        let list<b8> chunk_s ← tensor_f32_to_le(scales_f32)
-        let list<b8> chunk_b ← tensor_f32_to_le(biases_f32)
-        append_bytes(mut s_bytes, chunk_s, want_sb_bytes)
-        append_bytes(mut b_bytes, chunk_b, want_sb_bytes)
-    }
-    else {
-        sync_tok ← sync_tok + sync_u32(scales_half[[0, 0]]) + sync_u32(biases_half[[0, 0]])
-        let list<b8> chunk_s ← tensor_u32_to_le(scales_half)
-        let list<b8> chunk_b ← tensor_u32_to_le(biases_half)
-        append_bytes(mut s_bytes, chunk_s, want_sb_bytes)
-        append_bytes(mut b_bytes, chunk_b, want_sb_bytes)
-    }
+    append_bytes(mut w_bytes, tensor_u32_to_le(packed), want_w_bytes)
+    append_bytes(mut s_bytes, tensor_u32_to_le(scales_half), want_sb_bytes)
+    append_bytes(mut b_bytes, tensor_u32_to_le(biases_half), want_sb_bytes)
 
     if sync_tok ≺ -1 then throw "unreachable"
 }
 
-fn quantize_tensor_affine<size PackedC, size GroupsC, size HalfGroupsC>(
+fn append_affine_chunk_outputs_f32<size PackedC, size GroupsC>(
+    tensor<u32, [STRIPS, PackedC]> packed,
+    tensor<f32, [STRIPS, GroupsC]> scales_f32,
+    tensor<f32, [STRIPS, GroupsC]> biases_f32,
+    int take,
+    i32 bits,
+    i32 group_size,
+    mut list<b8> w_bytes,
+    mut list<b8> s_bytes,
+    mut list<b8> b_bytes
+) → void ⇥ string {
+    let int want_w_bytes ← take * (bits ↦ int) / 8
+    let int want_sb_bytes ← take / (group_size ↦ int) * 4
+    let int sync_tok ← sync_u32(packed[[0, 0]]) + sync_f32(scales_f32[[0, 0]]) + sync_f32(biases_f32[[0, 0]])
+
+    append_bytes(mut w_bytes, tensor_u32_to_le(packed), want_w_bytes)
+    append_bytes(mut s_bytes, tensor_f32_to_le(scales_f32), want_sb_bytes)
+    append_bytes(mut b_bytes, tensor_f32_to_le(biases_f32), want_sb_bytes)
+
+    if sync_tok ≺ -1 then throw "unreachable"
+}
+
+# Fast unverified GroupAffine path for BF16/F16 weights with BF16/F16 scales:
+# allocates ONLY packed, scales_half, biases_half (zero w_f32_buf, zero w_hat,
+# zero f32 scale buffers, zero row-stat buffers).
+fn quantize_tensor_affine_half_packed_fast<size PackedC, size HalfGroupsC>(
+    InputTensorRef tref,
+    i32 src_kind,
+    i32 bits,
+    i32 group_size,
+    i32 scale_mode
+) → QuantizedChunkResult ⇥ string {
+    let int total_elems ← tref.desc.shape[0] * tref.desc.shape[1]
+    let int chunk_cap ← CHUNK_ELEMS ↦ int
+
+    mut tensor<u32, [STRIPS, PackedC]> packed ← tu32[STRIPS, PackedC] {}
+    mut tensor<u32, [STRIPS, HalfGroupsC]> scales_half ← tu32[STRIPS, HalfGroupsC] {}
+    mut tensor<u32, [STRIPS, HalfGroupsC]> biases_half ← tu32[STRIPS, HalfGroupsC] {}
+    packed[[0, 0]] ← 0 ∷ u32
+    scales_half[[0, 0]] ← 0 ∷ u32
+    biases_half[[0, 0]] ← 0 ∷ u32
+
+    mut list<b8> w_bytes ← empty
+    mut list<b8> s_bytes ← empty
+    mut list<b8> b_bytes ← empty
+    mut int done ← 0
+
+    for ∞ while done ≺ total_elems {
+        let int rem ← total_elems - done
+        let int take ← when rem ≺ chunk_cap then rem else chunk_cap
+        let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, 2)
+        let tensor<u32, [STRIPS, STRIP_HALF]> w_half ← decode_u32_half_chunk<size STRIPS, size STRIP_HALF>(raw)
+
+        do device {
+            qparams.quantize_group_affine_params_half_packed(w_half, mut scales_half, mut biases_half, src_kind, bits, group_size, scale_mode)
+            quant.quantize_group_affine_pack_half_with_half_scales(w_half, scales_half, biases_half, mut packed, src_kind, bits, group_size, scale_mode)
+        }
+
+        append_affine_chunk_outputs_half<size PackedC, size HalfGroupsC>(packed, scales_half, biases_half, take, bits, group_size, mut w_bytes, mut s_bytes, mut b_bytes)
+        done ← done + take
+    }
+
+    return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = b_bytes, global_scale_bytes = empty, error_stats = null }
+}
+
+# Fast unverified GroupAffine path for BF16/F16 weights with F32 scales.
+fn quantize_tensor_affine_half_f32_fast<size PackedC, size GroupsC>(
+    InputTensorRef tref,
+    i32 src_kind,
+    i32 bits,
+    i32 group_size,
+    i32 scale_mode
+) → QuantizedChunkResult ⇥ string {
+    let int total_elems ← tref.desc.shape[0] * tref.desc.shape[1]
+    let int chunk_cap ← CHUNK_ELEMS ↦ int
+
+    mut tensor<u32, [STRIPS, PackedC]> packed ← tu32[STRIPS, PackedC] {}
+    mut tensor<f32, [STRIPS, GroupsC]> scales_f32 ← tf32[STRIPS, GroupsC] {}
+    mut tensor<f32, [STRIPS, GroupsC]> biases_f32 ← tf32[STRIPS, GroupsC] {}
+    packed[[0, 0]] ← 0 ∷ u32
+    scales_f32[[0, 0]] ← 0.0 ∷ f32
+    biases_f32[[0, 0]] ← 0.0 ∷ f32
+
+    mut list<b8> w_bytes ← empty
+    mut list<b8> s_bytes ← empty
+    mut list<b8> b_bytes ← empty
+    mut int done ← 0
+
+    for ∞ while done ≺ total_elems {
+        let int rem ← total_elems - done
+        let int take ← when rem ≺ chunk_cap then rem else chunk_cap
+        let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, 2)
+        let tensor<u32, [STRIPS, STRIP_HALF]> w_half ← decode_u32_half_chunk<size STRIPS, size STRIP_HALF>(raw)
+
+        do device {
+            qparams.quantize_group_affine_params_half_f32(w_half, mut scales_f32, mut biases_f32, src_kind, bits, group_size, scale_mode)
+            quant.quantize_group_affine_pack_half_with_f32_scales(w_half, scales_f32, biases_f32, mut packed, src_kind, bits, group_size)
+        }
+
+        append_affine_chunk_outputs_f32<size PackedC, size GroupsC>(packed, scales_f32, biases_f32, take, bits, group_size, mut w_bytes, mut s_bytes, mut b_bytes)
+        done ← done + take
+    }
+
+    return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = b_bytes, global_scale_bytes = empty, error_stats = null }
+}
+
+# Fast unverified GroupAffine path for F32 weights: allocates only packed + the
+# active scale/bias buffers (zero w_hat, zero row-stat buffers).
+fn quantize_tensor_affine_f32_fast<size PackedC, size GroupsC, size HalfGroupsC>(
     InputTensorRef tref,
     i32 bits,
     i32 group_size,
-    string scale_dtype
+    i32 scale_mode
 ) → QuantizedChunkResult ⇥ string {
     let int total_elems ← tref.desc.shape[0] * tref.desc.shape[1]
-    let int elem_bytes ← when tref.desc.dtype ≡ "F32" then 4 else 2
-    let i32 scale_mode ← quant.scale_mode_for_dtype(scale_dtype) ⊥ quant.SCALE_MODE_BF16
+    let int chunk_cap ← CHUNK_ELEMS ↦ int
+    mut tensor<u32, [STRIPS, PackedC]> packed ← tu32[STRIPS, PackedC] {}
+    packed[[0, 0]] ← 0 ∷ u32
+    mut list<b8> w_bytes ← empty
+    mut list<b8> s_bytes ← empty
+    mut list<b8> b_bytes ← empty
+    mut int done ← 0
 
+    if scale_mode ≡ quant.SCALE_MODE_F32 {
+        mut tensor<f32, [STRIPS, GroupsC]> scales_f32 ← tf32[STRIPS, GroupsC] {}
+        mut tensor<f32, [STRIPS, GroupsC]> biases_f32 ← tf32[STRIPS, GroupsC] {}
+        scales_f32[[0, 0]] ← 0.0 ∷ f32
+        biases_f32[[0, 0]] ← 0.0 ∷ f32
+
+        for ∞ while done ≺ total_elems {
+            let int rem ← total_elems - done
+            let int take ← when rem ≺ chunk_cap then rem else chunk_cap
+            let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, 4)
+            let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_f32_chunk(raw)
+
+            do device {
+                qparams.quantize_group_affine_params(w_f32, mut scales_f32, mut biases_f32, bits, group_size, scale_mode)
+                quant.quantize_group_affine_pack_u32(w_f32, scales_f32, biases_f32, mut packed, bits, group_size)
+            }
+
+            append_affine_chunk_outputs_f32<size PackedC, size GroupsC>(packed, scales_f32, biases_f32, take, bits, group_size, mut w_bytes, mut s_bytes, mut b_bytes)
+            done ← done + take
+        }
+    }
+    else {
+        mut tensor<u32, [STRIPS, HalfGroupsC]> scales_half ← tu32[STRIPS, HalfGroupsC] {}
+        mut tensor<u32, [STRIPS, HalfGroupsC]> biases_half ← tu32[STRIPS, HalfGroupsC] {}
+        scales_half[[0, 0]] ← 0 ∷ u32
+        biases_half[[0, 0]] ← 0 ∷ u32
+
+        for ∞ while done ≺ total_elems {
+            let int rem ← total_elems - done
+            let int take ← when rem ≺ chunk_cap then rem else chunk_cap
+            let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, 4)
+            let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_f32_chunk(raw)
+
+            do device {
+                qparams.quantize_group_affine_params_f32_packed(w_f32, mut scales_half, mut biases_half, bits, group_size, scale_mode)
+                quant.quantize_group_affine_pack_f32_with_half_scales(w_f32, scales_half, biases_half, mut packed, bits, group_size, scale_mode)
+            }
+
+            append_affine_chunk_outputs_half<size PackedC, size HalfGroupsC>(packed, scales_half, biases_half, take, bits, group_size, mut w_bytes, mut s_bytes, mut b_bytes)
+            done ← done + take
+        }
+    }
+
+    return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = b_bytes, global_scale_bytes = empty, error_stats = null }
+}
+
+fn verify_affine_chunk<size PackedC, size GroupsC, size HalfGroupsC>(
+    tensor<f32, [STRIPS, STRIP_W]> w_ref,
+    tensor<u32, [STRIPS, PackedC]> packed,
+    tensor<u32, [STRIPS, HalfGroupsC]> scales_half,
+    tensor<u32, [STRIPS, HalfGroupsC]> biases_half,
+    i32 bits,
+    i32 group_size,
+    i32 scale_mode,
+    int take,
+    mut tensor<f32, [STRIPS, GroupsC]> scales_f32,
+    mut tensor<f32, [STRIPS, GroupsC]> biases_f32,
+    mut tensor<f32, [STRIPS, STRIP_W]> w_hat,
+    mut tensor<f32, [STRIPS]> row_se,
+    mut tensor<f32, [STRIPS]> row_sr,
+    mut tensor<f32, [STRIPS]> row_me,
+    mut f64 sum_se,
+    mut f64 sum_sr,
+    mut f64 max_e
+) → void {
+    if scale_mode ≢ quant.SCALE_MODE_F32 {
+        unpack_scales_half_to_f32<size GroupsC, size HalfGroupsC>(scales_half, biases_half, scale_mode, mut scales_f32, mut biases_f32)
+    }
+
+    do device {
+        quant.dequantize_group_affine_u32(packed, scales_f32, biases_f32, mut w_hat, bits, group_size)
+        quant.row_error_stats(w_ref, w_hat, mut row_se, mut row_sr, mut row_me)
+    }
+
+    accumulate_chunk_stats((take + 255) / 256, row_se, row_sr, row_me, mut sum_se, mut sum_sr, mut max_e)
+}
+
+# Verified GroupAffine path (--verify enabled): allocates reconstruction & error
+# scratch buffers once per tensor and populates QuantErrorStats.
+fn quantize_tensor_affine_verified<size PackedC, size GroupsC, size HalfGroupsC>(
+    InputTensorRef tref,
+    i32 bits,
+    i32 group_size,
+    i32 scale_mode
+) → QuantizedChunkResult ⇥ string {
+    let int total_elems ← tref.desc.shape[0] * tref.desc.shape[1]
+    let bool is_f32 ← tref.desc.dtype ≡ "F32"
+    let int elem_bytes ← when is_f32 then 4 else 2
+    let i32 src_kind ← when tref.desc.dtype ≡ "BF16" then quant.SRC_KIND_BF16 else quant.SRC_KIND_F16
+
+    mut tensor<f32, [STRIPS, STRIP_W]> w_f32_buf ← tf32[STRIPS, STRIP_W] {}
+    mut tensor<u32, [STRIPS, PackedC]> packed ← tu32[STRIPS, PackedC] {}
     mut tensor<f32, [STRIPS, GroupsC]> scales_f32 ← tf32[STRIPS, GroupsC] {}
     mut tensor<f32, [STRIPS, GroupsC]> biases_f32 ← tf32[STRIPS, GroupsC] {}
-    mut tensor<u32, [STRIPS, PackedC]> packed ← tu32[STRIPS, PackedC] {}
     mut tensor<u32, [STRIPS, HalfGroupsC]> scales_half ← tu32[STRIPS, HalfGroupsC] {}
     mut tensor<u32, [STRIPS, HalfGroupsC]> biases_half ← tu32[STRIPS, HalfGroupsC] {}
     mut tensor<f32, [STRIPS, STRIP_W]> w_hat ← tf32[STRIPS, STRIP_W] {}
     mut tensor<f32, [STRIPS]> row_se ← tf32[STRIPS] {}
     mut tensor<f32, [STRIPS]> row_sr ← tf32[STRIPS] {}
     mut tensor<f32, [STRIPS]> row_me ← tf32[STRIPS] {}
+    w_f32_buf[[0, 0]] ← 0.0 ∷ f32
+    packed[[0, 0]] ← 0 ∷ u32
     scales_f32[[0, 0]] ← 0.0 ∷ f32
     biases_f32[[0, 0]] ← 0.0 ∷ f32
-    packed[[0, 0]] ← 0 ∷ u32
     scales_half[[0, 0]] ← 0 ∷ u32
     biases_half[[0, 0]] ← 0 ∷ u32
     w_hat[[0, 0]] ← 0.0 ∷ f32
@@ -658,132 +833,163 @@ fn quantize_tensor_affine<size PackedC, size GroupsC, size HalfGroupsC>(
     mut f64 sum_se ← 0.0
     mut f64 sum_sr ← 0.0
     mut f64 max_e ← 0.0
-
     let int chunk_cap ← CHUNK_ELEMS ↦ int
     mut int done ← 0
 
     for ∞ while done ≺ total_elems {
         let int rem ← total_elems - done
         let int take ← when rem ≺ chunk_cap then rem else chunk_cap
-        let int file_off ← tref.data_base + tref.desc.start + done * elem_bytes
-        mut list<b8> raw ← empty
+        let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, elem_bytes)
 
-        do {
-            raw ← fs.read_range(tref.shard_path, file_off, take * elem_bytes)
+        if is_f32 {
+            let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_f32_chunk(raw)
+
+            if scale_mode ≡ quant.SCALE_MODE_F32 {
+                do device {
+                    qparams.quantize_group_affine_params(w_f32, mut scales_f32, mut biases_f32, bits, group_size, scale_mode)
+                    quant.quantize_group_affine_pack_u32(w_f32, scales_f32, biases_f32, mut packed, bits, group_size)
+                }
+            }
+            else {
+                do device {
+                    qparams.quantize_group_affine_params_f32_packed(w_f32, mut scales_half, mut biases_half, bits, group_size, scale_mode)
+                    quant.quantize_group_affine_pack_f32_with_half_scales(w_f32, scales_half, biases_half, mut packed, bits, group_size, scale_mode)
+                }
+            }
+
+            verify_affine_chunk<size PackedC, size GroupsC, size HalfGroupsC>(w_f32, packed, scales_half, biases_half, bits, group_size, scale_mode, take, mut scales_f32, mut biases_f32, mut w_hat, mut row_se, mut row_sr, mut row_me, mut sum_se, mut sum_sr, mut max_e)
         }
-        catch err {
-            throw "quantize-safetensors: read_range failed for §"(tref.desc.name)
+        else {
+            let tensor<u32, [STRIPS, STRIP_HALF]> w_half ← decode_u32_half_chunk<size STRIPS, size STRIP_HALF>(raw)
+
+            if scale_mode ≡ quant.SCALE_MODE_F32 {
+                do device {
+                    qparams.quantize_group_affine_params_half_f32(w_half, mut scales_f32, mut biases_f32, src_kind, bits, group_size, scale_mode)
+                    quant.quantize_group_affine_pack_half_with_f32_scales(w_half, scales_f32, biases_f32, mut packed, src_kind, bits, group_size)
+                }
+            }
+            else {
+                do device {
+                    qparams.quantize_group_affine_params_half_packed(w_half, mut scales_half, mut biases_half, src_kind, bits, group_size, scale_mode)
+                    quant.quantize_group_affine_pack_half_with_half_scales(w_half, scales_half, biases_half, mut packed, src_kind, bits, group_size, scale_mode)
+                }
+            }
+
+            unpack_half_into_f32(w_half, src_kind, mut w_f32_buf)
+            verify_affine_chunk<size PackedC, size GroupsC, size HalfGroupsC>(w_f32_buf, packed, scales_half, biases_half, bits, group_size, scale_mode, take, mut scales_f32, mut biases_f32, mut w_hat, mut row_se, mut row_sr, mut row_me, mut sum_se, mut sum_sr, mut max_e)
         }
 
-        quantize_chunk_affine<size PackedC, size GroupsC, size HalfGroupsC>(
-            raw,
-            tref.desc.dtype,
-            take,
-            bits,
-            group_size,
-            scale_mode,
-            mut scales_f32,
-            mut biases_f32,
-            mut packed,
-            mut scales_half,
-            mut biases_half,
-            mut w_hat,
-            mut row_se,
-            mut row_sr,
-            mut row_me,
-            mut w_bytes,
-            mut s_bytes,
-            mut b_bytes,
-            mut sum_se,
-            mut sum_sr,
-            mut max_e
-        )
+        if scale_mode ≡ quant.SCALE_MODE_F32 {
+            append_affine_chunk_outputs_f32<size PackedC, size GroupsC>(packed, scales_f32, biases_f32, take, bits, group_size, mut w_bytes, mut s_bytes, mut b_bytes)
+        }
+        else {
+            append_affine_chunk_outputs_half<size PackedC, size HalfGroupsC>(packed, scales_half, biases_half, take, bits, group_size, mut w_bytes, mut s_bytes, mut b_bytes)
+        }
+
         done ← done + take
     }
 
-    return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = b_bytes, global_scale_bytes = empty, sum_sq_err = sum_se, sum_sq_ref = sum_sr, max_abs_err = max_e }
+    let QuantErrorStats estats ← QuantErrorStats { sum_sq_err = sum_se, sum_sq_ref = sum_sr, max_abs_err = max_e }
+    return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = b_bytes, global_scale_bytes = empty, error_stats = estats }
 }
 
-fn quantize_chunk_fp4_f32<size ScaleWordsC>(
-    tensor<f32, [STRIPS, STRIP_W]> w_f32,
-    int take,
+fn quantize_tensor_affine<size PackedC, size GroupsC, size HalfGroupsC>(
+    InputTensorRef tref,
+    i32 bits,
+    i32 group_size,
+    string scale_dtype,
+    bool verify
+) → QuantizedChunkResult ⇥ string {
+    if tref.desc.dtype ≢ "F32" and tref.desc.dtype ≢ "BF16" and tref.desc.dtype ≢ "F16" {
+        throw "quantize-safetensors: unsupported input weight dtype §"(tref.desc.dtype)
+    }
+
+    let i32 scale_mode ← quant.scale_mode_for_dtype(scale_dtype) ⊥ quant.SCALE_MODE_BF16
+
+    if verify {
+        return quantize_tensor_affine_verified<size PackedC, size GroupsC, size HalfGroupsC>(tref, bits, group_size, scale_mode)
+    }
+
+    if tref.desc.dtype ≡ "F32" {
+        return quantize_tensor_affine_f32_fast<size PackedC, size GroupsC, size HalfGroupsC>(tref, bits, group_size, scale_mode)
+    }
+
+    let i32 src_kind ← when tref.desc.dtype ≡ "BF16" then quant.SRC_KIND_BF16 else quant.SRC_KIND_F16
+
+    if scale_mode ≡ quant.SCALE_MODE_F32 {
+        return quantize_tensor_affine_half_f32_fast<size PackedC, size GroupsC>(tref, src_kind, bits, group_size, scale_mode)
+    }
+
+    return quantize_tensor_affine_half_packed_fast<size PackedC, size HalfGroupsC>(tref, src_kind, bits, group_size, scale_mode)
+}
+
+fn verify_fp4_chunk<size ScaleWordsC>(
+    tensor<f32, [STRIPS, STRIP_W]> w_ref,
+    tensor<u32, [STRIPS, ScaleWordsC]> scale_words,
+    tensor<u32, [STRIPS, STRIP_P4]> packed,
     bool is_nvfp4,
     f32 global_scale,
     i32 group_size,
-    mut tensor<u32, [STRIPS, ScaleWordsC]> scale_words,
-    mut tensor<u32, [STRIPS, STRIP_P4]> packed,
+    int take,
     mut tensor<f32, [STRIPS, STRIP_W]> w_hat,
     mut tensor<f32, [STRIPS]> row_se,
     mut tensor<f32, [STRIPS]> row_sr,
     mut tensor<f32, [STRIPS]> row_me,
-    mut list<b8> w_bytes,
-    mut list<b8> s_bytes,
     mut f64 sum_se,
     mut f64 sum_sr,
     mut f64 max_e
-) → void ⇥ string {
+) → void {
     if is_nvfp4 {
         do device {
-            qparams.quantize_nvfp4_scales_u32(w_f32, mut scale_words, global_scale, group_size)
-            quant.quantize_nvfp4_pack_u32_s32(w_f32, scale_words, mut packed, global_scale, group_size)
             quant.dequantize_nvfp4_u32_s32(packed, scale_words, mut w_hat, global_scale, group_size)
-            quant.row_error_stats(w_f32, w_hat, mut row_se, mut row_sr, mut row_me)
+            quant.row_error_stats(w_ref, w_hat, mut row_se, mut row_sr, mut row_me)
         }
     }
     else {
         do device {
-            qparams.quantize_mxfp4_scales_u32(w_f32, mut scale_words, group_size)
-            quant.quantize_mxfp4_pack_u32_s32(w_f32, scale_words, mut packed, group_size)
             quant.dequantize_mxfp4_u32_s32(packed, scale_words, mut w_hat, group_size)
-            quant.row_error_stats(w_f32, w_hat, mut row_se, mut row_sr, mut row_me)
+            quant.row_error_stats(w_ref, w_hat, mut row_se, mut row_sr, mut row_me)
         }
     }
 
-    let int valid_strips ← (take + 255) / 256
-    accumulate_chunk_stats(valid_strips, row_se, row_sr, row_me, mut sum_se, mut sum_sr, mut max_e)
+    accumulate_chunk_stats((take + 255) / 256, row_se, row_sr, row_me, mut sum_se, mut sum_sr, mut max_e)
+}
 
+fn append_fp4_chunk_outputs<size ScaleWordsC>(
+    tensor<u32, [STRIPS, STRIP_P4]> packed,
+    tensor<u32, [STRIPS, ScaleWordsC]> scale_words,
+    int take,
+    i32 group_size,
+    mut list<b8> w_bytes,
+    mut list<b8> s_bytes
+) → void ⇥ string {
     let int want_w_bytes ← take / 2
     let int want_s_bytes ← take / (group_size ↦ int)
     let int sync_tok ← sync_u32(packed[[0, 0]]) + sync_u32(scale_words[[0, 0]])
+
+    append_bytes(mut w_bytes, tensor_u32_to_le(packed), want_w_bytes)
+    append_bytes(mut s_bytes, tensor_u32_to_le(scale_words), want_s_bytes)
+
     if sync_tok ≺ -1 then throw "unreachable"
-
-    let list<b8> chunk_w ← tensor_u32_to_le(packed)
-    let list<b8> chunk_s ← tensor_u32_to_le(scale_words)
-    append_bytes(mut w_bytes, chunk_w, want_w_bytes)
-    append_bytes(mut s_bytes, chunk_s, want_s_bytes)
 }
 
-fn read_tensor_chunk_f32(InputTensorRef tref, int done_elems, int take, int elem_bytes) → tensor<f32, [STRIPS, STRIP_W]> ⇥ string {
-    let int file_off ← tref.data_base + tref.desc.start + done_elems * elem_bytes
-    mut list<b8> raw ← empty
-
-    do {
-        raw ← fs.read_range(tref.shard_path, file_off, take * elem_bytes)
-    }
-    catch err {
-        throw "quantize-safetensors: read_range failed for §"(tref.desc.name)
-    }
-
-    return decode_chunk_to_f32(raw, tref.desc.dtype)
-}
-
-fn scan_nvfp4_absmax(
+fn scan_nvfp4_absmax_f32(
     InputTensorRef tref,
     int total_elems,
-    int elem_bytes,
     int chunk_cap,
     bool cache_chunks,
     mut tensor<f32, [STRIPS]> row_amax,
     mut list<tensor<f32, [STRIPS, STRIP_W]>> cached_f32,
     mut list<int> cached_takes
 ) → f32 ⇥ string {
-    mut int scan_done ← 0
     mut f32 amax ← 0.0 ∷ f32
+    mut int done ← 0
 
-    for ∞ while scan_done ≺ total_elems {
-        let int rem ← total_elems - scan_done
+    for ∞ while done ≺ total_elems {
+        let int rem ← total_elems - done
         let int take ← when rem ≺ chunk_cap then rem else chunk_cap
-        let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← read_tensor_chunk_f32(tref, scan_done, take, elem_bytes)
+        let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, 4)
+        let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_f32_chunk(raw)
         let f32 cmax ← chunk_absmax_f32(w_f32, take, mut row_amax)
 
         if cmax ≻ amax then amax ← cmax
@@ -793,68 +999,126 @@ fn scan_nvfp4_absmax(
             cached_takes.append(take)
         }
 
-        scan_done ← scan_done + take
+        done ← done + take
     }
 
     return amax
 }
 
-fn quantize_tensor_fp4<size ScaleWordsC>(InputTensorRef tref, bool is_nvfp4, i32 group_size) → QuantizedChunkResult ⇥ string {
+fn scan_nvfp4_absmax_half(
+    InputTensorRef tref,
+    i32 src_kind,
+    int total_elems,
+    int chunk_cap,
+    bool cache_chunks,
+    mut tensor<f32, [STRIPS]> row_amax,
+    mut list<tensor<u32, [STRIPS, STRIP_HALF]>> cached_half,
+    mut list<int> cached_takes
+) → f32 ⇥ string {
+    mut f32 amax ← 0.0 ∷ f32
+    mut int done ← 0
+
+    for ∞ while done ≺ total_elems {
+        let int rem ← total_elems - done
+        let int take ← when rem ≺ chunk_cap then rem else chunk_cap
+        let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, 2)
+        let tensor<u32, [STRIPS, STRIP_HALF]> w_half ← decode_u32_half_chunk<size STRIPS, size STRIP_HALF>(raw)
+        let f32 cmax ← chunk_absmax_half(w_half, src_kind, take, mut row_amax)
+
+        if cmax ≻ amax then amax ← cmax
+
+        if cache_chunks {
+            cached_half.append(w_half)
+            cached_takes.append(take)
+        }
+
+        done ← done + take
+    }
+
+    return amax
+}
+
+fn run_fp4_f32_fast<size ScaleWordsC>(
+    tensor<f32, [STRIPS, STRIP_W]> w_f32,
+    int take,
+    bool is_nvfp4,
+    f32 global_scale,
+    i32 group_size,
+    mut tensor<u32, [STRIPS, ScaleWordsC]> scale_words,
+    mut tensor<u32, [STRIPS, STRIP_P4]> packed,
+    mut list<b8> w_bytes,
+    mut list<b8> s_bytes
+) → void ⇥ string {
+    if is_nvfp4 {
+        do device {
+            qparams.quantize_nvfp4_scales_u32(w_f32, mut scale_words, global_scale, group_size)
+            quant.quantize_nvfp4_pack_u32_s32(w_f32, scale_words, mut packed, global_scale, group_size)
+        }
+    }
+    else {
+        do device {
+            qparams.quantize_mxfp4_scales_u32(w_f32, mut scale_words, group_size)
+            quant.quantize_mxfp4_pack_u32_s32(w_f32, scale_words, mut packed, group_size)
+        }
+    }
+
+    append_fp4_chunk_outputs<size ScaleWordsC>(packed, scale_words, take, group_size, mut w_bytes, mut s_bytes)
+}
+
+fn run_fp4_half_fast<size ScaleWordsC>(
+    tensor<u32, [STRIPS, STRIP_HALF]> w_half,
+    i32 src_kind,
+    int take,
+    bool is_nvfp4,
+    f32 global_scale,
+    i32 group_size,
+    mut tensor<u32, [STRIPS, ScaleWordsC]> scale_words,
+    mut tensor<u32, [STRIPS, STRIP_P4]> packed,
+    mut list<b8> w_bytes,
+    mut list<b8> s_bytes
+) → void ⇥ string {
+    do device {
+        let i32 fp4_mode ← when is_nvfp4 then qparams.FP4_MODE_NVFP4 else qparams.FP4_MODE_MXFP4
+        qparams.quantize_fp4_scales_half_u32(w_half, mut scale_words, src_kind, fp4_mode, global_scale, group_size)
+        quant.quantize_fp4_pack_half_u32(w_half, scale_words, mut packed, src_kind, fp4_mode, global_scale, group_size)
+    }
+
+    append_fp4_chunk_outputs<size ScaleWordsC>(packed, scale_words, take, group_size, mut w_bytes, mut s_bytes)
+}
+
+# Fast unverified FP4 path: allocates only scale_words and packed (zero w_hat,
+# zero w_f32_buf, zero row-stat buffers).
+fn quantize_tensor_fp4_fast<size ScaleWordsC>(
+    InputTensorRef tref,
+    bool is_f32,
+    i32 src_kind,
+    bool is_nvfp4,
+    f32 global_scale,
+    i32 group_size,
+    bool cache_chunks,
+    list<tensor<f32, [STRIPS, STRIP_W]>> cached_f32,
+    list<tensor<u32, [STRIPS, STRIP_HALF]>> cached_half,
+    list<int> cached_takes
+) → QuantizedChunkResult ⇥ string {
     let int total_elems ← tref.desc.shape[0] * tref.desc.shape[1]
-    let int elem_bytes ← when tref.desc.dtype ≡ "F32" then 4 else 2
     let int chunk_cap ← CHUNK_ELEMS ↦ int
-    let bool cache_chunks ← is_nvfp4 and total_elems ≼ NVFP4_MAX_CACHE_CHUNKS * chunk_cap
-    mut f32 global_scale ← 1.0 ∷ f32
+    let int elem_bytes ← when is_f32 then 4 else 2
 
     mut tensor<u32, [STRIPS, ScaleWordsC]> scale_words ← tu32[STRIPS, ScaleWordsC] {}
     mut tensor<u32, [STRIPS, STRIP_P4]> packed ← tu32[STRIPS, STRIP_P4] {}
-    mut tensor<f32, [STRIPS, STRIP_W]> w_hat ← tf32[STRIPS, STRIP_W] {}
-    mut tensor<f32, [STRIPS]> row_se ← tf32[STRIPS] {}
-    mut tensor<f32, [STRIPS]> row_sr ← tf32[STRIPS] {}
-    mut tensor<f32, [STRIPS]> row_me ← tf32[STRIPS] {}
-    mut tensor<f32, [STRIPS]> row_amax ← tf32[STRIPS] {}
     scale_words[[0, 0]] ← 0 ∷ u32
     packed[[0, 0]] ← 0 ∷ u32
-    w_hat[[0, 0]] ← 0.0 ∷ f32
-    row_se[[0]] ← 0.0 ∷ f32
-    row_sr[[0]] ← 0.0 ∷ f32
-    row_me[[0]] ← 0.0 ∷ f32
-    row_amax[[0]] ← 0.0 ∷ f32
-
-    mut list<tensor<f32, [STRIPS, STRIP_W]>> cached_f32 ← empty
-    mut list<int> cached_takes ← empty
-
-    if is_nvfp4 {
-        let f32 amax ← scan_nvfp4_absmax(tref, total_elems, elem_bytes, chunk_cap, cache_chunks, mut row_amax, mut cached_f32, mut cached_takes)
-        global_scale ← quant.nvfp4_global_scale_for_absmax(amax)
-    }
-
     mut list<b8> w_bytes ← empty
     mut list<b8> s_bytes ← empty
-    mut f64 sum_se ← 0.0
-    mut f64 sum_sr ← 0.0
-    mut f64 max_e ← 0.0
 
-    if cache_chunks {
+    if cache_chunks and is_f32 {
         for exclusive cached_f32.length() let ci {
-            quantize_chunk_fp4_f32<size ScaleWordsC>(
-                cached_f32[ci],
-                cached_takes[ci],
-                true,
-                global_scale,
-                group_size,
-                mut scale_words,
-                mut packed,
-                mut w_hat,
-                mut row_se,
-                mut row_sr,
-                mut row_me,
-                mut w_bytes,
-                mut s_bytes,
-                mut sum_se,
-                mut sum_sr,
-                mut max_e
-            )
+            run_fp4_f32_fast<size ScaleWordsC>(cached_f32[ci], cached_takes[ci], true, global_scale, group_size, mut scale_words, mut packed, mut w_bytes, mut s_bytes)
+        }
+    }
+    elif cache_chunks {
+        for exclusive cached_half.length() let ci {
+            run_fp4_half_fast<size ScaleWordsC>(cached_half[ci], src_kind, cached_takes[ci], true, global_scale, group_size, mut scale_words, mut packed, mut w_bytes, mut s_bytes)
         }
     }
     else {
@@ -863,67 +1127,163 @@ fn quantize_tensor_fp4<size ScaleWordsC>(InputTensorRef tref, bool is_nvfp4, i32
         for ∞ while done ≺ total_elems {
             let int rem ← total_elems - done
             let int take ← when rem ≺ chunk_cap then rem else chunk_cap
-            let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← read_tensor_chunk_f32(tref, done, take, elem_bytes)
-            quantize_chunk_fp4_f32<size ScaleWordsC>(
-                w_f32,
-                take,
-                is_nvfp4,
-                global_scale,
-                group_size,
-                mut scale_words,
-                mut packed,
-                mut w_hat,
-                mut row_se,
-                mut row_sr,
-                mut row_me,
-                mut w_bytes,
-                mut s_bytes,
-                mut sum_se,
-                mut sum_sr,
-                mut max_e
-            )
+            let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, elem_bytes)
+
+            if is_f32 {
+                run_fp4_f32_fast<size ScaleWordsC>(decode_f32_chunk(raw), take, is_nvfp4, global_scale, group_size, mut scale_words, mut packed, mut w_bytes, mut s_bytes)
+            }
+            else {
+                run_fp4_half_fast<size ScaleWordsC>(decode_u32_half_chunk<size STRIPS, size STRIP_HALF>(raw), src_kind, take, is_nvfp4, global_scale, group_size, mut scale_words, mut packed, mut w_bytes, mut s_bytes)
+            }
+
             done ← done + take
         }
     }
 
     let list<b8> gs_bytes ← when is_nvfp4 then stw.pack_f32_le([global_scale]) else empty
-    return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = empty, global_scale_bytes = gs_bytes, sum_sq_err = sum_se, sum_sq_ref = sum_sr, max_abs_err = max_e }
+    return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = empty, global_scale_bytes = gs_bytes, error_stats = null }
 }
 
-fn dispatch_quantize_tensor(InputTensorRef tref, quant.QuantTarget target) → QuantizedChunkResult ⇥ string {
+# Verified FP4 path (--verify enabled).
+fn quantize_tensor_fp4_verified<size ScaleWordsC>(
+    InputTensorRef tref,
+    bool is_f32,
+    i32 src_kind,
+    bool is_nvfp4,
+    f32 global_scale,
+    i32 group_size,
+    bool cache_chunks,
+    list<tensor<f32, [STRIPS, STRIP_W]>> cached_f32,
+    list<tensor<u32, [STRIPS, STRIP_HALF]>> cached_half,
+    list<int> cached_takes
+) → QuantizedChunkResult ⇥ string {
+    let int total_elems ← tref.desc.shape[0] * tref.desc.shape[1]
+    let int chunk_cap ← CHUNK_ELEMS ↦ int
+    let int elem_bytes ← when is_f32 then 4 else 2
+
+    mut tensor<f32, [STRIPS, STRIP_W]> w_f32_buf ← tf32[STRIPS, STRIP_W] {}
+    mut tensor<u32, [STRIPS, ScaleWordsC]> scale_words ← tu32[STRIPS, ScaleWordsC] {}
+    mut tensor<u32, [STRIPS, STRIP_P4]> packed ← tu32[STRIPS, STRIP_P4] {}
+    mut tensor<f32, [STRIPS, STRIP_W]> w_hat ← tf32[STRIPS, STRIP_W] {}
+    mut tensor<f32, [STRIPS]> row_se ← tf32[STRIPS] {}
+    mut tensor<f32, [STRIPS]> row_sr ← tf32[STRIPS] {}
+    mut tensor<f32, [STRIPS]> row_me ← tf32[STRIPS] {}
+    w_f32_buf[[0, 0]] ← 0.0 ∷ f32
+    scale_words[[0, 0]] ← 0 ∷ u32
+    packed[[0, 0]] ← 0 ∷ u32
+    w_hat[[0, 0]] ← 0.0 ∷ f32
+    row_se[[0]] ← 0.0 ∷ f32
+    row_sr[[0]] ← 0.0 ∷ f32
+    row_me[[0]] ← 0.0 ∷ f32
+
+    mut list<b8> w_bytes ← empty
+    mut list<b8> s_bytes ← empty
+    mut f64 sum_se ← 0.0
+    mut f64 sum_sr ← 0.0
+    mut f64 max_e ← 0.0
+
+    if cache_chunks and is_f32 {
+        for exclusive cached_f32.length() let ci {
+            run_fp4_f32_fast<size ScaleWordsC>(cached_f32[ci], cached_takes[ci], true, global_scale, group_size, mut scale_words, mut packed, mut w_bytes, mut s_bytes)
+            verify_fp4_chunk<size ScaleWordsC>(cached_f32[ci], scale_words, packed, true, global_scale, group_size, cached_takes[ci], mut w_hat, mut row_se, mut row_sr, mut row_me, mut sum_se, mut sum_sr, mut max_e)
+        }
+    }
+    elif cache_chunks {
+        for exclusive cached_half.length() let ci {
+            run_fp4_half_fast<size ScaleWordsC>(cached_half[ci], src_kind, cached_takes[ci], true, global_scale, group_size, mut scale_words, mut packed, mut w_bytes, mut s_bytes)
+            unpack_half_into_f32(cached_half[ci], src_kind, mut w_f32_buf)
+            verify_fp4_chunk<size ScaleWordsC>(w_f32_buf, scale_words, packed, true, global_scale, group_size, cached_takes[ci], mut w_hat, mut row_se, mut row_sr, mut row_me, mut sum_se, mut sum_sr, mut max_e)
+        }
+    }
+    else {
+        mut int done ← 0
+
+        for ∞ while done ≺ total_elems {
+            let int rem ← total_elems - done
+            let int take ← when rem ≺ chunk_cap then rem else chunk_cap
+            let list<b8> raw ← read_tensor_chunk_raw(tref, done, take, elem_bytes)
+
+            if is_f32 {
+                let tensor<f32, [STRIPS, STRIP_W]> w_f32 ← decode_f32_chunk(raw)
+                run_fp4_f32_fast<size ScaleWordsC>(w_f32, take, is_nvfp4, global_scale, group_size, mut scale_words, mut packed, mut w_bytes, mut s_bytes)
+                verify_fp4_chunk<size ScaleWordsC>(w_f32, scale_words, packed, is_nvfp4, global_scale, group_size, take, mut w_hat, mut row_se, mut row_sr, mut row_me, mut sum_se, mut sum_sr, mut max_e)
+            }
+            else {
+                let tensor<u32, [STRIPS, STRIP_HALF]> w_half ← decode_u32_half_chunk<size STRIPS, size STRIP_HALF>(raw)
+                run_fp4_half_fast<size ScaleWordsC>(w_half, src_kind, take, is_nvfp4, global_scale, group_size, mut scale_words, mut packed, mut w_bytes, mut s_bytes)
+                unpack_half_into_f32(w_half, src_kind, mut w_f32_buf)
+                verify_fp4_chunk<size ScaleWordsC>(w_f32_buf, scale_words, packed, is_nvfp4, global_scale, group_size, take, mut w_hat, mut row_se, mut row_sr, mut row_me, mut sum_se, mut sum_sr, mut max_e)
+            }
+
+            done ← done + take
+        }
+    }
+
+    let list<b8> gs_bytes ← when is_nvfp4 then stw.pack_f32_le([global_scale]) else empty
+    let QuantErrorStats estats ← QuantErrorStats { sum_sq_err = sum_se, sum_sq_ref = sum_sr, max_abs_err = max_e }
+    return QuantizedChunkResult { weight_bytes = w_bytes, scale_bytes = s_bytes, bias_bytes = empty, global_scale_bytes = gs_bytes, error_stats = estats }
+}
+
+fn quantize_tensor_fp4<size ScaleWordsC>(InputTensorRef tref, bool is_nvfp4, i32 group_size, bool verify) → QuantizedChunkResult ⇥ string {
+    let int total_elems ← tref.desc.shape[0] * tref.desc.shape[1]
+    let bool is_f32 ← tref.desc.dtype ≡ "F32"
+
+    if ¬ is_f32 and tref.desc.dtype ≢ "BF16" and tref.desc.dtype ≢ "F16" {
+        throw "quantize-safetensors: unsupported input weight dtype §"(tref.desc.dtype)
+    }
+
+    let i32 src_kind ← when tref.desc.dtype ≡ "BF16" then quant.SRC_KIND_BF16 else quant.SRC_KIND_F16
+    let int chunk_cap ← CHUNK_ELEMS ↦ int
+    let int max_cache_chunks ← when is_f32 then NVFP4_MAX_CACHE_F32_CHUNKS else NVFP4_MAX_CACHE_HALF_CHUNKS
+    let bool cache_chunks ← is_nvfp4 and total_elems ≼ max_cache_chunks * chunk_cap
+    mut f32 global_scale ← 1.0 ∷ f32
+
+    mut list<tensor<f32, [STRIPS, STRIP_W]>> cached_f32 ← empty
+    mut list<tensor<u32, [STRIPS, STRIP_HALF]>> cached_half ← empty
+    mut list<int> cached_takes ← empty
+
+    if is_nvfp4 {
+        mut tensor<f32, [STRIPS]> row_amax ← tf32[STRIPS] {}
+        row_amax[[0]] ← 0.0 ∷ f32
+        let f32 amax ← when is_f32 then scan_nvfp4_absmax_f32(tref, total_elems, chunk_cap, cache_chunks, mut row_amax, mut cached_f32, mut cached_takes) else scan_nvfp4_absmax_half(tref, src_kind, total_elems, chunk_cap, cache_chunks, mut row_amax, mut cached_half, mut cached_takes)
+        global_scale ← quant.nvfp4_global_scale_for_absmax(amax)
+    }
+
+    if verify {
+        return quantize_tensor_fp4_verified<size ScaleWordsC>(tref, is_f32, src_kind, is_nvfp4, global_scale, group_size, cache_chunks, cached_f32, cached_half, cached_takes)
+    }
+
+    return quantize_tensor_fp4_fast<size ScaleWordsC>(tref, is_f32, src_kind, is_nvfp4, global_scale, group_size, cache_chunks, cached_f32, cached_half, cached_takes)
+}
+
+@ internal
+fn dispatch_quantize_tensor(InputTensorRef tref, quant.QuantTarget target, bool verify) → QuantizedChunkResult ⇥ string {
     match target {
         case quant.QuantTarget.GroupAffine let bits, group_size, scale_dtype {
-            if group_size ≡ 128 {
-                if bits ≡ 4 then return quantize_tensor_affine<size STRIP_P4, size STRIP_G128, size STRIP_G128_HALF>(tref, 4 ∷ i32, 128 ∷ i32, scale_dtype)
-                if bits ≡ 6 then return quantize_tensor_affine<size STRIP_P6, size STRIP_G128, size STRIP_G128_HALF>(tref, 6 ∷ i32, 128 ∷ i32, scale_dtype)
+            if bits ≡ 4 and group_size ≡ 32 then return quantize_tensor_affine<size STRIP_P4, size STRIP_G32, size STRIP_G32_HALF>(tref, 4 ∷ i32, 32 ∷ i32, scale_dtype, verify)
+            if bits ≡ 4 and group_size ≡ 64 then return quantize_tensor_affine<size STRIP_P4, size STRIP_G64, size STRIP_G64_HALF>(tref, 4 ∷ i32, 64 ∷ i32, scale_dtype, verify)
+            if bits ≡ 4 and group_size ≡ 128 then return quantize_tensor_affine<size STRIP_P4, size STRIP_G128, size STRIP_G128_HALF>(tref, 4 ∷ i32, 128 ∷ i32, scale_dtype, verify)
+            if bits ≡ 6 and group_size ≡ 32 then return quantize_tensor_affine<size STRIP_P6, size STRIP_G32, size STRIP_G32_HALF>(tref, 6 ∷ i32, 32 ∷ i32, scale_dtype, verify)
+            if bits ≡ 6 and group_size ≡ 64 then return quantize_tensor_affine<size STRIP_P6, size STRIP_G64, size STRIP_G64_HALF>(tref, 6 ∷ i32, 64 ∷ i32, scale_dtype, verify)
+            if bits ≡ 6 and group_size ≡ 128 then return quantize_tensor_affine<size STRIP_P6, size STRIP_G128, size STRIP_G128_HALF>(tref, 6 ∷ i32, 128 ∷ i32, scale_dtype, verify)
+            if bits ≡ 8 and group_size ≡ 32 then return quantize_tensor_affine<size STRIP_P8, size STRIP_G32, size STRIP_G32_HALF>(tref, 8 ∷ i32, 32 ∷ i32, scale_dtype, verify)
+            if bits ≡ 8 and group_size ≡ 64 then return quantize_tensor_affine<size STRIP_P8, size STRIP_G64, size STRIP_G64_HALF>(tref, 8 ∷ i32, 64 ∷ i32, scale_dtype, verify)
+            if bits ≡ 8 and group_size ≡ 128 then return quantize_tensor_affine<size STRIP_P8, size STRIP_G128, size STRIP_G128_HALF>(tref, 8 ∷ i32, 128 ∷ i32, scale_dtype, verify)
 
-                return quantize_tensor_affine<size STRIP_P8, size STRIP_G128, size STRIP_G128_HALF>(tref, 8 ∷ i32, 128 ∷ i32, scale_dtype)
-            }
-
-            if group_size ≡ 64 {
-                if bits ≡ 4 then return quantize_tensor_affine<size STRIP_P4, size STRIP_G64, size STRIP_G64_HALF>(tref, 4 ∷ i32, 64 ∷ i32, scale_dtype)
-                if bits ≡ 6 then return quantize_tensor_affine<size STRIP_P6, size STRIP_G64, size STRIP_G64_HALF>(tref, 6 ∷ i32, 64 ∷ i32, scale_dtype)
-
-                return quantize_tensor_affine<size STRIP_P8, size STRIP_G64, size STRIP_G64_HALF>(tref, 8 ∷ i32, 64 ∷ i32, scale_dtype)
-            }
-
-            if group_size ≡ 32 {
-                if bits ≡ 4 then return quantize_tensor_affine<size STRIP_P4, size STRIP_G32, size STRIP_G32_HALF>(tref, 4 ∷ i32, 32 ∷ i32, scale_dtype)
-                if bits ≡ 6 then return quantize_tensor_affine<size STRIP_P6, size STRIP_G32, size STRIP_G32_HALF>(tref, 6 ∷ i32, 32 ∷ i32, scale_dtype)
-
-                return quantize_tensor_affine<size STRIP_P8, size STRIP_G32, size STRIP_G32_HALF>(tref, 8 ∷ i32, 32 ∷ i32, scale_dtype)
-            }
-
-            throw "quantize-safetensors: unsupported affine group_size §"(group_size ↦ string)
+            throw "quantize-safetensors: unsupported GroupAffine configuration"
         }
-        case quant.QuantTarget.MxFp4 let ? {
-            return quantize_tensor_fp4<size STRIP_G32_W>(tref, false, 32 ∷ i32)
+        case quant.QuantTarget.MxFp4 let group_size {
+            if group_size ≢ 32 then throw "quantize-safetensors: MXFP4 requires group_size = 32"
+
+            return quantize_tensor_fp4<size STRIP_G32_W>(tref, false, 32 ∷ i32, verify)
         }
-        case quant.QuantTarget.NvFp4 let ? {
-            return quantize_tensor_fp4<size STRIP_G16_W>(tref, true, 16 ∷ i32)
+        case quant.QuantTarget.NvFp4 let group_size {
+            if group_size ≢ 16 then throw "quantize-safetensors: NVFP4 requires group_size = 16"
+
+            return quantize_tensor_fp4<size STRIP_G16_W>(tref, true, 16 ∷ i32, verify)
         }
-        default {
-            throw "quantize-safetensors: target § is not yet wired in this driver"(quant.target_name(target))
+        case quant.QuantTarget.Exl3 let ?, ?, ? {
+            throw "quantize-safetensors: EXL3 encoding is not yet wired in this CLI (tracked in #487)"
         }
     }
 }
@@ -991,12 +1351,12 @@ fn copy_companion_files(string input_dir, string output_dir) → void {
     }
 }
 
-fn find_planned_entry(list<PlannedOutputEntry> entries, string out_name) → PlannedOutputEntry ⇥ string {
-    for from entries let e {
-        if e.out_name ≡ out_name then return e
-    }
+fn lookup_planned_entry(map<string, PlannedOutputEntry> entry_map, string out_name) → PlannedOutputEntry ⇥ string {
+    let PlannedOutputEntry ∪ none found ← entry_map.get(out_name)
 
-    throw "quantize-safetensors: missing plan entry for §"(out_name)
+    if found ≡ null then throw "quantize-safetensors: missing plan entry for §"(out_name)
+
+    return found
 }
 
 fn role_payload(QuantizedChunkResult res, int role) → list<b8> {
@@ -1013,9 +1373,12 @@ fn append_planned_tensor_bytes(
     PlannedOutputEntry entry,
     list<InputTensorRef> all_refs,
     quant.QuantTarget target,
+    bool verify,
     mut ActiveQuantCache ∪ none cache,
     mut set<int> reported_sources,
     mut list<quant.QuantReceipt> receipts,
+    mut int quantized_count,
+    mut int quantized_weights,
     mut int copied_count
 ) → void ⇥ string {
     let InputTensorRef tref ← all_refs[entry.source_index]
@@ -1045,16 +1408,24 @@ fn append_planned_tensor_bytes(
     }
 
     if ¬ hit {
-        let QuantizedChunkResult res ← dispatch_quantize_tensor(tref, target)
+        let QuantizedChunkResult res ← dispatch_quantize_tensor(tref, target, verify)
         cache ← ActiveQuantCache { source_index = entry.source_index, result = res }
 
         if ¬ (entry.source_index ∈ reported_sources) {
             reported_sources.add(entry.source_index)
             let int out_f ← tref.desc.shape[0]
             let int in_f ← tref.desc.shape[1]
-            let quant.QuantReceipt rec ← quant.compute_receipt_from_stats(tref.desc.name, target, out_f, in_f, res.sum_sq_err, res.sum_sq_ref, res.max_abs_err)
-            receipts.append(rec)
-            console.out ⇇ "quant § [§x§] -> § rmse=§ max_err=§ snr=§ dB\n"(tref.desc.name, out_f ↦ string, in_f ↦ string, rec.target_name, rec.rmse ↦ string, rec.max_abs_err ↦ string, rec.snr_db ↦ string)
+            quantized_count ← quantized_count + 1
+            quantized_weights ← quantized_weights + out_f * in_f
+
+            if res.error_stats ⊨ QuantErrorStats {
+                let quant.QuantReceipt rec ← quant.compute_receipt_from_stats(tref.desc.name, target, out_f, in_f, res.error_stats.sum_sq_err, res.error_stats.sum_sq_ref, res.error_stats.max_abs_err)
+                receipts.append(rec)
+                console.out ⇇ "quant § [§x§] -> § rmse=§ max_err=§ snr=§ dB\n"(tref.desc.name, out_f ↦ string, in_f ↦ string, rec.target_name, rec.rmse ↦ string, rec.max_abs_err ↦ string, rec.snr_db ↦ string)
+            }
+            else {
+                console.out ⇇ "quant § [§x§] -> § (unverified)\n"(tref.desc.name, out_f ↦ string, in_f ↦ string, quant.target_name(target))
+            }
         }
     }
 
@@ -1071,12 +1442,15 @@ fn stream_write_shard(
     string out_path,
     list<stw.MetadataEntry> meta,
     list<stw.TensorPlanSpec> shard_specs,
-    list<PlannedOutputEntry> planned_entries,
+    map<string, PlannedOutputEntry> entry_map,
     list<InputTensorRef> all_refs,
     quant.QuantTarget target,
+    bool verify,
     mut ActiveQuantCache ∪ none cache,
     mut set<int> reported_sources,
     mut list<quant.QuantReceipt> receipts,
+    mut int quantized_count,
+    mut int quantized_weights,
     mut int copied_count
 ) → int ⇥ string {
     mut stw.HeaderPlan ∪ none maybe_plan ← null
@@ -1094,8 +1468,8 @@ fn stream_write_shard(
     mut list<b8> shard_buf ← copy plan.prefix_and_header
 
     for from plan.tensors let pt {
-        let PlannedOutputEntry entry ← find_planned_entry(planned_entries, pt.name)
-        append_planned_tensor_bytes(mut shard_buf, pt, entry, all_refs, target, mut cache, mut reported_sources, mut receipts, mut copied_count)
+        let PlannedOutputEntry entry ← lookup_planned_entry(entry_map, pt.name)
+        append_planned_tensor_bytes(mut shard_buf, pt, entry, all_refs, target, verify, mut cache, mut reported_sources, mut receipts, mut quantized_count, mut quantized_weights, mut copied_count)
     }
 
     do {
@@ -1108,8 +1482,9 @@ fn stream_write_shard(
     return shard_buf.length()
 }
 
+@ internal
 fn parse_cli(list<string> args) → CliArgs ⇥ string {
-    reject args.length() ≺ 2 throw "Usage: quantize-safetensors <input_dir> <output_dir> --format <affine-4bit|affine-6bit|affine-8bit|mxfp4|nvfp4> [--group-size <32|64|128>] [--scale-dtype <BF16|F16|F32>] [--quantize-embeddings] [--quantize-lm-head] [--max-shard-mb <4096>]"
+    reject args.length() ≺ 2 throw "Usage: quantize-safetensors <input_dir> <output_dir> --format <affine-4bit|affine-6bit|affine-8bit|mxfp4|nvfp4> [--group-size <32|64|128>] [--scale-dtype <BF16|F16|F32>] [--quantize-embeddings] [--quantize-lm-head] [--max-shard-mb <4096>] [--verify]"
 
     mut string fmt ← "affine-4bit"
     mut int group_size ← 64
@@ -1117,6 +1492,7 @@ fn parse_cli(list<string> args) → CliArgs ⇥ string {
     mut bool q_emb ← false
     mut bool q_head ← false
     mut int max_shard_mb ← 4096
+    mut bool verify ← false
     mut int i ← 2
 
     for ∞ while i ≺ args.length() {
@@ -1142,12 +1518,23 @@ fn parse_cli(list<string> args) → CliArgs ⇥ string {
         else {
             if a ≡ "--quantize-embeddings" then q_emb ← true
             if a ≡ "--quantize-lm-head" then q_head ← true
+            if a ≡ "--verify" then verify ← true
 
             i ← i + 1
         }
     }
 
-    return CliArgs { input_dir = args[0], output_dir = args[1], format_name = fmt, group_size = group_size, scale_dtype = scale_dtype, quantize_embeddings = q_emb, quantize_lm_head = q_head, max_shard_bytes = max_shard_mb * 1048576 }
+    return CliArgs {
+        input_dir = args[0],
+        output_dir = args[1],
+        format_name = fmt,
+        group_size = group_size,
+        scale_dtype = scale_dtype,
+        quantize_embeddings = q_emb,
+        quantize_lm_head = q_head,
+        max_shard_bytes = max_shard_mb * 1048576,
+        verify = verify
+    }
 }
 
 @ internal
@@ -1155,8 +1542,8 @@ fn build_output_plan(
     list<InputTensorRef> all_refs,
     quant.QuantTarget target,
     quant.QuantPolicy policy,
-    mut list<stw.TensorPlanSpec> all_specs,
-    mut list<PlannedOutputEntry> planned_entries
+    mut list<list<stw.TensorPlanSpec>> grouped_specs,
+    mut map<string, PlannedOutputEntry> entry_map
 ) → void ⇥ string {
     for exclusive all_refs.length() let idx {
         let InputTensorRef tref ← all_refs[idx]
@@ -1164,8 +1551,6 @@ fn build_output_plan(
         let list<int> shape ← tref.desc.shape
 
         if quant.should_quantize_tensor_with_dtype(name, tref.desc.dtype, shape, target, policy) {
-            let int strip_w ← STRIP_W ↦ int
-            reject shape[1] % strip_w ≢ 0 throw "quantize-safetensors: tensor § has in_features=§ which is not divisible by strip width §"(name, shape[1] ↦ string, strip_w ↦ string)
             let string prefix ← strip_weight_suffix(name)
             mut list<quant.QuantizedTensorSpec> qspecs ← empty
 
@@ -1176,24 +1561,28 @@ fn build_output_plan(
                 throw "quantize-safetensors: plan failed for §: §"(name, err.message)
             }
 
-            all_specs.append(stw.TensorPlanSpec { name = qspecs[0].name, dtype = qspecs[0].dtype, shape = qspecs[0].shape })
-            planned_entries.append(PlannedOutputEntry { out_name = qspecs[0].name, source_index = idx, role = ROLE_WEIGHT })
-            all_specs.append(stw.TensorPlanSpec { name = qspecs[1].name, dtype = qspecs[1].dtype, shape = qspecs[1].shape })
-            planned_entries.append(PlannedOutputEntry { out_name = qspecs[1].name, source_index = idx, role = ROLE_SCALES })
+            mut list<stw.TensorPlanSpec> grp ← empty
+            grp.append(stw.TensorPlanSpec { name = qspecs[0].name, dtype = qspecs[0].dtype, shape = qspecs[0].shape })
+            entry_map[qspecs[0].name] ← PlannedOutputEntry { out_name = qspecs[0].name, source_index = idx, role = ROLE_WEIGHT }
+            grp.append(stw.TensorPlanSpec { name = qspecs[1].name, dtype = qspecs[1].dtype, shape = qspecs[1].shape })
+            entry_map[qspecs[1].name] ← PlannedOutputEntry { out_name = qspecs[1].name, source_index = idx, role = ROLE_SCALES }
 
             if qspecs.length() ≽ 3 {
                 let int third_role ← when qspecs[2].name.ends_with(".global_scale") then ROLE_GLOBAL_SCALE else ROLE_BIASES
-                all_specs.append(stw.TensorPlanSpec { name = qspecs[2].name, dtype = qspecs[2].dtype, shape = qspecs[2].shape })
-                planned_entries.append(PlannedOutputEntry { out_name = qspecs[2].name, source_index = idx, role = third_role })
+                grp.append(stw.TensorPlanSpec { name = qspecs[2].name, dtype = qspecs[2].dtype, shape = qspecs[2].shape })
+                entry_map[qspecs[2].name] ← PlannedOutputEntry { out_name = qspecs[2].name, source_index = idx, role = third_role }
             }
+
+            grouped_specs.append(grp)
         }
         else {
-            all_specs.append(stw.TensorPlanSpec { name = name, dtype = tref.desc.dtype, shape = shape })
-            planned_entries.append(PlannedOutputEntry { out_name = name, source_index = idx, role = ROLE_VERBATIM })
+            grouped_specs.append([stw.TensorPlanSpec { name = name, dtype = tref.desc.dtype, shape = shape }])
+            entry_map[name] ← PlannedOutputEntry { out_name = name, source_index = idx, role = ROLE_VERBATIM }
         }
     }
 }
 
+@ internal
 fn run_convert(CliArgs cli) → void ⇥ string {
     let int t0 ← time.monotonic()
     mut quant.QuantTarget ∪ none maybe_target ← null
@@ -1222,9 +1611,9 @@ fn run_convert(CliArgs cli) → void ⇥ string {
 
     let list<InputTensorRef> all_refs ← load_input_tensors(cli.input_dir, input_src)
 
-    mut list<stw.TensorPlanSpec> all_specs ← empty
-    mut list<PlannedOutputEntry> planned_entries ← empty
-    build_output_plan(all_refs, target, policy, mut all_specs, mut planned_entries)
+    mut list<list<stw.TensorPlanSpec>> grouped_specs ← empty
+    mut map<string, PlannedOutputEntry> entry_map ← empty
+    build_output_plan(all_refs, target, policy, mut grouped_specs, mut entry_map)
 
     let list<stw.MetadataEntry> meta ← [
         stw.MetadataEntry { key = "format", payload = "pt" },
@@ -1235,7 +1624,7 @@ fn run_convert(CliArgs cli) → void ⇥ string {
     mut list<stw.ShardPartition> shards ← empty
 
     do {
-        shards ← stw.partition_shards(all_specs, cli.max_shard_bytes, "model", meta.length())
+        shards ← stw.partition_shards_grouped(grouped_specs, cli.max_shard_bytes, "model", meta.length())
     }
     catch err {
         throw "quantize-safetensors: shard partition failed: §"(err.message)
@@ -1244,18 +1633,20 @@ fn run_convert(CliArgs cli) → void ⇥ string {
     mut ActiveQuantCache ∪ none cache ← null
     mut set<int> reported_sources ← empty
     mut list<quant.QuantReceipt> receipts ← empty
+    mut int quantized_count ← 0
+    mut int quantized_weights ← 0
     mut int copied_count ← 0
     mut int written_bytes ← 0
 
     if shards.length() ≡ 1 {
-        written_bytes ← stream_write_shard("§/model.safetensors"(cli.output_dir), meta, shards[0].tensors, planned_entries, all_refs, target, mut cache, mut reported_sources, mut receipts, mut copied_count)
+        written_bytes ← stream_write_shard("§/model.safetensors"(cli.output_dir), meta, shards[0].tensors, entry_map, all_refs, target, cli.verify, mut cache, mut reported_sources, mut receipts, mut quantized_count, mut quantized_weights, mut copied_count)
     }
     else {
         mut list<stw.ShardAssignment> assigns ← empty
 
         for from shards let sh {
             assigns.append(stw.ShardAssignment { shard_name = sh.shard_name, tensors = sh.tensors })
-            let int n_bytes ← stream_write_shard("§/§"(cli.output_dir, sh.shard_name), meta, sh.tensors, planned_entries, all_refs, target, mut cache, mut reported_sources, mut receipts, mut copied_count)
+            let int n_bytes ← stream_write_shard("§/§"(cli.output_dir, sh.shard_name), meta, sh.tensors, entry_map, all_refs, target, cli.verify, mut cache, mut reported_sources, mut receipts, mut quantized_count, mut quantized_weights, mut copied_count)
             written_bytes ← written_bytes + n_bytes
         }
 
@@ -1279,9 +1670,16 @@ fn run_convert(CliArgs cli) → void ⇥ string {
     update_config_json(cli.input_dir, cli.output_dir, target)
     copy_companion_files(cli.input_dir, cli.output_dir)
 
-    let quant.QuantSummary summary ← quant.summarize_receipts(receipts)
     let int elapsed_ms ← (time.monotonic() - t0) / 1000000
-    console.out ⇇ "done: format=§ quantized=§ copied=§ weights=§ mean_mse=§ min_snr_db=§ bpw=§ bytes=§ elapsed_ms=§\n"(quant.target_name(target), summary.tensor_count ↦ string, copied_count ↦ string, summary.total_weights ↦ string, summary.mean_mse ↦ string, summary.min_snr_db ↦ string, summary.weighted_bpw ↦ string, written_bytes ↦ string, elapsed_ms ↦ string)
+
+    if cli.verify {
+        let quant.QuantSummary summary ← quant.summarize_receipts(receipts)
+        console.out ⇇ "done: format=§ quantized=§ copied=§ weights=§ mean_mse=§ min_snr_db=§ bpw=§ bytes=§ elapsed_ms=§\n"(quant.target_name(target), summary.tensor_count ↦ string, copied_count ↦ string, summary.total_weights ↦ string, summary.mean_mse ↦ string, summary.min_snr_db ↦ string, summary.weighted_bpw ↦ string, written_bytes ↦ string, elapsed_ms ↦ string)
+    }
+    else {
+        let f64 bpw ← quant.effective_bpw_for_target(target)
+        console.out ⇇ "done: format=§ quantized=§ copied=§ weights=§ bpw=§ bytes=§ elapsed_ms=§ (unverified; pass --verify for error receipts)\n"(quant.target_name(target), quantized_count ↦ string, copied_count ↦ string, quantized_weights ↦ string, bpw ↦ string, written_bytes ↦ string, elapsed_ms ↦ string)
+    }
 }
 
 main {
@@ -1302,73 +1700,483 @@ main {
 import from "gradus:model/capsule" let capsule
 import from "gradus:model/safetensors_write" let stw
 import from "gradus:quant/quantize" let quant
+import from "gradus:quant/quantize_params" let qparams
 import from "norma:fs" let fs
 import from "norma:process" let process
 import from "./main" let qs
 
-test "build_output_plan rejects cols not divisible by STRIP_W" {
-    mut string msg ← ""
+fn make_sample_f32_2x128() → tensor<f32, [2, 128]> {
+    mut tensor<f32, [2, 128]> w ← tf32[2, 128] {}
 
-    do {
-        let capsule.SafetensorsTensorDescriptor d ← capsule.SafetensorsTensorDescriptor { name = "model.layers.0.self_attn.q_proj.weight", dtype = "BF16", shape = [8, 192], start = 0, end = 3072, elements = 1536 }
-        let list<qs.InputTensorRef> refs ← [qs.InputTensorRef { shard_path = "", data_base = 0, desc = d }]
-        let quant.QuantTarget target ← variant quant.QuantTarget.GroupAffine { bits = 4, group_size = 64, scale_dtype = "BF16" }
-        let quant.QuantPolicy policy ← quant.QuantPolicy { quantize_embeddings = false, quantize_lm_head = false, min_elements = 1024 }
-        mut list<stw.TensorPlanSpec> specs ← empty
-        mut list<qs.PlannedOutputEntry> entries ← empty
-        qs.build_output_plan(refs, target, policy, mut specs, mut entries)
-        assert false
-    }
-    catch err {
-        msg ← err
+    for exclusive 128 let c {
+        # Row 0: asymmetric negative/positive ramp, constant sub-block, zero crossings
+        let f32 v0 ← when c ∈ 32 ‥ 64 then 0.75 ∷ f32 else ((c - 64) ↦ f32) * 0.045 ∷ f32 - 0.35 ∷ f32
+        # Row 1: wider dynamic range with sharp spikes and small subnormals
+        let f32 v1 ← (((c * 13 + 7) % 37 - 18) ↦ f32) * 0.175 ∷ f32
+        w[[0, c]] ← v0
+        w[[1, c]] ← v1
     }
 
-    assert msg.contains("not divisible by strip width")
+    return w
 }
 
-test "build_output_plan accepts cols divisible by STRIP_W" {
-    let capsule.SafetensorsTensorDescriptor d ← capsule.SafetensorsTensorDescriptor { name = "model.layers.0.self_attn.q_proj.weight", dtype = "BF16", shape = [8, 256], start = 0, end = 4096, elements = 2048 }
-    let list<qs.InputTensorRef> refs ← [qs.InputTensorRef { shard_path = "", data_base = 0, desc = d }]
+test "fused GroupAffine BF16/F16 half-input kernels match reference f32 path bit-for-bit" {
+    let tensor<f32, [2, 128]> src_f32 ← make_sample_f32_2x128()
+
+    mut tensor<u32, [2, 64]> w_bf16 ← tu32[2, 64] {}
+    mut tensor<u32, [2, 64]> w_f16 ← tu32[2, 64] {}
+    mut tensor<f32, [2, 128]> ref_bf16 ← tf32[2, 128] {}
+    mut tensor<f32, [2, 128]> ref_f16 ← tf32[2, 128] {}
+
+    do device {
+        quant.pack_f32_to_bf16_u32(src_f32, mut w_bf16)
+        quant.pack_f32_to_f16_u32(src_f32, mut w_f16)
+        quant.unpack_bf16_u32_to_f32(w_bf16, mut ref_bf16)
+        quant.unpack_f16_u32_to_f32(w_f16, mut ref_f16)
+    }
+
+    # Check 4-bit (g=32, BF16 scales), 6-bit (g=64, F16 scales), 8-bit (g=32, F32 scales)
+    # 1) BF16 input -> 4-bit, g=32, BF16 packed scales
+    mut tensor<f32, [2, 4]> s_ref4 ← tf32[2, 4] {}
+    mut tensor<f32, [2, 4]> b_ref4 ← tf32[2, 4] {}
+    mut tensor<u32, [2, 2]> sh_ref4 ← tu32[2, 2] {}
+    mut tensor<u32, [2, 2]> bh_ref4 ← tu32[2, 2] {}
+    mut tensor<u32, [2, 16]> p_ref4 ← tu32[2, 16] {}
+    mut tensor<u32, [2, 2]> sh_fus4 ← tu32[2, 2] {}
+    mut tensor<u32, [2, 2]> bh_fus4 ← tu32[2, 2] {}
+    mut tensor<u32, [2, 16]> p_fus4 ← tu32[2, 16] {}
+
+    do device {
+        qparams.quantize_group_affine_params(ref_bf16, mut s_ref4, mut b_ref4, 4 ∷ i32, 32 ∷ i32, quant.SCALE_MODE_BF16)
+        quant.pack_f32_to_bf16_u32(s_ref4, mut sh_ref4)
+        quant.pack_f32_to_bf16_u32(b_ref4, mut bh_ref4)
+        quant.quantize_group_affine_pack_u32(ref_bf16, s_ref4, b_ref4, mut p_ref4, 4 ∷ i32, 32 ∷ i32)
+
+        qparams.quantize_group_affine_params_half_packed(w_bf16, mut sh_fus4, mut bh_fus4, quant.SRC_KIND_BF16, 4 ∷ i32, 32 ∷ i32, quant.SCALE_MODE_BF16)
+        quant.quantize_group_affine_pack_half_with_half_scales(w_bf16, sh_fus4, bh_fus4, mut p_fus4, quant.SRC_KIND_BF16, 4 ∷ i32, 32 ∷ i32, quant.SCALE_MODE_BF16)
+    }
+
+    for exclusive 2 let r {
+        for exclusive 2 let hg {
+            assert sh_fus4[[r, hg]] ≡ sh_ref4[[r, hg]] panic "BF16 4-bit scale mismatch"
+            assert bh_fus4[[r, hg]] ≡ bh_ref4[[r, hg]] panic "BF16 4-bit bias mismatch"
+        }
+
+        for exclusive 16 let wi {
+            assert p_fus4[[r, wi]] ≡ p_ref4[[r, wi]] panic "BF16 4-bit packed weight mismatch"
+        }
+    }
+
+    # 2) F16 input -> 6-bit, g=64, F16 packed scales
+    mut tensor<f32, [2, 2]> s_ref6 ← tf32[2, 2] {}
+    mut tensor<f32, [2, 2]> b_ref6 ← tf32[2, 2] {}
+    mut tensor<u32, [2, 1]> sh_ref6 ← tu32[2, 1] {}
+    mut tensor<u32, [2, 1]> bh_ref6 ← tu32[2, 1] {}
+    mut tensor<u32, [2, 24]> p_ref6 ← tu32[2, 24] {}
+    mut tensor<u32, [2, 1]> sh_fus6 ← tu32[2, 1] {}
+    mut tensor<u32, [2, 1]> bh_fus6 ← tu32[2, 1] {}
+    mut tensor<u32, [2, 24]> p_fus6 ← tu32[2, 24] {}
+
+    do device {
+        qparams.quantize_group_affine_params(ref_f16, mut s_ref6, mut b_ref6, 6 ∷ i32, 64 ∷ i32, quant.SCALE_MODE_F16)
+        quant.pack_f32_to_f16_u32(s_ref6, mut sh_ref6)
+        quant.pack_f32_to_f16_u32(b_ref6, mut bh_ref6)
+        quant.quantize_group_affine_pack_u32(ref_f16, s_ref6, b_ref6, mut p_ref6, 6 ∷ i32, 64 ∷ i32)
+
+        qparams.quantize_group_affine_params_half_packed(w_f16, mut sh_fus6, mut bh_fus6, quant.SRC_KIND_F16, 6 ∷ i32, 64 ∷ i32, quant.SCALE_MODE_F16)
+        quant.quantize_group_affine_pack_half_with_half_scales(w_f16, sh_fus6, bh_fus6, mut p_fus6, quant.SRC_KIND_F16, 6 ∷ i32, 64 ∷ i32, quant.SCALE_MODE_F16)
+    }
+
+    for exclusive 2 let r {
+        assert sh_fus6[[r, 0]] ≡ sh_ref6[[r, 0]] panic "F16 6-bit scale mismatch"
+        assert bh_fus6[[r, 0]] ≡ bh_ref6[[r, 0]] panic "F16 6-bit bias mismatch"
+
+        for exclusive 24 let wi {
+            assert p_fus6[[r, wi]] ≡ p_ref6[[r, wi]] panic "F16 6-bit packed weight mismatch"
+        }
+    }
+
+    # 3) BF16 input -> 8-bit, g=32, F32 scales
+    mut tensor<f32, [2, 4]> s_ref8 ← tf32[2, 4] {}
+    mut tensor<f32, [2, 4]> b_ref8 ← tf32[2, 4] {}
+    mut tensor<u32, [2, 32]> p_ref8 ← tu32[2, 32] {}
+    mut tensor<f32, [2, 4]> s_fus8 ← tf32[2, 4] {}
+    mut tensor<f32, [2, 4]> b_fus8 ← tf32[2, 4] {}
+    mut tensor<u32, [2, 32]> p_fus8 ← tu32[2, 32] {}
+
+    do device {
+        qparams.quantize_group_affine_params(ref_bf16, mut s_ref8, mut b_ref8, 8 ∷ i32, 32 ∷ i32, quant.SCALE_MODE_F32)
+        quant.quantize_group_affine_pack_u32(ref_bf16, s_ref8, b_ref8, mut p_ref8, 8 ∷ i32, 32 ∷ i32)
+
+        qparams.quantize_group_affine_params_half_f32(w_bf16, mut s_fus8, mut b_fus8, quant.SRC_KIND_BF16, 8 ∷ i32, 32 ∷ i32, quant.SCALE_MODE_F32)
+        quant.quantize_group_affine_pack_half_with_f32_scales(w_bf16, s_fus8, b_fus8, mut p_fus8, quant.SRC_KIND_BF16, 8 ∷ i32, 32 ∷ i32)
+    }
+
+    for exclusive 2 let r {
+        for exclusive 4 let g {
+            assert s_fus8[[r, g]] ≡ s_ref8[[r, g]] panic "BF16 8-bit F32 scale mismatch"
+            assert b_fus8[[r, g]] ≡ b_ref8[[r, g]] panic "BF16 8-bit F32 bias mismatch"
+        }
+
+        for exclusive 32 let wi {
+            assert p_fus8[[r, wi]] ≡ p_ref8[[r, wi]] panic "BF16 8-bit packed weight mismatch"
+        }
+    }
+
+    # 4) F32 input -> 4-bit, g=32, BF16 packed scales
+    mut tensor<f32, [2, 4]> s_f32r ← tf32[2, 4] {}
+    mut tensor<f32, [2, 4]> b_f32r ← tf32[2, 4] {}
+    mut tensor<u32, [2, 2]> sh_f32r ← tu32[2, 2] {}
+    mut tensor<u32, [2, 2]> bh_f32r ← tu32[2, 2] {}
+    mut tensor<u32, [2, 16]> p_f32r ← tu32[2, 16] {}
+    mut tensor<u32, [2, 2]> sh_f32f ← tu32[2, 2] {}
+    mut tensor<u32, [2, 2]> bh_f32f ← tu32[2, 2] {}
+    mut tensor<u32, [2, 16]> p_f32f ← tu32[2, 16] {}
+
+    do device {
+        qparams.quantize_group_affine_params(src_f32, mut s_f32r, mut b_f32r, 4 ∷ i32, 32 ∷ i32, quant.SCALE_MODE_BF16)
+        quant.pack_f32_to_bf16_u32(s_f32r, mut sh_f32r)
+        quant.pack_f32_to_bf16_u32(b_f32r, mut bh_f32r)
+        quant.quantize_group_affine_pack_u32(src_f32, s_f32r, b_f32r, mut p_f32r, 4 ∷ i32, 32 ∷ i32)
+
+        qparams.quantize_group_affine_params_f32_packed(src_f32, mut sh_f32f, mut bh_f32f, 4 ∷ i32, 32 ∷ i32, quant.SCALE_MODE_BF16)
+        quant.quantize_group_affine_pack_f32_with_half_scales(src_f32, sh_f32f, bh_f32f, mut p_f32f, 4 ∷ i32, 32 ∷ i32, quant.SCALE_MODE_BF16)
+    }
+
+    for exclusive 2 let r {
+        for exclusive 2 let hg {
+            assert sh_f32f[[r, hg]] ≡ sh_f32r[[r, hg]] panic "F32 4-bit packed scale mismatch"
+            assert bh_f32f[[r, hg]] ≡ bh_f32r[[r, hg]] panic "F32 4-bit packed bias mismatch"
+        }
+
+        for exclusive 16 let wi {
+            assert p_f32f[[r, wi]] ≡ p_f32r[[r, wi]] panic "F32 4-bit packed weight mismatch"
+        }
+    }
+}
+
+test "fused MXFP4 and NVFP4 half-input kernels match reference f32 path bit-for-bit" {
+    let tensor<f32, [2, 128]> src_f32 ← make_sample_f32_2x128()
+
+    mut tensor<u32, [2, 64]> w_bf16 ← tu32[2, 64] {}
+    mut tensor<u32, [2, 64]> w_f16 ← tu32[2, 64] {}
+    mut tensor<f32, [2, 128]> ref_bf16 ← tf32[2, 128] {}
+    mut tensor<f32, [2, 128]> ref_f16 ← tf32[2, 128] {}
+
+    do device {
+        quant.pack_f32_to_bf16_u32(src_f32, mut w_bf16)
+        quant.pack_f32_to_f16_u32(src_f32, mut w_f16)
+        quant.unpack_bf16_u32_to_f32(w_bf16, mut ref_bf16)
+        quant.unpack_f16_u32_to_f32(w_f16, mut ref_f16)
+    }
+
+    # MXFP4 (BF16 input)
+    mut tensor<u32, [2, 1]> sw_mx_ref ← tu32[2, 1] {}
+    mut tensor<u32, [2, 16]> p_mx_ref ← tu32[2, 16] {}
+    mut tensor<u32, [2, 1]> sw_mx_fus ← tu32[2, 1] {}
+    mut tensor<u32, [2, 16]> p_mx_fus ← tu32[2, 16] {}
+
+    do device {
+        qparams.quantize_mxfp4_scales_u32(ref_bf16, mut sw_mx_ref, 32 ∷ i32)
+        quant.quantize_mxfp4_pack_u32_s32(ref_bf16, sw_mx_ref, mut p_mx_ref, 32 ∷ i32)
+
+        qparams.quantize_fp4_scales_half_u32(w_bf16, mut sw_mx_fus, quant.SRC_KIND_BF16, qparams.FP4_MODE_MXFP4, 1.0 ∷ f32, 32 ∷ i32)
+        quant.quantize_fp4_pack_half_u32(w_bf16, sw_mx_fus, mut p_mx_fus, quant.SRC_KIND_BF16, quant.FP4_MODE_MXFP4, 1.0 ∷ f32, 32 ∷ i32)
+    }
+
+    for exclusive 2 let r {
+        assert sw_mx_fus[[r, 0]] ≡ sw_mx_ref[[r, 0]] panic "MXFP4 scale word mismatch"
+
+        for exclusive 16 let wi {
+            assert p_mx_fus[[r, wi]] ≡ p_mx_ref[[r, wi]] panic "MXFP4 packed weight mismatch"
+        }
+    }
+
+    # NVFP4 (F16 input): verify row_absmax_half_u32 + scales + pack bit-for-bit
+    mut tensor<f32, [2]> amax_ref ← tf32[2] {}
+    mut tensor<f32, [2]> amax_fus ← tf32[2] {}
+
+    do device {
+        qparams.row_absmax(ref_f16, mut amax_ref)
+        qparams.row_absmax_half_u32(w_f16, mut amax_fus, quant.SRC_KIND_F16)
+    }
+
+    assert amax_fus[[0]] ≡ amax_ref[[0]] and amax_fus[[1]] ≡ amax_ref[[1]] panic "row_absmax_half_u32 mismatch"
+
+    let f32 tensor_amax ← when amax_fus[[0]] ≻ amax_fus[[1]] then amax_fus[[0]] else amax_fus[[1]]
+    let f32 gs ← quant.nvfp4_global_scale_for_absmax(tensor_amax)
+
+    mut tensor<u32, [2, 2]> sw_nv_ref ← tu32[2, 2] {}
+    mut tensor<u32, [2, 16]> p_nv_ref ← tu32[2, 16] {}
+    mut tensor<u32, [2, 2]> sw_nv_fus ← tu32[2, 2] {}
+    mut tensor<u32, [2, 16]> p_nv_fus ← tu32[2, 16] {}
+
+    do device {
+        qparams.quantize_nvfp4_scales_u32(ref_f16, mut sw_nv_ref, gs, 16 ∷ i32)
+        quant.quantize_nvfp4_pack_u32_s32(ref_f16, sw_nv_ref, mut p_nv_ref, gs, 16 ∷ i32)
+
+        qparams.quantize_fp4_scales_half_u32(w_f16, mut sw_nv_fus, quant.SRC_KIND_F16, qparams.FP4_MODE_NVFP4, gs, 16 ∷ i32)
+        quant.quantize_fp4_pack_half_u32(w_f16, sw_nv_fus, mut p_nv_fus, quant.SRC_KIND_F16, quant.FP4_MODE_NVFP4, gs, 16 ∷ i32)
+    }
+
+    for exclusive 2 let r {
+        assert sw_nv_fus[[r, 0]] ≡ sw_nv_ref[[r, 0]] and sw_nv_fus[[r, 1]] ≡ sw_nv_ref[[r, 1]] panic "NVFP4 scale word mismatch"
+
+        for exclusive 16 let wi {
+            assert p_nv_fus[[r, wi]] ≡ p_nv_ref[[r, wi]] panic "NVFP4 packed weight mismatch"
+        }
+    }
+}
+
+test "build_output_plan accepts cols divisible by group_size even when not divisible by 256" {
+    let capsule.SafetensorsTensorDescriptor d ← capsule.SafetensorsTensorDescriptor { name = "model.layers.0.self_attn.q_proj.weight", dtype = "BF16", shape = [8, 192], start = 0, end = 3072, elements = 1536 }
+    let list<qs.InputTensorRef> refs ← [qs.InputTensorRef { shard_path = "/tmp/a.safetensors", data_base = 64, desc = d }]
     let quant.QuantTarget target ← variant quant.QuantTarget.GroupAffine { bits = 4, group_size = 64, scale_dtype = "BF16" }
     let quant.QuantPolicy policy ← quant.QuantPolicy { quantize_embeddings = false, quantize_lm_head = false, min_elements = 1024 }
-    mut list<stw.TensorPlanSpec> specs ← empty
-    mut list<qs.PlannedOutputEntry> entries ← empty
+    mut list<list<stw.TensorPlanSpec>> grouped ← empty
+    mut map<string, qs.PlannedOutputEntry> emap ← empty
+
     do {
-        qs.build_output_plan(refs, target, policy, mut specs, mut entries)
+        qs.build_output_plan(refs, target, policy, mut grouped, mut emap)
+        assert grouped.length() ≡ 1
+        assert grouped[0].length() ≡ 3
+        assert grouped[0][0].name ≡ "model.layers.0.self_attn.q_proj.weight"
+        assert grouped[0][1].name ≡ "model.layers.0.self_attn.q_proj.scales"
+        assert grouped[0][2].name ≡ "model.layers.0.self_attn.q_proj.biases"
     }
     catch err {
         assert false
     }
-    assert specs.length() ≡ 3
-    assert entries.length() ≡ 3
 }
 
-test "input_shard_identity computes real sha-256 digest from file" {
-    let string dir ← fs.join([fs.temp_dir(), "qs-digest-test-§"(process.pid() ↦ string)])
-    let string p ← fs.join([dir, "shard.safetensors"])
+test "build_output_plan copies verbatim when cols not divisible by group_size" {
+    let capsule.SafetensorsTensorDescriptor d ← capsule.SafetensorsTensorDescriptor { name = "model.layers.0.self_attn.q_proj.weight", dtype = "BF16", shape = [16, 96], start = 0, end = 3072, elements = 1536 }
+    let list<qs.InputTensorRef> refs ← [qs.InputTensorRef { shard_path = "/tmp/a.safetensors", data_base = 64, desc = d }]
+    let quant.QuantTarget target ← variant quant.QuantTarget.GroupAffine { bits = 4, group_size = 64, scale_dtype = "BF16" }
+    let quant.QuantPolicy policy ← quant.QuantPolicy { quantize_embeddings = false, quantize_lm_head = false, min_elements = 1024 }
+    mut list<list<stw.TensorPlanSpec>> grouped ← empty
+    mut map<string, qs.PlannedOutputEntry> emap ← empty
 
     do {
-        fs.create_dir(dir)
-        fs.write_file(p, "abc")
+        qs.build_output_plan(refs, target, policy, mut grouped, mut emap)
+        assert grouped.length() ≡ 1
+        assert grouped[0].length() ≡ 1
+        assert grouped[0][0].dtype ≡ "BF16"
     }
     catch err {
         assert false
     }
+}
 
+test "parse_cli defaults verify to false and parses flags" {
     do {
-        let _ id ← qs.input_shard_identity(p, 3)
-        assert id.algorithm ≡ "sha-256"
-        assert id.length ≡ 3
-        assert id.digest ≡ "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let qs.CliArgs d ← qs.parse_cli(["/in", "/out", "--format", "affine-4bit"])
+        assert ¬ d.verify
+        assert d.group_size ≡ 64
+        assert d.scale_dtype ≡ "BF16"
+
+        let qs.CliArgs v ← qs.parse_cli(["/in", "/out", "--format", "nvfp4", "--group-size", "16", "--verify"])
+        assert v.verify
+        assert v.format_name ≡ "nvfp4"
+        assert v.group_size ≡ 16
     }
     catch err {
         assert false
     }
+}
+
+test "append_bytes and pad_bytes_to reject invalid bounds instead of silently truncating" {
+    mut list<b8> dst ← empty
+    let list<b8> src ← [(1 ∷ u8) ↦ b8, (2 ∷ u8) ↦ b8, (3 ∷ u8) ↦ b8]
+
+    mut bool neg_threw ← false
 
     do {
-        fs.remove_tree(dir)
+        qs.append_bytes(mut dst, src, -1)
     }
     catch err {
-        pass
+        neg_threw ← true
+    }
+
+    assert neg_threw
+
+    mut bool over_threw ← false
+
+    do {
+        qs.append_bytes(mut dst, src, 4)
+    }
+    catch err {
+        over_threw ← true
+    }
+
+    assert over_threw
+
+    mut bool pad_threw ← false
+
+    do {
+        let list<b8> ? ← qs.pad_bytes_to(src, 2)
+    }
+    catch err {
+        pad_threw ← true
+    }
+
+    assert pad_threw
+}
+
+test "partition_shards and partition_shards_grouped share logic and keep groups atomic" {
+    let stw.TensorPlanSpec w ← stw.TensorPlanSpec { name = "layer0.weight", dtype = "U32", shape = [64, 8] }
+    let stw.TensorPlanSpec s ← stw.TensorPlanSpec { name = "layer0.scales", dtype = "BF16", shape = [64, 1] }
+    let stw.TensorPlanSpec b ← stw.TensorPlanSpec { name = "layer0.biases", dtype = "BF16", shape = [64, 1] }
+    let stw.TensorPlanSpec n ← stw.TensorPlanSpec { name = "norm.weight", dtype = "F32", shape = [256] }
+
+    do {
+        let list<stw.ShardPartition> grouped_parts ← stw.partition_shards_grouped([[n], [w, s, b]], 2200, "model", 0)
+        assert grouped_parts.length() ≡ 2
+        assert grouped_parts[0].tensors.length() ≡ 1
+        assert grouped_parts[1].tensors.length() ≡ 3
+        assert grouped_parts[1].tensors[0].name ≡ "layer0.weight"
+        assert grouped_parts[1].tensors[1].name ≡ "layer0.scales"
+        assert grouped_parts[1].tensors[2].name ≡ "layer0.biases"
+
+        let list<stw.ShardPartition> flat_parts ← stw.partition_shards([n, w, s, b], 2200, "model", 0)
+        assert flat_parts.length() ≡ 3
+    }
+    catch err {
+        assert false
+    }
+}
+
+fn write_e2e_fixture(string base, string in_dir) → void ⇥ string {
+    do {
+        fs.create_dir(base)
+        fs.create_dir(in_dir)
+        fs.write_file("§/config.json"(in_dir), «{"model_type":"llama","hidden_size":128}»)
+    }
+    catch err {
+        throw "fixture dir/config failed"
+    }
+
+    mut list<f32> w_vals ← empty
+
+    for exclusive 16 let r {
+        for exclusive 128 let c {
+            w_vals.append((((r * 17 + c * 5) % 41 - 20) ↦ f32) * 0.05 ∷ f32)
+        }
+    }
+
+    let list<b8> w_bf16_bytes ← stw.pack_f32_as_bf16_le(w_vals)
+    let list<b8> norm_bytes ← stw.pack_f32_le([1.0 ∷ f32, 2.0 ∷ f32, 3.0 ∷ f32, 4.0 ∷ f32])
+    mut list<b8> shard_bytes ← empty
+
+    do {
+        shard_bytes ← stw.encode_raw_tensors(
+            [stw.MetadataEntry { key = "format", payload = "pt" }],
+            [
+                stw.RawTensorEntry { name = "model.layers.0.mlp.gate_proj.weight", dtype = "BF16", shape = [16, 128], payload = w_bf16_bytes },
+                stw.RawTensorEntry { name = "model.norm.weight", dtype = "F32", shape = [4], payload = norm_bytes }
+            ]
+        )
+    }
+    catch err {
+        throw "encode_raw_tensors failed"
+    }
+
+    do {
+        fs.write_bytes("§/model.safetensors"(in_dir), shard_bytes)
+    }
+    catch err {
+        throw "write_bytes failed"
+    }
+}
+
+fn read_text_file(string path) → string ⇥ string {
+    do {
+        return fs.read_file<string>(path)
+    }
+    catch err {
+        throw "read_file failed"
+    }
+}
+
+fn cleanup_dir(string path) → void {
+    do {
+        fs.remove_tree(path)
+    }
+    catch err {}
+}
+
+test "run_convert end-to-end quantizes BF16 tensor with verify=false and verify=true" {
+    let string base ← "§/gradus_qs_e2e_§"(fs.temp_dir(), process.pid() ↦ string)
+    let string in_dir ← "§/in"(base)
+    let string out_fast ← "§/out_fast"(base)
+    let string out_verify ← "§/out_verify"(base)
+
+    do {
+        write_e2e_fixture(base, in_dir)
+
+        # 1) Unverified fast path
+        let qs.CliArgs cli_fast ← qs.CliArgs {
+            input_dir = in_dir,
+            output_dir = out_fast,
+            format_name = "affine-4bit",
+            group_size = 64,
+            scale_dtype = "BF16",
+            quantize_embeddings = false,
+            quantize_lm_head = false,
+            max_shard_bytes = 64 * 1048576,
+            verify = false
+        }
+        qs.run_convert(cli_fast)
+
+        let list<qs.InputTensorRef> fast_refs ← qs.inspect_input_shard("§/model.safetensors"(out_fast))
+        assert fast_refs.length() ≡ 4
+
+        # Check dispatch_quantize_tensor returns null error_stats when verify=false and populated stats when verify=true
+        let list<qs.InputTensorRef> in_refs ← qs.inspect_input_shard("§/model.safetensors"(in_dir))
+        let quant.QuantTarget tgt ← variant quant.QuantTarget.GroupAffine { bits = 4, group_size = 64, scale_dtype = "BF16" }
+        let qs.QuantizedChunkResult res_unv ← qs.dispatch_quantize_tensor(in_refs[0], tgt, false)
+        assert res_unv.error_stats ≡ null
+
+        let qs.QuantizedChunkResult res_ver ← qs.dispatch_quantize_tensor(in_refs[0], tgt, true)
+        assert res_ver.error_stats ≢ null
+
+        if res_ver.error_stats ⊨ qs.QuantErrorStats {
+            assert res_ver.error_stats.sum_sq_ref ≻ 0.0
+            assert res_ver.error_stats.max_abs_err ≺ 0.15
+        }
+
+        # Verify byte-identical quantized output between unverified fast path and verified path
+        assert res_unv.weight_bytes.length() ≡ res_ver.weight_bytes.length()
+        assert res_unv.scale_bytes.length() ≡ res_ver.scale_bytes.length()
+        assert res_unv.bias_bytes.length() ≡ res_ver.bias_bytes.length()
+
+        for exclusive res_unv.weight_bytes.length() let i {
+            assert res_unv.weight_bytes[i] ≡ res_ver.weight_bytes[i]
+        }
+
+        # 2) Verified end-to-end run
+        let qs.CliArgs cli_ver ← qs.CliArgs {
+            input_dir = in_dir,
+            output_dir = out_verify,
+            format_name = "affine-4bit",
+            group_size = 64,
+            scale_dtype = "BF16",
+            quantize_embeddings = false,
+            quantize_lm_head = false,
+            max_shard_bytes = 64 * 1048576,
+            verify = true
+        }
+        qs.run_convert(cli_ver)
+
+        let list<qs.InputTensorRef> ver_refs ← qs.inspect_input_shard("§/model.safetensors"(out_verify))
+        assert ver_refs.length() ≡ 4
+
+        let string cfg ← read_text_file("§/config.json"(out_verify))
+        assert cfg.contains("quantization_config")
+        cleanup_dir(base)
+    }
+    catch err {
+        cleanup_dir(base)
+        assert false
     }
 }
