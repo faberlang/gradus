@@ -736,11 +736,34 @@ fn shard_filename(int index_one_based, int total_shards, string prefix coalesce 
 # shard so token budgeting reserves exact metadata and separator headroom.
 @ public
 fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string prefix coalesce "model", int metadata_entries coalesce 0) → list<ShardPartition> ⇥ SafetensorWriteError {
-    let int n ← specs.length()
+    mut list<list<TensorPlanSpec>> groups ← empty
 
-    require n ≽ 1 throw variant BadShard { message = "cannot partition an empty tensor list" }
+    for exclusive specs.length() let i {
+        groups.append([specs[i]])
+    }
 
-    require n ≼ TENSOR_LIMIT throw variant BadBounds { message = "tensor count exceeds ceiling" }
+    return partition_shards_grouped(groups, max_shard_bytes, prefix, metadata_entries)
+}
+
+fn group_header_tokens(list<TensorPlanSpec> specs, bool has_meta, bool shard_nonempty) → int ⇥ SafetensorWriteError {
+    mut int tok ← 0
+
+    for exclusive specs.length() let j {
+        let int sep ← when has_meta or shard_nonempty or j ≻ 0 then 1 else 0
+        tok ← checked_add(tok, checked_add(tensor_header_tokens(specs[j].shape), sep))
+    }
+
+    return tok
+}
+
+# Partition atomic tensor groups (e.g. a quantized tensor's .weight, .scales,
+# .biases, and .global_scale) across shards bounded by `max_shard_bytes` and
+# `TOKEN_LIMIT` without splitting any group across shard boundaries.
+@ public
+fn partition_shards_grouped(list<list<TensorPlanSpec>> tensor_groups, int max_shard_bytes, string prefix coalesce "model", int metadata_entries coalesce 0) → list<ShardPartition> ⇥ SafetensorWriteError {
+    let int ng ← tensor_groups.length()
+
+    require ng ≽ 1 throw variant BadShard { message = "cannot partition an empty tensor list" }
 
     require max_shard_bytes ≽ 1 throw variant BadShard { message = "max_shard_bytes must be positive" }
 
@@ -749,12 +772,26 @@ fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string pref
     require metadata_entries ≽ 0 and metadata_entries ≼ KV_LIMIT throw variant BadBounds { message = "metadata entry count out of bounds" }
 
     mut list<string> names ← empty
-    mut list<int> sizes ← empty
+    mut list<int> g_sizes ← empty
+    mut int total_tensors ← 0
 
-    for exclusive n let i {
-        names.append(specs[i].name)
-        sizes.append(tensor_byte_length(specs[i].dtype, specs[i].shape))
+    for exclusive ng let gi {
+        let list<TensorPlanSpec> grp ← tensor_groups[gi]
+
+        require grp.length() ≽ 1 throw variant BadShard { message = "cannot partition an empty tensor group" }
+
+        mut int gsz ← 0
+
+        for exclusive grp.length() let j {
+            names.append(grp[j].name)
+            gsz ← checked_add(gsz, tensor_byte_length(grp[j].dtype, grp[j].shape))
+            total_tensors ← total_tensors + 1
+        }
+
+        g_sizes.append(gsz)
     }
+
+    require total_tensors ≼ TENSOR_LIMIT throw variant BadBounds { message = "tensor count exceeds ceiling" }
 
     validate_unique_tensor_names(names)
 
@@ -763,48 +800,50 @@ fn partition_shards(list<TensorPlanSpec> specs, int max_shard_bytes, string pref
 
     require base_tokens ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
 
-    mut list<list<TensorPlanSpec>> groups ← empty
-    mut list<int> group_bytes ← empty
+    mut list<list<TensorPlanSpec>> shards ← empty
+    mut list<int> shard_bytes ← empty
     mut list<TensorPlanSpec> current ← empty
     mut int current_bytes ← 0
     mut int current_tokens ← base_tokens
 
-    for exclusive n let i {
-        let TensorPlanSpec spec ← specs[i]
-        let int sz ← sizes[i]
-        let int entry_tokens ← tensor_header_tokens(spec.shape)
-        let int sep_tokens ← when has_meta or current.length() ≻ 0 then 1 else 0
-        let int next_tokens ← checked_add(current_tokens, checked_add(entry_tokens, sep_tokens))
+    for exclusive ng let gi {
+        let list<TensorPlanSpec> grp ← tensor_groups[gi]
+        let int gsz ← g_sizes[gi]
+        let int gtok_cur ← group_header_tokens(grp, has_meta, current.length() ≻ 0)
+        let int next_tokens ← checked_add(current_tokens, gtok_cur)
 
-        if current.length() ≻ 0 and (current_bytes ≻ max_shard_bytes - sz or next_tokens ≻ TOKEN_LIMIT) {
-            groups.append(current)
-            group_bytes.append(current_bytes)
+        if current.length() ≻ 0 and (current_bytes ≻ max_shard_bytes - gsz or next_tokens ≻ TOKEN_LIMIT) {
+            shards.append(current)
+            shard_bytes.append(current_bytes)
             current ← empty
             current_bytes ← 0
             current_tokens ← base_tokens
         }
 
-        let int added_sep ← when has_meta or current.length() ≻ 0 then 1 else 0
-        let int updated_tokens ← checked_add(current_tokens, checked_add(entry_tokens, added_sep))
+        let int gtok_add ← group_header_tokens(grp, has_meta, current.length() ≻ 0)
+        let int updated_tokens ← checked_add(current_tokens, gtok_add)
 
         require updated_tokens ≼ TOKEN_LIMIT throw variant BadBounds { message = "encoded header token count exceeds ceiling" }
 
-        current.append(spec)
-        current_bytes ← checked_add(current_bytes, sz)
+        for exclusive grp.length() let j {
+            current.append(grp[j])
+        }
+
+        current_bytes ← checked_add(current_bytes, gsz)
         current_tokens ← updated_tokens
     }
 
     if current.length() ≻ 0 {
-        groups.append(current)
-        group_bytes.append(current_bytes)
+        shards.append(current)
+        shard_bytes.append(current_bytes)
     }
 
-    let int total ← groups.length()
+    let int total ← shards.length()
     mut list<ShardPartition> out ← empty
 
     for exclusive total let idx {
         let string fname ← shard_filename(idx + 1, total, prefix)
-        out.append(ShardPartition { shard_index = idx, shard_name = fname, total_bytes = group_bytes[idx], tensors = groups[idx] })
+        out.append(ShardPartition { shard_index = idx, shard_name = fname, total_bytes = shard_bytes[idx], tensors = shards[idx] })
     }
 
     return out
