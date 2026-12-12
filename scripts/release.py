@@ -32,7 +32,7 @@ SCHEMA_VERSION = 1
 PACKAGE_NAME = "@faberlang/gradus"
 COMPONENT_NAME = "gradus"
 PACKAGE_ROLE = "library"
-DEFAULT_FABER_COMPAT = ">=1.35.0, <2.0.0"
+DEFAULT_FABER_COMPAT = ">=1.36.0, <2.0.0"
 
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
@@ -55,6 +55,18 @@ class ReleaseArtifacts:
     catalog_path: Path
     archive_sha256: str
     included_files: tuple[str, ...]
+
+
+def compiler_floor(constraint: str) -> str:
+    """Resolve the stable compiler release to check before publication."""
+    match = re.fullmatch(r">=([0-9]+[.][0-9]+[.][0-9]+)(?:, *<([0-9]+[.][0-9]+[.][0-9]+))?", constraint)
+    if not match:
+        raise ValueError("expected >=X.Y.Z with an optional , <X.Y.Z upper bound")
+    floor, ceiling = match.groups()
+    lower = parse_semver(floor)
+    if ceiling and lower >= parse_semver(ceiling):
+        raise ValueError("empty Faber compatibility interval")
+    return floor
 
 
 def normalize_version(raw: str) -> str:

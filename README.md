@@ -88,7 +88,7 @@ Admits GGUF and Safetensors into bounded typed capsules with 39 MLX and GGUF qua
 
 ### Versioned release (recommended)
 
-Install a verified `@faberlang/gradus` release directly with `faber` (`>=1.35.0, <2.0.0`):
+Install a verified `@faberlang/gradus` release directly with `faber` (`>=1.36.0, <2.0.0`):
 
 ```bash
 faber library install @faberlang/gradus

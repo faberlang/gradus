@@ -67,6 +67,14 @@ def _init_sample_repo(root: Path, version: str = "1.0.0") -> str:
 
 
 class ReleasePackagingTests(unittest.TestCase):
+    def test_compiler_floor(self) -> None:
+        self.assertEqual(release.compiler_floor(release.DEFAULT_FABER_COMPAT), "1.36.0")
+        self.assertEqual(release.compiler_floor(">=1.37.0"), "1.37.0")
+        self.assertEqual(release.compiler_floor(">=1.38.0,<2.0.0"), "1.38.0")
+        for bad in (">=1.36", ">=2.0.0, <2.0.0", ">=1.36.0\nEXTRA=value", ">=1.36.0, <1.0.0"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release.compiler_floor(bad)
+
     def test_deterministic_tar_gz_and_strict_file_filtering(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gradus-release-test-") as tmp:
             tmp_path = Path(tmp)
