@@ -19,7 +19,7 @@ locale = "en"
 #      `td.TensorDirectory` or `gguf_manifest.GgufManifest` +
 #      `td.TensorDirectory`, validating every required F32 tensor shape.
 #   2. Build `model_schedule.ExecutionSchedule` (`LinearSegment`) and
-#      allocate `sess_mod.SessionState<C, size 1, KVD>` + `dt.Workspace`.
+#      allocate `sess_mod.SessionState<C, size 1, KVD>` + `DenseWorkspace`.
 #   3. Pass the workspace by mutable reference across tokens. Each layer
 #      reads and then replaces ws.hidden after computing the residual.
 #      Prefill writes KV for every token and projects only the last token.
@@ -395,19 +395,35 @@ fn make_workspace<size D, size QD, size KVD, size F, size H, size C, size P>(Den
     mut tensor<f32, [F]> up ← tf32[F] {}
     mut tensor<f32, [F]> act ← tf32[F] {}
 
-    let tensor<f32, [H]> ws_heads ← tf32[H] {}
-    let tensor<f32, [D]> ws_hidden ← tf32[D] {}
-    let tensor<i32, [1]> ws_ids ← tensor<i32, [1]> {}
-    mut dt.Workspace<size D, size QD, size KVD, size F, size H, size C, size P> ws ← dt.Workspace<size D, size QD, size KVD, size F, size H, size C, size P> { hdom = ws_heads, hidden = ws_hidden, ids = ws_ids, hcdom = hcdom, cpdom = cpdom, qdom = qdom, xn = xn, q = q, qr = qr, k = k, kr = kr, v = v, sc = sc, pr = pr, cp = cp, ctx = ctx, h1 = h1, gate = gate, up = up, act = act }
+    mut dt.Workspace<size D, size QD, size KVD, size F, size H, size C, size P> ws ← dt.Workspace<size D, size QD, size KVD, size F, size H, size C, size P> { hcdom = hcdom, cpdom = cpdom, qdom = qdom, xn = xn, q = q, qr = qr, k = k, kr = kr, v = v, sc = sc, pr = pr, cp = cp, ctx = ctx, h1 = h1, gate = gate, up = up, act = act }
     dt.prime_workspace<size D, size QD, size KVD, size F, size H, size C, size P>(ws, mut sink)
     return ws
+}
+
+# Dense generation owns the hidden stream and token ID in addition to
+# the shared layer scratch. Construct once per session, outside the token loop.
+@ public
+class DenseWorkspace<size D, size QD, size KVD, size F, size H, size C, size P> {
+    mut dt.Workspace<size D, size QD, size KVD, size F, size H, size C, size P> layer
+    let tensor<f32, [H]> hdom
+    mut tensor<f32, [D]> hidden
+    mut tensor<i32, [1]> ids
+}
+
+@ public
+fn make_dense_workspace<size D, size QD, size KVD, size F, size H, size C, size P>(DenseModelSpec spec, mut tensor<f32, [1]> sink) → DenseWorkspace<size D, size QD, size KVD, size F, size H, size C, size P> ⇥ DenseDecodeError {
+    let _ layer ← make_workspace<size D, size QD, size KVD, size F, size H, size C, size P>(spec, mut sink)
+    let tensor<f32, [H]> hdom ← tf32[H] {}
+    let tensor<f32, [D]> hidden ← tf32[D] {}
+    let tensor<i32, [1]> ids ← tensor<i32, [1]> {}
+    return DenseWorkspace<size D, size QD, size KVD, size F, size H, size C, size P> { layer = layer, hdom = hdom, hidden = hidden, ids = ids }
 }
 
 # Forward one token across all layers using precomputed RoPE tables,
 # DenseLayerBank weights, and SessionState FullKvArena. With compute_logits
 # disabled the final hidden state stays in ws.hidden and logits is untouched.
 @ public
-fn forward_token_logits<size V, size D, size QD, size KVD, size F, size H, size C, size W, size P, size Span>(DenseModelSpec spec, DenseHeadWeights<size V, size D> head, DenseLayerBank<size D, size QD, size KVD, size F> bank, mut sess_mod.SessionState<size C, size W, size KVD> session, mut dt.Workspace<size D, size QD, size KVD, size F, size H, size C, size P> ws, mut tensor<f32, [Span]> rtcos, mut tensor<f32, [Span]> rtsin, int token_id, int pos, mut tensor<f32, [V]> logits, bool compute_logits coalesce true) → void ⇥ DenseDecodeError {
+fn forward_token_logits<size V, size D, size QD, size KVD, size F, size H, size C, size W, size P, size Span>(DenseModelSpec spec, DenseHeadWeights<size V, size D> head, DenseLayerBank<size D, size QD, size KVD, size F> bank, mut sess_mod.SessionState<size C, size W, size KVD> session, mut DenseWorkspace<size D, size QD, size KVD, size F, size H, size C, size P> ws, mut tensor<f32, [Span]> rtcos, mut tensor<f32, [Span]> rtsin, int token_id, int pos, mut tensor<f32, [V]> logits, bool compute_logits coalesce true) → void ⇥ DenseDecodeError {
     let int n ← spec.num_layers
     require bank.anorms.length() ≡ n and bank.wqs.length() ≡ n and bank.wks.length() ≡ n and bank.wvs.length() ≡ n and bank.wos.length() ≡ n and bank.fnorms.length() ≡ n and bank.wgs.length() ≡ n and bank.wus.length() ≡ n and bank.wds.length() ≡ n throw variant BadShape { message = "layer weight bank length mismatch" }
     if spec.has_qkv_bias {
@@ -440,71 +456,71 @@ fn forward_token_logits<size V, size D, size QD, size KVD, size F, size H, size 
         let tensor<f32, [F, D]> wu ← bank.wus[l]
         let tensor<f32, [D, F]> wd ← bank.wds[l]
         do device {
-            ds.rmsnorm(ws.hidden, anorm, mut ws.xn, eps)
+            ds.rmsnorm(ws.hidden, anorm, mut ws.layer.xn, eps)
         }
-        dt.project_qkv(wq, wk, wv, mut ws)
+        dt.project_qkv(wq, wk, wv, mut ws.layer)
         if spec.has_qkv_bias {
             let tensor<f32, [QD]> bq ← bank.bqs[l]
             let tensor<f32, [KVD]> bk ← bank.bks[l]
             let tensor<f32, [KVD]> bv ← bank.bvs[l]
             do device {
-                ds.add_bias(bq, mut ws.q)
-                ds.add_bias(bk, mut ws.k)
-                ds.add_bias(bv, mut ws.v)
+                ds.add_bias(bq, mut ws.layer.q)
+                ds.add_bias(bk, mut ws.layer.k)
+                ds.add_bias(bv, mut ws.layer.v)
             }
         }
 
         match lp.prope {
             case dt.RopeKind.None {
-                sess_mod.write_kv(mut session, l, ws.k, ws.v, tpos)
-                sess_mod.score_full(session.full_kv, l, ws.hcdom, ws.q, mut ws.sc, tpos, group, dh, scale)
+                sess_mod.write_kv(mut session, l, ws.layer.k, ws.layer.v, tpos)
+                sess_mod.score_full(session.full_kv, l, ws.layer.hcdom, ws.layer.q, mut ws.layer.sc, tpos, group, dh, scale)
             }
             case dt.RopeKind.Half {
                 do device {
-                    ds.rope_half_table(ws.q, rtcos, rtsin, mut ws.qr)
-                    ds.rope_half_table(ws.k, rtcos, rtsin, mut ws.kr)
+                    ds.rope_half_table(ws.layer.q, rtcos, rtsin, mut ws.layer.qr)
+                    ds.rope_half_table(ws.layer.k, rtcos, rtsin, mut ws.layer.kr)
                 }
-                sess_mod.write_kv(mut session, l, ws.kr, ws.v, tpos)
-                sess_mod.score_full(session.full_kv, l, ws.hcdom, ws.qr, mut ws.sc, tpos, group, dh, scale)
+                sess_mod.write_kv(mut session, l, ws.layer.kr, ws.layer.v, tpos)
+                sess_mod.score_full(session.full_kv, l, ws.layer.hcdom, ws.layer.qr, mut ws.layer.sc, tpos, group, dh, scale)
             }
             case dt.RopeKind.Pairs {
                 do device {
-                    ds.rope_pairs_table(ws.q, rtcos, rtsin, mut ws.qr)
-                    ds.rope_pairs_table(ws.k, rtcos, rtsin, mut ws.kr)
+                    ds.rope_pairs_table(ws.layer.q, rtcos, rtsin, mut ws.layer.qr)
+                    ds.rope_pairs_table(ws.layer.k, rtcos, rtsin, mut ws.layer.kr)
                 }
-                sess_mod.write_kv(mut session, l, ws.kr, ws.v, tpos)
-                sess_mod.score_full(session.full_kv, l, ws.hcdom, ws.qr, mut ws.sc, tpos, group, dh, scale)
+                sess_mod.write_kv(mut session, l, ws.layer.kr, ws.layer.v, tpos)
+                sess_mod.score_full(session.full_kv, l, ws.layer.hcdom, ws.layer.qr, mut ws.layer.sc, tpos, group, dh, scale)
             }
         }
 
-        sess_mod.softmax_full_prefix(ws.hdom, ws.sc, mut ws.pr, tpos + 1)
-        sess_mod.context_full(session.full_kv, l, ws.qdom, ws.pr, mut ws.ctx, tpos, group, dh)
+        sess_mod.softmax_full_prefix(ws.hdom, ws.layer.sc, mut ws.layer.pr, tpos + 1)
+        sess_mod.context_full(session.full_kv, l, ws.layer.qdom, ws.layer.pr, mut ws.layer.ctx, tpos, group, dh)
 
         do device {
-            ds.gemv(wo, ws.ctx, mut ws.xn)
-            ds.residual_add(ws.hidden, ws.xn, mut ws.h1)
-            ds.rmsnorm(ws.h1, fnorm, mut ws.xn, eps)
+            ds.gemv(wo, ws.layer.ctx, mut ws.layer.xn)
+            ds.residual_add(ws.hidden, ws.layer.xn, mut ws.layer.h1)
+            ds.rmsnorm(ws.layer.h1, fnorm, mut ws.layer.xn, eps)
         }
-        dt.project_gate_up(wg, wu, mut ws)
+        dt.project_gate_up(wg, wu, mut ws.layer)
         do device {
-            ds.swiglu(ws.gate, ws.up, mut ws.act)
-            ds.gemv(wd, ws.act, mut ws.xn)
-            ds.residual_add(ws.h1, ws.xn, mut ws.hidden)
+            ds.swiglu(ws.layer.gate, ws.layer.up, mut ws.layer.act)
+            ds.gemv(wd, ws.layer.act, mut ws.layer.xn)
+            ds.residual_add(ws.layer.h1, ws.layer.xn, mut ws.hidden)
         }
     }
 
     if ¬ compute_logits then return
     if head.tied_lm_head {
-        dt.head_wide<size V, size D>(ws.hidden, head.onorm, head.embed, mut ws.xn, mut logits, lp.peps)
+        dt.head_wide<size V, size D>(ws.hidden, head.onorm, head.embed, mut ws.layer.xn, mut logits, lp.peps)
     }
     else {
-        dt.head_wide<size V, size D>(ws.hidden, head.onorm, head.lm_head, mut ws.xn, mut logits, lp.peps)
+        dt.head_wide<size V, size D>(ws.hidden, head.onorm, head.lm_head, mut ws.layer.xn, mut logits, lp.peps)
     }
 }
 
 # Run one token step and return greedy next token id on device via argmax_token.
 @ public
-fn step_token<size V, size D, size QD, size KVD, size F, size H, size C, size W, size P, size Span>(DenseModelSpec spec, DenseHeadWeights<size V, size D> head, DenseLayerBank<size D, size QD, size KVD, size F> bank, mut sess_mod.SessionState<size C, size W, size KVD> session, mut dt.Workspace<size D, size QD, size KVD, size F, size H, size C, size P> ws, mut tensor<f32, [Span]> rtcos, mut tensor<f32, [Span]> rtsin, int token_id, int pos, mut tensor<f32, [V]> logits) → int ⇥ DenseDecodeError {
+fn step_token<size V, size D, size QD, size KVD, size F, size H, size C, size W, size P, size Span>(DenseModelSpec spec, DenseHeadWeights<size V, size D> head, DenseLayerBank<size D, size QD, size KVD, size F> bank, mut sess_mod.SessionState<size C, size W, size KVD> session, mut DenseWorkspace<size D, size QD, size KVD, size F, size H, size C, size P> ws, mut tensor<f32, [Span]> rtcos, mut tensor<f32, [Span]> rtsin, int token_id, int pos, mut tensor<f32, [V]> logits) → int ⇥ DenseDecodeError {
     forward_token_logits<size V, size D, size QD, size KVD, size F, size H, size C, size W, size P, size Span>(spec, head, bank, mut session, mut ws, mut rtcos, mut rtsin, token_id, pos, mut logits)
     ds.argmax_token(logits, mut ws.ids)
     return ws.ids[0] ↦ int
@@ -512,7 +528,7 @@ fn step_token<size V, size D, size QD, size KVD, size F, size H, size C, size W,
 
 # Prefill prompt tokens sequentially and generate `max_new_tokens` greedy tokens.
 @ public
-fn generate_greedy<size V, size D, size QD, size KVD, size F, size H, size C, size W, size P, size Span>(DenseModelSpec spec, DenseHeadWeights<size V, size D> head, DenseLayerBank<size D, size QD, size KVD, size F> bank, mut sess_mod.SessionState<size C, size W, size KVD> session, mut dt.Workspace<size D, size QD, size KVD, size F, size H, size C, size P> ws, mut tensor<f32, [Span]> rtcos, mut tensor<f32, [Span]> rtsin, list<int> prompt_ids, int max_new_tokens) → list<int> ⇥ DenseDecodeError {
+fn generate_greedy<size V, size D, size QD, size KVD, size F, size H, size C, size W, size P, size Span>(DenseModelSpec spec, DenseHeadWeights<size V, size D> head, DenseLayerBank<size D, size QD, size KVD, size F> bank, mut sess_mod.SessionState<size C, size W, size KVD> session, mut DenseWorkspace<size D, size QD, size KVD, size F, size H, size C, size P> ws, mut tensor<f32, [Span]> rtcos, mut tensor<f32, [Span]> rtsin, list<int> prompt_ids, int max_new_tokens) → list<int> ⇥ DenseDecodeError {
     require prompt_ids.length() ≻ 0 throw variant BadPosition { message = "prompt must be non-empty" }
     require max_new_tokens ≽ 0 throw variant BadPosition { message = "max_new_tokens must be non-negative" }
     require prompt_ids.length() + max_new_tokens ≼ C ↦ int throw variant BadPosition { message = "prompt plus generation exceeds cache capacity" }
