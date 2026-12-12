@@ -86,10 +86,21 @@ kernel f32_to_half_bits_local(f32 v, i32 scale_mode) → u32 {
     return (((v ↦ f16) ↦ b16) ↦ u16) ↦ u32
 }
 
+# Geometry assertions in the callers guarantee one of these widths.
+# Derive it from static extents so device specialization drops unused paths.
+kernel affine_group_width(i32 columns, i32 groups) → i32 {
+    if columns ≡ groups * 32 then return 32
+    if columns ≡ groups * 64 then return 64
+
+    return 128
+}
+
 @ public
 kernel quantize_group_affine_params<size Out, size In, size Groups>(tensor<f32, [Out, In]> w, mut tensor<f32, [Out, Groups]> scales, mut tensor<f32, [Out, Groups]> biases, i32 bits, i32 group_size, i32 scale_mode) → void {
     assert Out ∈ 1 … 2097152 and In ∈ 32 … 131072 and Groups ∈ 1 … 4096 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and (group_size ≡ 32 or group_size ≡ 64 or group_size ≡ 128) panic "quantize_group_affine_params: bounds"
     assert In ↦ i32 ≡ (Groups ↦ i32) * group_size panic "quantize_group_affine_params: invalid geometry"
+
+    let i32 group_width ← affine_group_width((In ↦ i32), (Groups ↦ i32))
 
     for from scales at [r, g] thread lane {
         mut f32 q_max_f ← 255.0 ∷ f32
@@ -101,11 +112,11 @@ kernel quantize_group_affine_params<size Out, size In, size Groups>(tensor<f32, 
             q_max_f ← 63.0 ∷ f32
         }
 
-        let i32 col0 ← (g ↦ i32) * group_size
+        let i32 col0 ← (g ↦ i32) * group_width
         mut f32 w_min ← w[[r, col0]]
         mut f32 w_max ← w_min
 
-        if group_size ≡ 32 {
+        if group_width ≡ 32 {
             for exclusive 32 let k ↦ i32 {
                 let f32 v ← w[[r, col0 + k]]
 
@@ -113,7 +124,7 @@ kernel quantize_group_affine_params<size Out, size In, size Groups>(tensor<f32, 
                 if v ≻ w_max then w_max ← v
             }
         }
-        elif group_size ≡ 64 {
+        elif group_width ≡ 64 {
             for exclusive 64 let k ↦ i32 {
                 let f32 v ← w[[r, col0 + k]]
 
@@ -310,6 +321,26 @@ kernel row_absmax<size Out, size In>(tensor<f32, [Out, In]> w, mut tensor<f32, [
     }
 }
 
+# Adjacent lanes read adjacent columns. Finish with row_absmax on the 32 partials.
+@ public
+kernel row_absmax_parts<size Out, size In>(tensor<f32, [Out, In]> w, mut tensor<f32, [Out, 32]> row_amax) → void {
+    assert Out ∈ 1 … 2097152 and In % 32 ≡ 0 and In ∈ 32 … 131072 panic "row_absmax_parts: invalid geometry"
+
+    for from row_amax at [r, part] thread lane {
+        mut f32 amax ← 0.0 ∷ f32
+
+        for exclusive (In / 32) let block ↦ i32 {
+            let i32 c ← block * 32 + (part ↦ i32)
+            let f32 v ← w[[r, c]]
+            let f32 a ← when v ≺ 0.0 ∷ f32 then -v else v
+
+            if a ≻ amax then amax ← a
+        }
+
+        row_amax[[r, part]] ← amax
+    }
+}
+
 # Per-row absolute maximum directly on packed BF16/F16 u32 words (2 halves per u32).
 @ public
 kernel row_absmax_half_u32<size Out, size HalfIn>(tensor<u32, [Out, HalfIn]> w_half, mut tensor<f32, [Out]> row_amax, i32 src_kind) → void {
@@ -333,6 +364,30 @@ kernel row_absmax_half_u32<size Out, size HalfIn>(tensor<u32, [Out, HalfIn]> w_h
     }
 }
 
+# Adjacent lanes read adjacent columns. Finish with row_absmax on the 32 partials.
+@ public
+kernel row_absmax_half_u32_parts<size Out, size HalfIn>(tensor<u32, [Out, HalfIn]> w_half, mut tensor<f32, [Out, 32]> row_amax, i32 src_kind) → void {
+    assert Out ∈ 1 … 2097152 and HalfIn % 32 ≡ 0 and HalfIn ∈ 32 … 65536 and (src_kind ≡ SRC_KIND_BF16 or src_kind ≡ SRC_KIND_F16) panic "row_absmax_half_u32_parts: bounds"
+
+    for from row_amax at [r, part] thread lane {
+        mut f32 amax ← 0.0 ∷ f32
+
+        for exclusive (HalfIn / 32) let block ↦ i32 {
+            let i32 hc ← block * 32 + (part ↦ i32)
+            let u32 word ← w_half[[r, hc]]
+            let f32 v0 ← half_lo_to_f32_local(word, src_kind)
+            let f32 v1 ← half_hi_to_f32_local(word, src_kind)
+            let f32 a0 ← when v0 ≺ 0.0 ∷ f32 then -v0 else v0
+            let f32 a1 ← when v1 ≺ 0.0 ∷ f32 then -v1 else v1
+
+            if a0 ≻ amax then amax ← a0
+            if a1 ≻ amax then amax ← a1
+        }
+
+        row_amax[[r, part]] ← amax
+    }
+}
+
 # Fused GroupAffine parameter estimation directly from packed BF16/F16 u32 weights
 # into packed BF16/F16 u32 scales & biases (2 groups per u32 word).
 @ public
@@ -348,6 +403,8 @@ kernel quantize_group_affine_params_half_packed<size Out, size HalfIn, size Half
     assert Out ∈ 1 … 2097152 and HalfIn ∈ 32 … 65536 and HalfGroups ∈ 1 … 2048 and (src_kind ≡ SRC_KIND_BF16 or src_kind ≡ SRC_KIND_F16) and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and (group_size ≡ 32 or group_size ≡ 64 or group_size ≡ 128) and (scale_mode ≡ SCALE_MODE_BF16 or scale_mode ≡ SCALE_MODE_F16) panic "quantize_group_affine_params_half_packed: bounds"
     assert (HalfIn ↦ i32) ≡ (HalfGroups ↦ i32) * group_size panic "quantize_group_affine_params_half_packed: invalid geometry"
 
+    let i32 group_width ← affine_group_width(((HalfIn ↦ i32) * 2), ((HalfGroups ↦ i32) * 2))
+
     for from scales_half at [r, hg] thread lane {
         mut f32 q_max_f ← 255.0 ∷ f32
 
@@ -358,7 +415,7 @@ kernel quantize_group_affine_params_half_packed<size Out, size HalfIn, size Half
             q_max_f ← 63.0 ∷ f32
         }
 
-        let i32 half_group ← half_of_group(group_size)
+        let i32 half_group ← half_of_group(group_width)
         let i32 g0 ← (hg ↦ i32) * 2
         mut u32 s_lo ← 0 ∷ u32
         mut u32 s_hi ← 0 ∷ u32
@@ -371,7 +428,7 @@ kernel quantize_group_affine_params_half_packed<size Out, size HalfIn, size Half
             mut f32 w_min ← half_lo_to_f32_local(first_w, src_kind)
             mut f32 w_max ← w_min
 
-            if group_size ≡ 32 {
+            if group_width ≡ 32 {
                 for exclusive 16 let k ↦ i32 {
                     let u32 word ← w_half[[r, h0 + k]]
                     let f32 v0 ← half_lo_to_f32_local(word, src_kind)
@@ -383,7 +440,7 @@ kernel quantize_group_affine_params_half_packed<size Out, size HalfIn, size Half
                     if v1 ≻ w_max then w_max ← v1
                 }
             }
-            elif group_size ≡ 64 {
+            elif group_width ≡ 64 {
                 for exclusive 32 let k ↦ i32 {
                     let u32 word ← w_half[[r, h0 + k]]
                     let f32 v0 ← half_lo_to_f32_local(word, src_kind)
@@ -444,6 +501,8 @@ kernel quantize_group_affine_params_f32_packed<size Out, size In, size HalfGroup
     assert Out ∈ 1 … 2097152 and In ∈ 64 … 131072 and HalfGroups ∈ 1 … 2048 and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and (group_size ≡ 32 or group_size ≡ 64 or group_size ≡ 128) and (scale_mode ≡ SCALE_MODE_BF16 or scale_mode ≡ SCALE_MODE_F16) panic "quantize_group_affine_params_f32_packed: bounds"
     assert (In ↦ i32) ≡ (HalfGroups ↦ i32) * 2 * group_size panic "quantize_group_affine_params_f32_packed: invalid geometry"
 
+    let i32 group_width ← affine_group_width((In ↦ i32), ((HalfGroups ↦ i32) * 2))
+
     for from scales_half at [r, hg] thread lane {
         mut f32 q_max_f ← 255.0 ∷ f32
 
@@ -461,11 +520,11 @@ kernel quantize_group_affine_params_f32_packed<size Out, size In, size HalfGroup
         mut u32 b_hi ← 0 ∷ u32
 
         for exclusive 2 let sub ↦ i32 {
-            let i32 c0 ← (g0 + sub) * group_size
+            let i32 c0 ← (g0 + sub) * group_width
             mut f32 w_min ← w[[r, c0]]
             mut f32 w_max ← w_min
 
-            if group_size ≡ 32 {
+            if group_width ≡ 32 {
                 for exclusive 32 let k ↦ i32 {
                     let f32 v ← w[[r, c0 + k]]
 
@@ -473,7 +532,7 @@ kernel quantize_group_affine_params_f32_packed<size Out, size In, size HalfGroup
                     if v ≻ w_max then w_max ← v
                 }
             }
-            elif group_size ≡ 64 {
+            elif group_width ≡ 64 {
                 for exclusive 64 let k ↦ i32 {
                     let f32 v ← w[[r, c0 + k]]
 
@@ -527,6 +586,8 @@ kernel quantize_group_affine_params_half_f32<size Out, size HalfIn, size Groups>
     assert Out ∈ 1 … 2097152 and HalfIn ∈ 16 … 65536 and Groups ∈ 1 … 4096 and (src_kind ≡ SRC_KIND_BF16 or src_kind ≡ SRC_KIND_F16) and (bits ≡ 4 or bits ≡ 6 or bits ≡ 8) and (group_size ≡ 32 or group_size ≡ 64 or group_size ≡ 128) panic "quantize_group_affine_params_half_f32: bounds"
     assert (HalfIn ↦ i32) * 2 ≡ (Groups ↦ i32) * group_size panic "quantize_group_affine_params_half_f32: invalid geometry"
 
+    let i32 group_width ← affine_group_width(((HalfIn ↦ i32) * 2), (Groups ↦ i32))
+
     for from scales at [r, g] thread lane {
         mut f32 q_max_f ← 255.0 ∷ f32
 
@@ -537,13 +598,13 @@ kernel quantize_group_affine_params_half_f32<size Out, size HalfIn, size Groups>
             q_max_f ← 63.0 ∷ f32
         }
 
-        let i32 half_group ← half_of_group(group_size)
+        let i32 half_group ← half_of_group(group_width)
         let i32 h0 ← (g ↦ i32) * half_group
         let u32 first_w ← w_half[[r, h0]]
         mut f32 w_min ← half_lo_to_f32_local(first_w, src_kind)
         mut f32 w_max ← w_min
 
-        if group_size ≡ 32 {
+        if group_width ≡ 32 {
             for exclusive 16 let k ↦ i32 {
                 let u32 word ← w_half[[r, h0 + k]]
                 let f32 v0 ← half_lo_to_f32_local(word, src_kind)
@@ -555,7 +616,7 @@ kernel quantize_group_affine_params_half_f32<size Out, size HalfIn, size Groups>
                 if v1 ≻ w_max then w_max ← v1
             }
         }
-        elif group_size ≡ 64 {
+        elif group_width ≡ 64 {
             for exclusive 32 let k ↦ i32 {
                 let u32 word ← w_half[[r, h0 + k]]
                 let f32 v0 ← half_lo_to_f32_local(word, src_kind)
