@@ -20,12 +20,11 @@ locale = "en"
 #   3. Build dense ExecutionSchedule (LinearSegment) and allocate SessionState
 #      (FullKvArena) from ModelConfig.num_hidden_layers and KV extents.
 #   4. Execute B=1 decode steps over record-typed QuantizedLayerWeights,
-#      SessionState, decode_token.LayerParams, and
-#      SliceAWorkspace using linear_weight.dispatch_group_affine_u32
+#      decode_token.SlotView, decode_token.LayerParams, and
+#      decode_token.Workspace using linear_weight.dispatch_group_affine_u32
 #      and gather_group_affine_u32 directly on device (CPU and Metal).
 
 import from "gradus:cache/session" let sess_mod
-import from "gradus:decode_hybrid_kernels" let dhk
 import from "gradus:decode_stages" let stages
 import from "gradus:decode_step" let ds
 import from "gradus:decode_token" let dt
@@ -327,15 +326,7 @@ class QuantizedLayerBankF16<size D, size QD, size KVD, size F, size PD, size GD,
 }
 
 @ public
-class SliceAWorkspace<size D, size QD, size KVD, size F, size H, size C, size W> {
-    let tensor<f32, [H]> hdom
-    let tensor<f32, [QD]> qdom
-    let tensor<f32, [H, C]> dom_c
-    let tensor<f32, [H, W]> dom_w
-    mut tensor<f32, [H, C]> sc_c
-    mut tensor<f32, [H, C]> pr_c
-    mut tensor<f32, [H, W]> sc_w
-    mut tensor<f32, [H, W]> pr_w
+class SliceAWorkspace<size D, size QD, size KVD, size F, size H> {
     mut tensor<f32, [D]> xn
     mut tensor<f32, [QD]> q
     mut tensor<f32, [QD]> qr
@@ -349,205 +340,182 @@ class SliceAWorkspace<size D, size QD, size KVD, size F, size H, size C, size W>
     mut tensor<f32, [F]> act
 }
 
-# Allocate once for a session and reuse across tokens and layer projections.
-@ public
-fn make_workspace<size D, size QD, size KVD, size F, size H, size C, size W>() → SliceAWorkspace<size D, size QD, size KVD, size F, size H, size C, size W> {
-    let tensor<f32, [H]> hdom ← tf32[H] {}
-    let tensor<f32, [QD]> qdom ← tf32[QD] {}
-    let tensor<f32, [H, C]> dom_c ← tf32[H, C] {}
-    let tensor<f32, [H, W]> dom_w ← tf32[H, W] {}
-    let tensor<f32, [H, C]> sc_c ← tf32[H, C] {}
-    let tensor<f32, [H, C]> pr_c ← tf32[H, C] {}
-    let tensor<f32, [H, W]> sc_w ← tf32[H, W] {}
-    let tensor<f32, [H, W]> pr_w ← tf32[H, W] {}
-    let tensor<f32, [D]> xn ← tf32[D] {}
-    let tensor<f32, [QD]> q ← tf32[QD] {}
-    let tensor<f32, [QD]> qr ← tf32[QD] {}
-    let tensor<f32, [KVD]> k ← tf32[KVD] {}
-    let tensor<f32, [KVD]> kr ← tf32[KVD] {}
-    let tensor<f32, [KVD]> v ← tf32[KVD] {}
-    let tensor<f32, [QD]> ctx ← tf32[QD] {}
-    let tensor<f32, [D]> h1 ← tf32[D] {}
-    let tensor<f32, [F]> gate ← tf32[F] {}
-    let tensor<f32, [F]> up ← tf32[F] {}
-    let tensor<f32, [F]> act ← tf32[F] {}
-    return SliceAWorkspace<size D, size QD, size KVD, size F, size H, size C, size W> {
-        hdom = hdom, qdom = qdom, dom_c = dom_c, dom_w = dom_w,
-        sc_c = sc_c, pr_c = pr_c, sc_w = sc_w, pr_w = pr_w,
-        xn = xn, q = q, qr = qr, k = k,
-        kr = kr, v = v, ctx = ctx, h1 = h1,
-        gate = gate, up = up, act = act
-    }
-}
-
-fn attend_slice<size D, size QD, size KVD, size F, size H, size C, size W>(
-    mut SliceAWorkspace<D, QD, KVD, F, H, C, W> ws,
-    mut sess_mod.SessionState<C, W, KVD> session, int slot_id, i32 pos, dt.LayerParams lp,
-    tensor<f32, [QD]> ∪ none bq, tensor<f32, [KVD]> ∪ none bk, tensor<f32, [KVD]> ∪ none bv) → void ⇥ sess_mod.SessionError {
+fn apply_qkv_biases<size QD, size KVD>(mut tensor<f32, [QD]> q_buf, mut tensor<f32, [KVD]> k_buf, mut tensor<f32, [KVD]> v_buf, tensor<f32, [QD]> ∪ none bq, tensor<f32, [KVD]> ∪ none bk, tensor<f32, [KVD]> ∪ none bv) → void {
     if bq ⊭ none or bk ⊭ none or bv ⊭ none {
         do device {
             if bq ⊭ none {
                 let tensor<f32, [QD]> bq_val ← bq
-                ds.add_bias(bq_val, mut ws.q)
+                ds.add_bias(bq_val, mut q_buf)
             }
             if bk ⊭ none {
                 let tensor<f32, [KVD]> bk_val ← bk
-                ds.add_bias(bk_val, mut ws.k)
+                ds.add_bias(bk_val, mut k_buf)
             }
             if bv ⊭ none {
                 let tensor<f32, [KVD]> bv_val ← bv
-                ds.add_bias(bv_val, mut ws.v)
+                ds.add_bias(bv_val, mut v_buf)
             }
-        }
-    }
-
-    do device {
-        match lp.prope {
-            case dt.RopeKind.Half {
-                ds.rope_half(ws.q, mut ws.qr, pos, lp.pspan, lp.plntheta)
-                ds.rope_half(ws.k, mut ws.kr, pos, lp.pspan, lp.plntheta)
-            }
-            case dt.RopeKind.Pairs {
-                ds.rope_pairs(ws.q, mut ws.qr, pos, lp.pspan, lp.plntheta)
-                ds.rope_pairs(ws.k, mut ws.kr, pos, lp.pspan, lp.plntheta)
-            }
-            case dt.RopeKind.None {
-                dhk.copy_slice<size QD, size QD>(ws.q, mut ws.qr, 0)
-                dhk.copy_slice<size KVD, size KVD>(ws.k, mut ws.kr, 0)
-            }
-        }
-    }
-    sess_mod.write_kv(mut session, slot_id, ws.kr, ws.v, pos)
-    let model_schedule.ArenaKind kind ← sess_mod.slot_kind(session, slot_id)
-    match kind {
-        case model_schedule.ArenaKind.FullKv {
-            sess_mod.score_full(session.full_kv, slot_id, ws.dom_c, ws.qr, mut ws.sc_c, pos, lp.pgroup, lp.pdh, lp.pscale)
-            sess_mod.softmax_full_prefix(ws.hdom, ws.sc_c, mut ws.pr_c, pos + 1)
-            sess_mod.context_full(session.full_kv, slot_id, ws.qdom, ws.pr_c, mut ws.ctx, pos, lp.pgroup, lp.pdh)
-        }
-        case model_schedule.ArenaKind.RingKv let window {
-            let i32 win ← window ↦ i32 ⊥ 1
-            let i32 valid ← when pos ≽ win then win else pos + 1
-            sess_mod.score_ring(session.ring_kv, slot_id, ws.dom_w, ws.qr, mut ws.sc_w, pos, lp.pgroup, lp.pdh, lp.pscale)
-            sess_mod.softmax_ring_prefix(ws.hdom, ws.sc_w, mut ws.pr_w, valid)
-            sess_mod.context_ring(session.ring_kv, slot_id, ws.qdom, ws.pr_w, mut ws.ctx, pos, lp.pgroup, lp.pdh)
-        }
-        case _ {
-            throw variant sess_mod.SessionError.SlotArenaMismatch { message = "Slice A requires a KV slot" }
         }
     }
 }
 
 @ public
-fn layer_wide_group_affine_u32<size D, size QD, size KVD, size F, size PD, size GD, size PQD, size GQD, size PF, size GF, size H, size C, size W>(tensor<f32, [D]> hin, mut tensor<f32, [D]> hout, QuantizedLayerWeights<D, QD, KVD, F, PD, GD, PQD, GQD, PF, GF> qlw, mut sess_mod.SessionState<C, W, KVD> session, int slot_id, i32 tpos, dt.LayerParams lp, mut SliceAWorkspace<D, QD, KVD, F, H, C, W> ws) → void ⇥ SliceAError {
-    stages.norm_rmsnorm<size D>(hin, qlw.anorm, mut ws.xn, lp.peps)
+fn layer_wide_group_affine_u32<size D, size QD, size KVD, size F, size PD, size GD, size PQD, size GQD, size PF, size GF, size H, size C, size W>(tensor<f32, [D]> hin, mut tensor<f32, [D]> hout, QuantizedLayerWeights<D, QD, KVD, F, PD, GD, PQD, GQD, PF, GF> qlw, mut sess_mod.SessionState<C, W, KVD> session, int slot_id, i32 tpos, dt.LayerParams lp, mut SliceAWorkspace<D, QD, KVD, F, H> ws) → void ⇥ SliceAError {
+    mut tensor<f32, [D]> xn ← tf32[D] {}
+    mut tensor<f32, [QD]> q ← tf32[QD] {}
+    mut tensor<f32, [KVD]> k ← tf32[KVD] {}
+    mut tensor<f32, [KVD]> v ← tf32[KVD] {}
+    mut tensor<f32, [QD]> qr_buf ← tf32[QD] {}
+    mut tensor<f32, [KVD]> kr_buf ← tf32[KVD] {}
+    mut tensor<f32, [QD]> ctx_buf ← tf32[QD] {}
+    mut tensor<f32, [D]> h1 ← tf32[D] {}
+    mut tensor<f32, [F]> gate ← tf32[F] {}
+    mut tensor<f32, [F]> up ← tf32[F] {}
+    mut tensor<f32, [F]> act ← tf32[F] {}
+    let tensor<f32, [H]> no_sink ← tf32[H] {}
+
+    stages.norm_rmsnorm<size D>(hin, qlw.anorm, mut xn, lp.peps)
 
     do {
-        stages.linear_project_q8<size QD, size PD, size GD, size D>(qlw.wq_desc, qlw.wq_w, qlw.wq_s, qlw.wq_b, ws.xn, mut ws.q)
-        stages.linear_project_q8<size KVD, size PD, size GD, size D>(qlw.wk_desc, qlw.wk_w, qlw.wk_s, qlw.wk_b, ws.xn, mut ws.k)
-        stages.linear_project_q8<size KVD, size PD, size GD, size D>(qlw.wv_desc, qlw.wv_w, qlw.wv_s, qlw.wv_b, ws.xn, mut ws.v)
+        stages.linear_project_q8<size QD, size PD, size GD, size D>(qlw.wq_desc, qlw.wq_w, qlw.wq_s, qlw.wq_b, xn, mut q)
+        stages.linear_project_q8<size KVD, size PD, size GD, size D>(qlw.wk_desc, qlw.wk_w, qlw.wk_s, qlw.wk_b, xn, mut k)
+        stages.linear_project_q8<size KVD, size PD, size GD, size D>(qlw.wv_desc, qlw.wv_w, qlw.wv_s, qlw.wv_b, xn, mut v)
     }
     catch err {
         throw variant BadLinearWeight { message = err.message, inner = err }
     }
 
-    attend_slice(mut ws, mut session, slot_id, tpos, lp, qlw.bq, qlw.bk, qlw.bv)
-
+    apply_qkv_biases<size QD, size KVD>(mut q, mut k, mut v, qlw.bq, qlw.bk, qlw.bv)
     do {
-        stages.linear_project_q8<size D, size PQD, size GQD, size QD>(qlw.wo_desc, qlw.wo_w, qlw.wo_s, qlw.wo_b, ws.ctx, mut ws.xn)
+        stages.attn_rope_and_session<size QD, size KVD, size H, size C, size W>(q, k, v, mut qr_buf, mut kr_buf, lp.prope, tpos, lp.pspan, lp.plntheta, lp.pgroup, lp.pdh, lp.pscale, false, no_sink, mut session, slot_id, mut ctx_buf)
     }
     catch err {
-        throw variant BadLinearWeight { message = err.message, inner = err }
-    }
-
-    do device {
-        ds.residual_add(hin, ws.xn, mut ws.h1)
-    }
-    stages.norm_rmsnorm<size D>(ws.h1, qlw.fnorm, mut ws.xn, lp.peps)
-
-    do {
-        stages.linear_project_q8<size F, size PD, size GD, size D>(qlw.wg_desc, qlw.wg_w, qlw.wg_s, qlw.wg_b, ws.xn, mut ws.gate)
-        stages.linear_project_q8<size F, size PD, size GD, size D>(qlw.wu_desc, qlw.wu_w, qlw.wu_s, qlw.wu_b, ws.xn, mut ws.up)
-    }
-    catch err {
-        throw variant BadLinearWeight { message = err.message, inner = err }
-    }
-
-    do device {
-        ds.swiglu(ws.gate, ws.up, mut ws.act)
+        throw variant BadSession { message = err.message, inner = err }
     }
 
     do {
-        stages.linear_project_q8<size D, size PF, size GF, size F>(qlw.wd_desc, qlw.wd_w, qlw.wd_s, qlw.wd_b, ws.act, mut ws.xn)
+        stages.linear_project_q8<size D, size PQD, size GQD, size QD>(qlw.wo_desc, qlw.wo_w, qlw.wo_s, qlw.wo_b, ctx_buf, mut xn)
     }
     catch err {
         throw variant BadLinearWeight { message = err.message, inner = err }
     }
 
     do device {
-        ds.residual_add(ws.h1, ws.xn, mut hout)
+        ds.residual_add(hin, xn, mut h1)
+    }
+    stages.norm_rmsnorm<size D>(h1, qlw.fnorm, mut xn, lp.peps)
+
+    do {
+        stages.linear_project_q8<size F, size PD, size GD, size D>(qlw.wg_desc, qlw.wg_w, qlw.wg_s, qlw.wg_b, xn, mut gate)
+        stages.linear_project_q8<size F, size PD, size GD, size D>(qlw.wu_desc, qlw.wu_w, qlw.wu_s, qlw.wu_b, xn, mut up)
+    }
+    catch err {
+        throw variant BadLinearWeight { message = err.message, inner = err }
+    }
+
+    do device {
+        ds.swiglu(gate, up, mut act)
+    }
+
+    do {
+        stages.linear_project_q8<size D, size PF, size GF, size F>(qlw.wd_desc, qlw.wd_w, qlw.wd_s, qlw.wd_b, act, mut xn)
+    }
+    catch err {
+        throw variant BadLinearWeight { message = err.message, inner = err }
+    }
+
+    do device {
+        ds.residual_add(h1, xn, mut hout)
     }
 }
 
 @ public
-fn layer_wide_group_affine_u32_bf16<size D, size QD, size KVD, size F, size PD, size GD, size PQD, size GQD, size PF, size GF, size H, size C, size W>(tensor<f32, [D]> hin, mut tensor<f32, [D]> hout, QuantizedLayerWeightsBf16<D, QD, KVD, F, PD, GD, PQD, GQD, PF, GF> qlw, mut sess_mod.SessionState<C, W, KVD> session, int slot_id, i32 tpos, dt.LayerParams lp, mut SliceAWorkspace<D, QD, KVD, F, H, C, W> ws) → void ⇥ SliceAError {
-    stages.norm_rmsnorm<size D>(hin, qlw.anorm, mut ws.xn, lp.peps)
+fn layer_wide_group_affine_u32_bf16<size D, size QD, size KVD, size F, size PD, size GD, size PQD, size GQD, size PF, size GF, size H, size C, size W>(tensor<f32, [D]> hin, mut tensor<f32, [D]> hout, QuantizedLayerWeightsBf16<D, QD, KVD, F, PD, GD, PQD, GQD, PF, GF> qlw, mut sess_mod.SessionState<C, W, KVD> session, int slot_id, i32 tpos, dt.LayerParams lp, mut SliceAWorkspace<D, QD, KVD, F, H> ws) → void ⇥ SliceAError {
+    mut tensor<f32, [D]> xn ← tf32[D] {}
+    mut tensor<f32, [QD]> q ← tf32[QD] {}
+    mut tensor<f32, [KVD]> k ← tf32[KVD] {}
+    mut tensor<f32, [KVD]> v ← tf32[KVD] {}
+    mut tensor<f32, [QD]> qr_buf ← tf32[QD] {}
+    mut tensor<f32, [KVD]> kr_buf ← tf32[KVD] {}
+    mut tensor<f32, [QD]> ctx_buf ← tf32[QD] {}
+    mut tensor<f32, [D]> h1 ← tf32[D] {}
+    mut tensor<f32, [F]> gate ← tf32[F] {}
+    mut tensor<f32, [F]> up ← tf32[F] {}
+    mut tensor<f32, [F]> act ← tf32[F] {}
+    let tensor<f32, [H]> no_sink ← tf32[H] {}
 
-    lw.dispatch_group_affine_u32_bf16<size QD, size PD, size GD, size D>(qlw.wq_desc, qlw.wq_w, qlw.wq_s, qlw.wq_b, ws.xn, mut ws.q)
-    lw.dispatch_group_affine_u32_bf16<size KVD, size PD, size GD, size D>(qlw.wk_desc, qlw.wk_w, qlw.wk_s, qlw.wk_b, ws.xn, mut ws.k)
-    lw.dispatch_group_affine_u32_bf16<size KVD, size PD, size GD, size D>(qlw.wv_desc, qlw.wv_w, qlw.wv_s, qlw.wv_b, ws.xn, mut ws.v)
+    stages.norm_rmsnorm<size D>(hin, qlw.anorm, mut xn, lp.peps)
 
-    attend_slice(mut ws, mut session, slot_id, tpos, lp, qlw.bq, qlw.bk, qlw.bv)
+    lw.dispatch_group_affine_u32_bf16<size QD, size PD, size GD, size D>(qlw.wq_desc, qlw.wq_w, qlw.wq_s, qlw.wq_b, xn, mut q)
+    lw.dispatch_group_affine_u32_bf16<size KVD, size PD, size GD, size D>(qlw.wk_desc, qlw.wk_w, qlw.wk_s, qlw.wk_b, xn, mut k)
+    lw.dispatch_group_affine_u32_bf16<size KVD, size PD, size GD, size D>(qlw.wv_desc, qlw.wv_w, qlw.wv_s, qlw.wv_b, xn, mut v)
 
-    lw.dispatch_group_affine_u32_bf16<size D, size PQD, size GQD, size QD>(qlw.wo_desc, qlw.wo_w, qlw.wo_s, qlw.wo_b, ws.ctx, mut ws.xn)
+    apply_qkv_biases<size QD, size KVD>(mut q, mut k, mut v, qlw.bq, qlw.bk, qlw.bv)
+    stages.attn_rope_and_session<size QD, size KVD, size H, size C, size W>(q, k, v, mut qr_buf, mut kr_buf, lp.prope, tpos, lp.pspan, lp.plntheta, lp.pgroup, lp.pdh, lp.pscale, false, no_sink, mut session, slot_id, mut ctx_buf)
+
+    lw.dispatch_group_affine_u32_bf16<size D, size PQD, size GQD, size QD>(qlw.wo_desc, qlw.wo_w, qlw.wo_s, qlw.wo_b, ctx_buf, mut xn)
 
     do device {
-        ds.residual_add(hin, ws.xn, mut ws.h1)
+        ds.residual_add(hin, xn, mut h1)
     }
-    stages.norm_rmsnorm<size D>(ws.h1, qlw.fnorm, mut ws.xn, lp.peps)
+    stages.norm_rmsnorm<size D>(h1, qlw.fnorm, mut xn, lp.peps)
 
-    lw.dispatch_group_affine_u32_bf16<size F, size PD, size GD, size D>(qlw.wg_desc, qlw.wg_w, qlw.wg_s, qlw.wg_b, ws.xn, mut ws.gate)
-    lw.dispatch_group_affine_u32_bf16<size F, size PD, size GD, size D>(qlw.wu_desc, qlw.wu_w, qlw.wu_s, qlw.wu_b, ws.xn, mut ws.up)
+    lw.dispatch_group_affine_u32_bf16<size F, size PD, size GD, size D>(qlw.wg_desc, qlw.wg_w, qlw.wg_s, qlw.wg_b, xn, mut gate)
+    lw.dispatch_group_affine_u32_bf16<size F, size PD, size GD, size D>(qlw.wu_desc, qlw.wu_w, qlw.wu_s, qlw.wu_b, xn, mut up)
 
     do device {
-        ds.swiglu(ws.gate, ws.up, mut ws.act)
+        ds.swiglu(gate, up, mut act)
     }
 
-    lw.dispatch_group_affine_u32_bf16<size D, size PF, size GF, size F>(qlw.wd_desc, qlw.wd_w, qlw.wd_s, qlw.wd_b, ws.act, mut ws.xn)
+    lw.dispatch_group_affine_u32_bf16<size D, size PF, size GF, size F>(qlw.wd_desc, qlw.wd_w, qlw.wd_s, qlw.wd_b, act, mut xn)
 
     do device {
-        ds.residual_add(ws.h1, ws.xn, mut hout)
+        ds.residual_add(h1, xn, mut hout)
     }
 }
 
 @ public
-fn layer_wide_group_affine_u32_f16<size D, size QD, size KVD, size F, size PD, size GD, size PQD, size GQD, size PF, size GF, size H, size C, size W>(tensor<f32, [D]> hin, mut tensor<f32, [D]> hout, QuantizedLayerWeightsF16<D, QD, KVD, F, PD, GD, PQD, GQD, PF, GF> qlw, mut sess_mod.SessionState<C, W, KVD> session, int slot_id, i32 tpos, dt.LayerParams lp, mut SliceAWorkspace<D, QD, KVD, F, H, C, W> ws) → void ⇥ SliceAError {
-    stages.norm_rmsnorm<size D>(hin, qlw.anorm, mut ws.xn, lp.peps)
+fn layer_wide_group_affine_u32_f16<size D, size QD, size KVD, size F, size PD, size GD, size PQD, size GQD, size PF, size GF, size H, size C, size W>(tensor<f32, [D]> hin, mut tensor<f32, [D]> hout, QuantizedLayerWeightsF16<D, QD, KVD, F, PD, GD, PQD, GQD, PF, GF> qlw, mut sess_mod.SessionState<C, W, KVD> session, int slot_id, i32 tpos, dt.LayerParams lp, mut SliceAWorkspace<D, QD, KVD, F, H> ws) → void ⇥ SliceAError {
+    mut tensor<f32, [D]> xn ← tf32[D] {}
+    mut tensor<f32, [QD]> q ← tf32[QD] {}
+    mut tensor<f32, [KVD]> k ← tf32[KVD] {}
+    mut tensor<f32, [KVD]> v ← tf32[KVD] {}
+    mut tensor<f32, [QD]> qr_buf ← tf32[QD] {}
+    mut tensor<f32, [KVD]> kr_buf ← tf32[KVD] {}
+    mut tensor<f32, [QD]> ctx_buf ← tf32[QD] {}
+    mut tensor<f32, [D]> h1 ← tf32[D] {}
+    mut tensor<f32, [F]> gate ← tf32[F] {}
+    mut tensor<f32, [F]> up ← tf32[F] {}
+    mut tensor<f32, [F]> act ← tf32[F] {}
+    let tensor<f32, [H]> no_sink ← tf32[H] {}
 
-    lw.dispatch_group_affine_u32_f16<size QD, size PD, size GD, size D>(qlw.wq_desc, qlw.wq_w, qlw.wq_s, qlw.wq_b, ws.xn, mut ws.q)
-    lw.dispatch_group_affine_u32_f16<size KVD, size PD, size GD, size D>(qlw.wk_desc, qlw.wk_w, qlw.wk_s, qlw.wk_b, ws.xn, mut ws.k)
-    lw.dispatch_group_affine_u32_f16<size KVD, size PD, size GD, size D>(qlw.wv_desc, qlw.wv_w, qlw.wv_s, qlw.wv_b, ws.xn, mut ws.v)
+    stages.norm_rmsnorm<size D>(hin, qlw.anorm, mut xn, lp.peps)
 
-    attend_slice(mut ws, mut session, slot_id, tpos, lp, qlw.bq, qlw.bk, qlw.bv)
+    lw.dispatch_group_affine_u32_f16<size QD, size PD, size GD, size D>(qlw.wq_desc, qlw.wq_w, qlw.wq_s, qlw.wq_b, xn, mut q)
+    lw.dispatch_group_affine_u32_f16<size KVD, size PD, size GD, size D>(qlw.wk_desc, qlw.wk_w, qlw.wk_s, qlw.wk_b, xn, mut k)
+    lw.dispatch_group_affine_u32_f16<size KVD, size PD, size GD, size D>(qlw.wv_desc, qlw.wv_w, qlw.wv_s, qlw.wv_b, xn, mut v)
 
-    lw.dispatch_group_affine_u32_f16<size D, size PQD, size GQD, size QD>(qlw.wo_desc, qlw.wo_w, qlw.wo_s, qlw.wo_b, ws.ctx, mut ws.xn)
+    apply_qkv_biases<size QD, size KVD>(mut q, mut k, mut v, qlw.bq, qlw.bk, qlw.bv)
+    stages.attn_rope_and_session<size QD, size KVD, size H, size C, size W>(q, k, v, mut qr_buf, mut kr_buf, lp.prope, tpos, lp.pspan, lp.plntheta, lp.pgroup, lp.pdh, lp.pscale, false, no_sink, mut session, slot_id, mut ctx_buf)
+
+    lw.dispatch_group_affine_u32_f16<size D, size PQD, size GQD, size QD>(qlw.wo_desc, qlw.wo_w, qlw.wo_s, qlw.wo_b, ctx_buf, mut xn)
 
     do device {
-        ds.residual_add(hin, ws.xn, mut ws.h1)
+        ds.residual_add(hin, xn, mut h1)
     }
-    stages.norm_rmsnorm<size D>(ws.h1, qlw.fnorm, mut ws.xn, lp.peps)
+    stages.norm_rmsnorm<size D>(h1, qlw.fnorm, mut xn, lp.peps)
 
-    lw.dispatch_group_affine_u32_f16<size F, size PD, size GD, size D>(qlw.wg_desc, qlw.wg_w, qlw.wg_s, qlw.wg_b, ws.xn, mut ws.gate)
-    lw.dispatch_group_affine_u32_f16<size F, size PD, size GD, size D>(qlw.wu_desc, qlw.wu_w, qlw.wu_s, qlw.wu_b, ws.xn, mut ws.up)
+    lw.dispatch_group_affine_u32_f16<size F, size PD, size GD, size D>(qlw.wg_desc, qlw.wg_w, qlw.wg_s, qlw.wg_b, xn, mut gate)
+    lw.dispatch_group_affine_u32_f16<size F, size PD, size GD, size D>(qlw.wu_desc, qlw.wu_w, qlw.wu_s, qlw.wu_b, xn, mut up)
 
     do device {
-        ds.swiglu(ws.gate, ws.up, mut ws.act)
+        ds.swiglu(gate, up, mut act)
     }
 
-    lw.dispatch_group_affine_u32_f16<size D, size PF, size GF, size F>(qlw.wd_desc, qlw.wd_w, qlw.wd_s, qlw.wd_b, ws.act, mut ws.xn)
+    lw.dispatch_group_affine_u32_f16<size D, size PF, size GF, size F>(qlw.wd_desc, qlw.wd_w, qlw.wd_s, qlw.wd_b, act, mut xn)
 
     do device {
-        ds.residual_add(ws.h1, ws.xn, mut hout)
+        ds.residual_add(h1, xn, mut hout)
     }
 }
 
@@ -1133,7 +1101,21 @@ fn check_slice_a_end_to_end_layers(int layers) → bool {
             qbank.wd_bs.append(built.wd_b)
         }
 
-        mut SliceAWorkspace<size 64, size 64, size 32, size 64, size 2, size 8, size 1> ws ← make_workspace<size 64, size 64, size 32, size 64, size 2, size 8, size 1>()
+        mut tensor<f32, [64]> xn ← tf32[64] {}
+        mut tensor<f32, [64]> q ← tf32[64] {}
+        mut tensor<f32, [64]> qr ← tf32[64] {}
+        mut tensor<f32, [32]> k ← tf32[32] {}
+        mut tensor<f32, [32]> kr ← tf32[32] {}
+        mut tensor<f32, [32]> v ← tf32[32] {}
+        mut tensor<f32, [64]> ctx ← tf32[64] {}
+        mut tensor<f32, [64]> h1 ← tf32[64] {}
+        mut tensor<f32, [64]> gate ← tf32[64] {}
+        mut tensor<f32, [64]> up ← tf32[64] {}
+        mut tensor<f32, [64]> act ← tf32[64] {}
+        mut SliceAWorkspace<size 64, size 64, size 32, size 64, size 2> ws ← SliceAWorkspace<size 64, size 64, size 32, size 64, size 2> {
+            xn = xn, q = q, qr = qr, k = k, kr = kr, v = v,
+            ctx = ctx, h1 = h1, gate = gate, up = up, act = act
+        }
 
         mut tensor<i32, [1]> ids_buf ← tensor<i32, [1]> {}
         mut tensor<f32, [64]> h_cur ← tf32[64] {}
@@ -1361,7 +1343,21 @@ fn check_slice_a_rotated_kv_session() → bool {
         let dt.LayerParams lp_none ← dt.LayerParams { pdh = lp_half.pdh, pspan = lp_half.pspan, pgroup = lp_half.pgroup, prope = variant dt.RopeKind.None, peps = lp_half.peps, plntheta = lp_half.plntheta, pscale = lp_half.pscale }
         let QuantizedLayerWeights<size 64, size 64, size 32, size 64, size 16, size 1, size 16, size 1, size 16, size 1> qlw ← build_layer<size 64, size 64, size 32, size 64, size 16, size 1, size 16, size 1, size 16, size 1>(md.layers[0], 10)
 
-        mut SliceAWorkspace<size 64, size 64, size 32, size 64, size 2, size 8, size 1> ws ← make_workspace<size 64, size 64, size 32, size 64, size 2, size 8, size 1>()
+        mut tensor<f32, [64]> xn ← tf32[64] {}
+        mut tensor<f32, [64]> q ← tf32[64] {}
+        mut tensor<f32, [64]> qr ← tf32[64] {}
+        mut tensor<f32, [32]> k ← tf32[32] {}
+        mut tensor<f32, [32]> kr ← tf32[32] {}
+        mut tensor<f32, [32]> v ← tf32[32] {}
+        mut tensor<f32, [64]> ctx ← tf32[64] {}
+        mut tensor<f32, [64]> h1 ← tf32[64] {}
+        mut tensor<f32, [64]> gate ← tf32[64] {}
+        mut tensor<f32, [64]> up ← tf32[64] {}
+        mut tensor<f32, [64]> act ← tf32[64] {}
+        mut SliceAWorkspace<size 64, size 64, size 32, size 64, size 2> ws ← SliceAWorkspace<size 64, size 64, size 32, size 64, size 2> {
+            xn = xn, q = q, qr = qr, k = k, kr = kr, v = v,
+            ctx = ctx, h1 = h1, gate = gate, up = up, act = act
+        }
 
         mut tensor<f32, [64]> hin ← tf32[64] {}
         for exclusive 64 let j {
@@ -1683,7 +1679,21 @@ fn check_slice_a_f16_end_to_end() → bool {
             qbank_f32.wd_bs.append(wd_b32)
         }
 
-        mut SliceAWorkspace<size 64, size 64, size 32, size 64, size 2, size 8, size 1> ws ← make_workspace<size 64, size 64, size 32, size 64, size 2, size 8, size 1>()
+        mut tensor<f32, [64]> xn ← tf32[64] {}
+        mut tensor<f32, [64]> q ← tf32[64] {}
+        mut tensor<f32, [64]> qr ← tf32[64] {}
+        mut tensor<f32, [32]> k ← tf32[32] {}
+        mut tensor<f32, [32]> kr ← tf32[32] {}
+        mut tensor<f32, [32]> v ← tf32[32] {}
+        mut tensor<f32, [64]> ctx ← tf32[64] {}
+        mut tensor<f32, [64]> h1 ← tf32[64] {}
+        mut tensor<f32, [64]> gate ← tf32[64] {}
+        mut tensor<f32, [64]> up ← tf32[64] {}
+        mut tensor<f32, [64]> act ← tf32[64] {}
+        mut SliceAWorkspace<size 64, size 64, size 32, size 64, size 2> ws ← SliceAWorkspace<size 64, size 64, size 32, size 64, size 2> {
+            xn = xn, q = q, qr = qr, k = k, kr = kr, v = v,
+            ctx = ctx, h1 = h1, gate = gate, up = up, act = act
+        }
 
         mut tensor<i32, [1]> ids_buf ← tensor<i32, [1]> {}
         mut tensor<f32, [64]> h_cur_16 ← tf32[64] {}
