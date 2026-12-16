@@ -4,14 +4,13 @@
 issues on `faberlang/gradus` and changes land by pull request into `main`.
 Branch `peer/<topic>` off `origin/main`, push it, and open a PR — never the
 `agent/` prefix (the pipeline owns it and would take the branch over).
-`origin` is GitHub; the hub is a secondary `hub` remote. Worktree packets
-under `../worktrees/<lane>/` are optional isolation; do not stand up lanes
-unless the operator asked. Container law: [`../AGENTS.md`](../AGENTS.md).
+Use `./lane acquire --repo gradus peer/<topic>` from the parent workspace
+for isolated lanes. Container law: [`../AGENTS.md`](../AGENTS.md).
 
 Gradus is the public Faber source library for `gradus:*` imports — automatic,
 differentiation, loss functions, optimizers, neural-network primitives, and
-training-loop mechanics. This repo owns `.fab` source under `src/`; Radix and
-`faber` consume it through `--library-home` (or `[paths] library_home` in
+training-loop mechanics. This repo owns `.fab` source under `src/`; `faber`
+consumes it through `--library-home` (or `[paths] library_home` in
 `faber.toml`; no `FABER_*` environment variable is read), usually the parent
 `faberlang/` directory in local development.
 
@@ -26,12 +25,12 @@ output, and timing.
 GPU architecture follows the canonical public
 [GPU Execution Architecture](https://github.com/faberlang/faber/blob/main/docs/gpu-execution-architecture.md).
 Gradus owns device-neutral ML semantics, logical placement and sharding intent,
-and all ML kernel source in Faber. The Radix compiler validates, specializes,
+and all ML kernel source in Faber. The Faber compiler validates, specializes,
 and lowers that source to target artifacts and explicit execution facts. The
-host and device runtimes (inside Radix) own physical discovery,
+host and device runtimes own physical discovery,
 virtual-partition admission, binding, residency, launch, synchronization, and
 readback. Do not put a permanent ML kernel body or a silent CPU fallback in the
-Radix compiler or host/device runtimes.
+Faber compiler or host/device runtimes.
 
 ## Module layout (Norma / Triga style)
 
@@ -47,7 +46,7 @@ One `.fab` file → one import path. Nested dirs for packages.
 | `gradus:serialize` | Serialization contract — versioned bytes wire format |
 | `gradus:storage` | Open-world encoded numeric storage |
 | **Training surface** | |
-| `gradus:gradient` | `@ radix backward` wrapper ergonomics; forward + companion gradient calls |
+| `gradus:gradient` | `@ faber backward` (legacy `@ radix backward`) wrapper ergonomics; forward + companion gradient calls |
 | `gradus:loss` | Loss functions (MSE, cross-entropy, prompt-masked cross-entropy forward/backward) |
 | `gradus:metrics` | Defined metrics over the tensor value surface |
 | `gradus:optimize` | Optimizers (SGD, decoupled AdamW, global L2 gradient clipping) |
@@ -144,8 +143,8 @@ predates the inference-seam landings and is historical. API shape:
 ## Demos
 
 Instructional and training demos live under `exempla/`. They exercise the
-public `gradus:*` surface and feed gaps back into the library or into Radix
-mir-swarm rungs, not grow workarounds.
+public `gradus:*` surface and feed gaps back into the library or into the
+Faber compiler, not grow workarounds.
 
 ## Rules
 
@@ -160,7 +159,7 @@ mir-swarm rungs, not grow workarounds.
 - Nested package directories need at least two leaves (prefer three+).
 - Do not import from Norma or any sibling library. Gradus is self-contained.
 - Keep test helpers inside `+++ faber test` sections or dedicated `.fab` modules.
-- `@ radix backward` annotations live behind the `gradient` module wrapper, not
+- `@ faber backward` (legacy `@ radix backward`) annotations live behind the `gradient` module wrapper, not
   leaked into every public function signature.
 
 ## Validation
@@ -194,14 +193,13 @@ refuse the default `auto` device). Cases the JIT declines are **blocked by
 name, never failed**; the CI workflow ratchets the expected blocked count in
 `.github/workflows/ci.yml` — a run fails on any failed case or on blocked
 count growth. Extend the ratchet when a fix unblocks cases; never weaken it
-to hide a regression. Some cases stay blocked on known radix-side MIR gaps
-tracked upstream (radix #2517, #2525–#2528); they unblock as radix lands
-fixes.
+to hide a regression. Some cases stay blocked on known compiler-side MIR gaps;
+they unblock as Faber lands fixes.
 
 ## Benchmarks
 
 Same law as unit tests: time the **current tree**. `./scripta/bench run`
-uses the live sibling checkouts (HEAD of radix, gradus). A leftover
+uses the live sibling checkouts (HEAD of `faber`, `gradus`). A leftover
 isolated snapshot is never auto-selected. Artifacts record the HEADs that
 ran; they do not become the next run's input. If you want last week's
 number, check out last week's repos. Operative method:
@@ -214,7 +212,7 @@ number, check out last week's repos. Operative method:
 ./scripta/bench run --stage smoke|dev|rough|full                       # stage tokens ≡ 1|2|3|4; --full aliases 4
 ./scripta/bench run --label <label>                                    # explicit subset, repeatable; signal only
 ./scripta/bench capture                                                # snapshot of *now* (HEAD), dated JSON + receipt
-./scripta/bench gate CURRENT_JSON [--baseline BASELINE_JSON]           # comparability wrapper → radix checker
+./scripta/bench gate CURRENT_JSON [--baseline BASELINE_JSON]           # comparability wrapper → faber checker
 ./scripta/bench materialize                                            # optional isolated HEAD snapshot
 ./scripta/bench build                                                  # release faber inside that snapshot
 ./scripta/bench clean [--all]                                          # tear down isolated snapshots
@@ -288,10 +286,7 @@ mode, never a full sweep.
   recorded and investigated (L17), not suppressed.
 
 Citations: `docs/benchmark-method.md` v1.2.0 · gpu-lessons
-L1/L2/L4/L12/L13/L17/L21
-(`~/work/ianzepp/skills/gpu-lessons/references/laws.md`) · perf-parity U7
-soak receipt
-([`../radix/docs/factory/perf-parity-baseline/evidence/2026-08-26-metal-m5max-soak-l2000/perf-parity-receipt-v1-2026-08-27-soak.json`](../radix/docs/factory/perf-parity-baseline/evidence/2026-08-26-metal-m5max-soak-l2000/perf-parity-receipt-v1-2026-08-27-soak.json)) ·
+L1/L2/L4/L12/L13/L17/L21 ·
 rulings `ea4dd0a3` (power), `1309af45` + `88895a02` + `d3cc0123`
 (ladder), `46ab4e94` (taxonomy) · reproduction rider
 [`bench/baselines/baseline-20260827-re792964-hc9cfb5a-g536b7ab-reproduction.md`](bench/baselines/baseline-20260827-re792964-hc9cfb5a-g536b7ab-reproduction.md).
